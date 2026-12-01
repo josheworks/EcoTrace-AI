@@ -705,6 +705,30 @@
           </a>
         </li>
         <li class="nav-item">
+          <a class="nav-link" data-page="traces" onclick="navigate('traces')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+            Trace Explorer
+          </a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link" data-page="providers" onclick="navigate('providers')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"></path><path d="M2 17l10 5 10-5"></path><path d="M2 12l10 5 10-5"></path></svg>
+            Provider Analytics
+          </a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link" data-page="intelligence" onclick="navigate('intelligence')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            Workload Intelligence
+          </a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link" data-page="optimizations" onclick="navigate('optimizations')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+            Optimization Center
+          </a>
+        </li>
+        <li class="nav-item">
           <a class="nav-link" data-page="requests" onclick="navigate('requests')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
             Requests
@@ -1329,6 +1353,89 @@
           </div>
         </section>
 
+        <!-- ==================== TRACE EXPLORER PAGE ==================== -->
+        <section id="view-traces" class="hidden">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Logical Traces &amp; Fallback Attempts</div>
+              <select id="traceStatusFilter" class="select-sm" onchange="fetchTraces()">
+                <option value="all">All Statuses</option>
+                <option value="success">Success</option>
+                <option value="error">Error</option>
+                <option value="timeout">Timeout</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+            </div>
+            <div class="table-container" style="border: none;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Trace</th>
+                    <th>Project</th>
+                    <th>Status</th>
+                    <th>Attempts</th>
+                    <th>Final Provider</th>
+                    <th>Duration</th>
+                    <th>Reported Tokens</th>
+                  </tr>
+                </thead>
+                <tbody id="tracesTableBody">
+                  <tr><td colspan="7" class="empty-state">Loading traces...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div id="traceDetailCard" class="card hidden" style="margin-top: 16px;">
+            <div class="card-header">
+              <div class="card-title" id="traceDetailTitle">Trace Detail</div>
+              <button class="btn btn-sm" onclick="document.getElementById('traceDetailCard').classList.add('hidden')">Close</button>
+            </div>
+            <div class="card-body" id="traceDetailBody"></div>
+          </div>
+        </section>
+
+        <!-- ==================== PROVIDER ANALYTICS PAGE ==================== -->
+        <section id="view-providers" class="hidden">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Provider Performance &amp; Usage Coverage</div>
+            </div>
+            <div class="table-container" style="border: none;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Provider</th>
+                    <th>Logical Requests</th>
+                    <th>Total Attempts</th>
+                    <th>Failure Rate</th>
+                    <th>Avg Latency</th>
+                    <th>Usage Coverage</th>
+                    <th>Reported Tokens</th>
+                    <th>Estimated Cost</th>
+                  </tr>
+                </thead>
+                <tbody id="providersTableBody">
+                  <tr><td colspan="8" class="empty-state">Loading provider analytics...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== WORKLOAD INTELLIGENCE PAGE ==================== -->
+        <section id="view-intelligence" class="hidden">
+          <div id="intelligenceFindingsContainer">
+            <div class="empty-state">Loading workload intelligence findings...</div>
+          </div>
+        </section>
+
+        <!-- ==================== OPTIMIZATION CENTER PAGE ==================== -->
+        <section id="view-optimizations" class="hidden">
+          <div id="optimizationCenterContainer">
+            <div class="empty-state">Loading optimization recommendations...</div>
+          </div>
+        </section>
+
         <!-- ==================== 7. SETTINGS PAGE ==================== -->
         <section id="view-settings" class="hidden">
           <div class="card">
@@ -1526,6 +1633,10 @@
       // Update titles
       const titles = {
         overview: ['Overview', 'High-level telemetry, token consumption, and workload efficiency.'],
+        traces: ['Trace Explorer', 'Hierarchical traces, spans, provider attempts, and failure diagnostics.'],
+        providers: ['Provider Analytics', 'Provider comparison, failure rates, latency, and usage availability.'],
+        intelligence: ['Workload Intelligence', 'Structured duplicate, similarity, context, cost, and latency findings.'],
+        optimizations: ['Optimization Center', 'Developer-controlled recommendations, risk, and verification methods.'],
         requests: ['Request Log', 'Detailed inspection of all tracked LLM request and response events.'],
         fingerprints: ['Request Fingerprints', 'Deterministic fingerprint occurrence grouping and duplicate analysis.'],
         models: ['Model Comparison', 'Side-by-side performance, latency, and cost telemetry by model.'],
@@ -1553,6 +1664,10 @@
 
     function loadPageData(pageId) {
       if (pageId === 'overview') fetchOverview();
+      else if (pageId === 'traces') fetchTraces();
+      else if (pageId === 'providers') fetchProviderAnalytics();
+      else if (pageId === 'intelligence') fetchIntelligence();
+      else if (pageId === 'optimizations') fetchOptimizationCenter();
       else if (pageId === 'requests') fetchRequests();
       else if (pageId === 'fingerprints') fetchFingerprints();
       else if (pageId === 'models') fetchModels();
@@ -1579,7 +1694,7 @@
         document.getElementById('kpiOutputTokens').textContent = k.output_tokens.toLocaleString();
         document.getElementById('kpiAvgLatency').textContent = `${k.avg_latency_ms} ms`;
         document.getElementById('kpiLatencyP50').textContent = `P50: ${data.latency_distribution.p50} ms | P95: ${data.latency_distribution.p95} ms`;
-        document.getElementById('kpiEstimatedCost').textContent = `$${k.estimated_cost_usd.toFixed(4)}`;
+        document.getElementById('kpiEstimatedCost').textContent = k.estimated_cost_usd !== null && k.estimated_cost_usd !== undefined ? `$${k.estimated_cost_usd.toFixed(4)}` : 'Unconfigured';
         document.getElementById('kpiDuplicateRequests').textContent = k.duplicate_requests.toLocaleString();
         document.getElementById('kpiDuplicateRate').textContent = `${k.duplicate_rate_pct}% duplicate rate`;
 
@@ -1601,7 +1716,7 @@
         document.getElementById('ecoEnergyWh').textContent = `${k.energy.total_wh.toFixed(4)} Wh`;
         document.getElementById('ecoCarbonG').textContent = `${k.carbon.total_gco2.toFixed(4)} gCO2`;
         document.getElementById('ecoWastedTokens').textContent = k.wasted_tokens.toLocaleString();
-        document.getElementById('ecoWastedCost').textContent = `$${k.wasted_cost_usd.toFixed(4)}`;
+        document.getElementById('ecoWastedCost').textContent = k.wasted_cost_usd !== null && k.wasted_cost_usd !== undefined ? `$${k.wasted_cost_usd.toFixed(4)}` : 'Unconfigured';
 
         // Render Charts
         renderOverviewCharts(data);
@@ -2298,6 +2413,137 @@
       } catch (err) {
         console.error('Failed to fetch recommendations:', err);
       }
+    }
+
+    // ==================== M5: TRACES, PROVIDERS, INTELLIGENCE, OPTIMIZATIONS ====================
+    async function fetchTraces() {
+      const status = document.getElementById('traceStatusFilter')?.value || 'all';
+      const tbody = document.getElementById('tracesTableBody');
+      if (!tbody) return;
+      try {
+        const res = await fetch(`/api/traces?status=${encodeURIComponent(status)}&time_range=${state.timeRange}`);
+        const data = await res.json();
+        if (!data.traces || data.traces.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No traces recorded yet.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = data.traces.map(t => {
+          const tok = t.usage_summary && t.usage_summary.usage_available ? (t.usage_summary.reported_total_tokens ?? 0) : 'Unavailable';
+          return `<tr style="cursor:pointer;" onclick="inspectTrace('${escapeHtml(t.trace_id)}')">
+            <td><strong>${escapeHtml(t.name)}</strong><br><span class="mono-cell" style="font-size:11px;color:var(--text-muted);">${escapeHtml(t.trace_id.slice(0, 12))}</span></td>
+            <td>${escapeHtml(t.project || 'default')}</td>
+            <td><span class="kpi-badge">${escapeHtml(t.status)}</span></td>
+            <td>${t.total_attempts} (${t.failed_attempts} failed)</td>
+            <td>${escapeHtml(t.final_provider || '-')} / ${escapeHtml(t.final_model || '-')}</td>
+            <td>${t.duration_ms !== null && t.duration_ms !== undefined ? t.duration_ms.toFixed(1) + ' ms' : '-'}</td>
+            <td>${tok}</td>
+          </tr>`;
+        }).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Failed to load traces.</td></tr>';
+      }
+    }
+
+    async function inspectTrace(traceId) {
+      const card = document.getElementById('traceDetailCard');
+      const title = document.getElementById('traceDetailTitle');
+      const body = document.getElementById('traceDetailBody');
+      if (!card || !body) return;
+      const res = await fetch(`/api/traces/${encodeURIComponent(traceId)}`);
+      if (!res.ok) return;
+      const t = await res.json();
+      title.textContent = `Trace: ${t.name} (${t.trace_id.slice(0, 12)}) — ${t.status}`;
+      body.innerHTML = (t.spans || []).map(s => `
+        <div style="border:1px solid var(--border);border-radius:6px;padding:12px;margin-bottom:10px;">
+          <div style="font-weight:600;margin-bottom:6px;">Span: ${escapeHtml(s.name)} [${escapeHtml(s.kind)}] — ${escapeHtml(s.status)} (${s.duration_ms !== null ? s.duration_ms.toFixed(1) + ' ms' : '-'})</div>
+          ${(s.attempts || []).map(a => `
+            <div style="padding:6px 10px;background:var(--bg-subtle);border-radius:4px;margin-top:4px;font-size:12px;">
+              <strong>#${a.attempt_number} ${escapeHtml(a.provider)} / ${escapeHtml(a.model)}</strong>
+              — status: <strong>${escapeHtml(a.status)}</strong>
+              | latency: ${a.latency_ms !== null ? a.latency_ms + 'ms' : 'n/a'}
+              | tokens: ${a.usage_available ? a.reported_total_tokens : 'unavailable'}
+              ${a.error_message ? `<div style="color:var(--rose);margin-top:2px;">Error (${escapeHtml(a.error_type)}): ${escapeHtml(a.error_message)}</div>` : ''}
+            </div>
+          `).join('')}
+        </div>
+      `).join('') || '<div class="empty-state">No spans in this trace.</div>';
+      card.classList.remove('hidden');
+    }
+
+    async function fetchProviderAnalytics() {
+      const tbody = document.getElementById('providersTableBody');
+      if (!tbody) return;
+      const res = await fetch(`/api/providers?time_range=${state.timeRange}`);
+      const data = await res.json();
+      const dist = data.provider_distribution || {};
+      const keys = Object.keys(dist);
+      if (keys.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No trace-level provider telemetry yet.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = keys.map(p => {
+        const s = dist[p];
+        const cov = s.attempts > 0 ? ((s.usage_available_attempts / s.attempts) * 100).toFixed(1) + '%' : 'n/a';
+        return `<tr>
+          <td><strong>${escapeHtml(p)}</strong></td>
+          <td>${s.logical_requests}</td>
+          <td>${s.attempts}</td>
+          <td>${s.failure_rate_pct !== null ? s.failure_rate_pct + '%' : 'n/a'}</td>
+          <td>${s.avg_latency_ms !== null ? s.avg_latency_ms + ' ms' : 'n/a'}</td>
+          <td>${cov}</td>
+          <td>${s.reported_total_tokens !== null ? s.reported_total_tokens : 'Unavailable'}</td>
+          <td>${s.cost_usd !== null ? '$' + s.cost_usd.toFixed(5) : 'Unconfigured'}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function fetchIntelligence() {
+      const el = document.getElementById('intelligenceFindingsContainer');
+      if (!el) return;
+      const res = await fetch('/api/intelligence');
+      const data = await res.json();
+      if (!data.findings || data.findings.length === 0) {
+        el.innerHTML = '<div class="card"><div class="card-body empty-state">No inefficiency findings detected across recorded traces.</div></div>';
+        return;
+      }
+      el.innerHTML = data.findings.map(f => `
+        <div class="card" style="margin-bottom:12px;">
+          <div class="card-header">
+            <div class="card-title">[${escapeHtml(f.category)}] ${escapeHtml(f.title)}</div>
+            <span class="kpi-badge">${escapeHtml(f.severity)} | conf ${f.confidence}</span>
+          </div>
+          <div class="card-body">
+            <p style="margin-bottom:6px;">${escapeHtml(f.description)}</p>
+            ${f.caveat ? `<p style="font-size:12px;color:var(--text-muted);">Caveat: ${escapeHtml(f.caveat)}</p>` : ''}
+          </div>
+        </div>
+      `).join('');
+    }
+
+    async function fetchOptimizationCenter() {
+      const el = document.getElementById('optimizationCenterContainer');
+      if (!el) return;
+      const res = await fetch('/api/optimizations');
+      const data = await res.json();
+      if (!data.recommendations || data.recommendations.length === 0) {
+        el.innerHTML = '<div class="card"><div class="card-body empty-state">No trace-based optimization recommendations generated yet.</div></div>';
+        return;
+      }
+      el.innerHTML = data.recommendations.map(r => `
+        <div class="card" style="margin-bottom:12px;">
+          <div class="card-header">
+            <div class="card-title">[${escapeHtml(r.category)}] ${escapeHtml(r.title)}</div>
+            <span class="kpi-badge">${escapeHtml(r.priority)} | ${escapeHtml(r.confidence_label)}</span>
+          </div>
+          <div class="card-body">
+            <p><strong>Finding:</strong> ${escapeHtml(r.finding)}</p>
+            <p><strong>Explanation:</strong> ${escapeHtml(r.explanation)}</p>
+            <p><strong>Suggestion:</strong> ${escapeHtml(r.implementation_suggestion)}</p>
+            <p><strong>Risk:</strong> ${escapeHtml(r.risk)}</p>
+            <p><strong>Verification:</strong> ${escapeHtml(r.verification_method)}</p>
+          </div>
+        </div>
+      `).join('');
     }
 
     // ==================== 7. SETTINGS ====================

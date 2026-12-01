@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
-
-from ecotrace.dashboard.app import run_dashboard
 
 
 def main() -> None:
@@ -15,26 +14,25 @@ def main() -> None:
     )
     subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
 
-    # Dashboard subcommand
     dashboard_parser = subparsers.add_parser(
         "dashboard", help="Launch the EcoTrace AI Observability Dashboard"
     )
     dashboard_parser.add_argument(
         "--host",
         "-H",
-        default="127.0.0.1",
+        default=os.environ.get("ECOTRACE_HOST", "127.0.0.1"),
         help="Host interface to bind (default: 127.0.0.1)",
     )
     dashboard_parser.add_argument(
         "--port",
         "-p",
         type=int,
-        default=8000,
+        default=int(os.environ.get("ECOTRACE_PORT", "8000")),
         help="Port to listen on (default: 8000)",
     )
     dashboard_parser.add_argument(
         "--db",
-        default="ecotrace.db",
+        default=os.environ.get("ECOTRACE_DB_PATH", "ecotrace.db"),
         help="Path to SQLite database file (default: ecotrace.db)",
     )
     dashboard_parser.add_argument(
@@ -46,6 +44,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "dashboard":
+        from ecotrace.dashboard.app import run_dashboard
+
         run_dashboard(
             host=args.host,
             port=args.port,
@@ -53,7 +53,6 @@ def main() -> None:
             auto_seed=args.seed,
         )
     elif args.command is None:
-        # If run as 'ecotrace dashboard' or default launch
         parser.print_help()
         sys.exit(0)
 

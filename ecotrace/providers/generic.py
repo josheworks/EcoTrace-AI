@@ -6,15 +6,11 @@ from typing import Any, Dict, List, Optional, Union
 
 from ecotrace.capture.request import RequestCapture
 from ecotrace.capture.response import ResponseCapture
-from ecotrace.providers.base import BaseProvider
+from ecotrace.providers.base import BaseProvider, _safe_int
 
 
 class GenericProvider(BaseProvider):
-    """Fallback provider for AI services without a dedicated integration.
-
-    Users supply pre-normalized data; the generic provider wraps it
-    into EcoTrace's standard format with minimal transformation.
-    """
+    """Fallback provider for AI services without a dedicated integration."""
 
     def __init__(self, provider_name: str = "generic") -> None:
         self._name = provider_name
@@ -41,25 +37,28 @@ class GenericProvider(BaseProvider):
         self,
         raw_response: Any,
     ) -> ResponseCapture:
-        """Normalize a generic response.
-
-        Accepts a dict with optional keys: response, input_tokens,
-        output_tokens, total_tokens, latency_ms.
-        """
+        """Normalize a generic response."""
         if raw_response is None:
-            return ResponseCapture()
+            return ResponseCapture(usage_available=False)
 
         if isinstance(raw_response, dict):
+            in_tok = _safe_int(raw_response.get("input_tokens"))
+            out_tok = _safe_int(raw_response.get("output_tokens"))
+            tot_tok = _safe_int(raw_response.get("total_tokens"))
+            usage_present = any(v is not None for v in (in_tok, out_tok, tot_tok))
             return ResponseCapture(
                 response=raw_response.get("response"),
-                input_tokens=raw_response.get("input_tokens", 0),
-                output_tokens=raw_response.get("output_tokens", 0),
-                total_tokens=raw_response.get("total_tokens", 0),
-                latency_ms=raw_response.get("latency_ms", 0.0),
-                provider_metadata=raw_response,
+                reported_input_tokens=in_tok,
+                reported_output_tokens=out_tok,
+                reported_total_tokens=tot_tok,
+                usage_available=usage_present,
+                latency_ms=float(raw_response.get("latency_ms", 0.0) or 0.0),
+                model=raw_response.get("model"),
+                finish_reason=raw_response.get("finish_reason"),
+                provider_metadata=dict(raw_response),
             )
 
         if isinstance(raw_response, str):
-            return ResponseCapture(response=raw_response)
+            return ResponseCapture(response=raw_response, usage_available=False)
 
-        return ResponseCapture(response=str(raw_response))
+        return ResponseCapture(response=str(raw_response), usage_available=False)

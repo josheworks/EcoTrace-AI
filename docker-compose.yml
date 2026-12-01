@@ -1,0 +1,17 @@
+services:
+  ecotrace:
+    build: .
+    container_name: ecotrace-ai
+    ports:
+      - "8000:8000"
+    environment:
+      ECOTRACE_HOST: "0.0.0.0"
+      ECOTRACE_PORT: "8000"
+      ECOTRACE_DB_PATH: "/data/ecotrace.db"
+      ECOTRACE_ADMIN_TOKEN: "${ECOTRACE_ADMIN_TOKEN:-}"
+    volumes:
+      - ecotrace_data:/data
+    restart: unless-stopped
+
+volumes:
+  ecotrace_data:

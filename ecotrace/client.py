@@ -1,41 +1,56 @@
 """EcoTrace client - Public API.
 
-Provides the primary developer interface for tracking AI requests/responses and
-running unified workload analysis reports.
+Provides the primary developer interface for tracking AI requests/responses,
+managing hierarchical Traces/Spans/ProviderAttempts, and running workload analysis.
 """
 
 from __future__ import annotations
 
-import time
-from typing import Any, Callable, Dict, List, Optional, Union, overload
+from typing import Any, Dict, List, Optional, Union
 
 from ecotrace.analysis.report import WorkloadAnalyzer, WorkloadReport
-from ecotrace.capture.request import RequestCapture
+from ecotrace.analysis.workload import (
+    AnalyticsFilter,
+    TraceAnalyticsReport,
+    WorkloadAnalyticsEngine,
+)
+from ecotrace.detection import DetectionReport, InefficiencyDetectionEngine
+from ecotrace.optimization import (
+    OptimizationAdvisor,
+    OptimizationComparison,
+    OptimizationMeasurer,
+    StructuredRecommendation,
+)
 from ecotrace.capture.response import ResponseCapture
 from ecotrace.config import EcoTraceConfig
-from ecotrace.exceptions import ProviderError
+from ecotrace.impact.cost import CostCalculator
 from ecotrace.providers.base import BaseProvider
 from ecotrace.providers.gemini import GeminiProvider
 from ecotrace.providers.generic import GenericProvider
 from ecotrace.providers.groq import GroqProvider
 from ecotrace.providers.openai import OpenAIProvider
+from ecotrace.providers.openai_compatible import OpenAICompatibleProvider
+from ecotrace.providers.openrouter import OpenRouterProvider
+from ecotrace.providers.registry import ProviderRegistry
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.memory import MemoryStorage
-from ecotrace.storage.models import RequestEvent, TrackingResult
+from ecotrace.storage.models import (
+    ProviderAttempt,
+    RequestEvent,
+    Span,
+    TelemetryStatus,
+    Trace,
+    TrackingResult,
+)
 from ecotrace.storage.sqlite import SQLiteStorage
+from ecotrace.tracking.lifecycle import ActiveTrace
 from ecotrace.tracking.session import Session
 from ecotrace.tracking.tracker import Tracker
+from ecotrace.utils.sanitization import redact_secrets
 
 
 class EcoTrace:
-    """Main EcoTrace SDK entry point.
-
-    Example:
-        >>> eco = EcoTrace()
-        >>> eco.track(provider="openai", model="gpt-4o-mini", prompt="Hello AI")
-        >>> report = eco.analyze()
-        >>> print(report.efficiency.score)
-    """
+    """Main EcoTrace SDK entry point."""
 
     def __init__(
         self,
@@ -44,6 +59,7 @@ class EcoTrace:
         storage: Optional[Union[str, BaseStorage]] = None,
         enabled: bool = True,
         config: Optional[EcoTraceConfig] = None,
+        cost_calculator: Optional[CostCalculator] = None,
     ) -> None:
         if config is not None:
             self._config = config
@@ -55,25 +71,34 @@ class EcoTrace:
                 enabled=enabled,
             )
 
-        # Initialize storage
         if isinstance(storage, BaseStorage):
-            self._storage = storage
+            self._storage: BaseStorage = storage
         elif self._config.storage == "sqlite":
             self._storage = SQLiteStorage(db_path=self._config.storage_path)
         else:
             self._storage = MemoryStorage()
 
-        # Initialize session & tracker
         self._session = Session(project=self._config.project)
-        self._tracker = Tracker(storage=self._storage, session=self._session)
+        self._tracker = Tracker(
+            storage=self._storage,
+            session=self._session,
+            fail_open=self._config.fail_open,
+            debug=self._config.debug,
+            redaction_config=self._config.redaction,
+        )
+        self._cost_calculator = cost_calculator
 
-        # Register default providers
-        self._providers: Dict[str, BaseProvider] = {
-            "openai": OpenAIProvider(),
-            "gemini": GeminiProvider(),
-            "groq": GroqProvider(),
-            "generic": GenericProvider(),
-        }
+        self._registry = ProviderRegistry()
+        for _prov in (
+            OpenAIProvider(),
+            OpenRouterProvider(),
+            GeminiProvider(),
+            GroqProvider(),
+            OpenAICompatibleProvider(),
+            GenericProvider(),
+        ):
+            self._registry.register(_prov)
+        self._registry.discover_entry_points()
 
     @property
     def config(self) -> EcoTraceConfig:
@@ -90,16 +115,155 @@ class EcoTrace:
         """Return underlying storage backend."""
         return self._storage
 
-    def register_provider(self, provider: BaseProvider) -> None:
+    @property
+    def telemetry_error_count(self) -> int:
+        """Number of fail-open telemetry errors encountered by this client."""
+        return self._tracker.telemetry_error_count
+
+    @property
+    def telemetry_errors(self) -> List[Dict[str, str]]:
+        """Redacted diagnostic records of internal telemetry failures."""
+        return self._tracker.telemetry_errors
+
+    @property
+    def providers(self) -> ProviderRegistry:
+        """Return the extensible provider adapter registry."""
+        return self._registry
+
+    def register_provider(
+        self, provider: BaseProvider, *, aliases: Optional[List[str]] = None
+    ) -> None:
         """Register a custom provider implementation."""
-        self._providers[provider.name.lower()] = provider
+        self._registry.register(provider, aliases=aliases)
 
     def get_provider(self, name: str) -> BaseProvider:
-        """Get provider by name or return GenericProvider."""
-        name_clean = name.lower().strip()
-        if name_clean in self._providers:
-            return self._providers[name_clean]
-        return GenericProvider(provider_name=name)
+        """Get provider by name or alias, or return GenericProvider."""
+        return self._registry.get(name)
+
+    def list_providers(self) -> List[str]:
+        """List all registered provider names."""
+        return self._registry.list_providers()
+
+    def _record_telemetry_error(self, stage: str, exc: BaseException) -> None:
+        self._tracker.record_telemetry_error(stage, exc)
+
+    def _emit_fail_open(self, event_name: str, data: Dict[str, Any]) -> None:
+        self._tracker._emit_safe(event_name, data)
+
+    def _persist_trace_fail_open(self, trace: Trace) -> None:
+        if not self._config.enabled:
+            return
+        try:
+            self._storage.save_trace(trace)
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            if not self._config.fail_open:
+                raise
+            self._record_telemetry_error("storage.save_trace", exc)
+
+    def _persist_span_fail_open(self, span: Span, trace: Trace) -> None:
+        if not self._config.enabled:
+            return
+        try:
+            try:
+                self._storage.save_span(span)
+            except Exception:
+                # Ensure parent trace exists if span is persisted first
+                self._storage.save_trace(trace)
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            if not self._config.fail_open:
+                raise
+            self._record_telemetry_error("storage.save_span", exc)
+
+    def _persist_attempt_fail_open(
+        self, attempt: ProviderAttempt, trace: Trace
+    ) -> None:
+        if not self._config.enabled:
+            return
+        try:
+            try:
+                self._storage.save_attempt(attempt)
+            except Exception:
+                self._storage.save_trace(trace)
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            if not self._config.fail_open:
+                raise
+            self._record_telemetry_error("storage.save_attempt", exc)
+
+    def start_trace(
+        self,
+        name: str = "ai_request",
+        metadata: Optional[Dict[str, Any]] = None,
+        *,
+        trace_id: Optional[str] = None,
+        capture_content: Optional[bool] = None,
+    ) -> ActiveTrace:
+        """Start a new hierarchical telemetry Trace (metadata-only by default).
+
+        Supports both synchronous (`with eco.start_trace(...) as trace:`) and
+        asynchronous (`async with eco.start_trace(...) as trace:`) usage.
+        """
+        effective_capture = (
+            self._config.capture_content
+            if capture_content is None
+            else capture_content
+        )
+        clean_meta = redact_secrets(metadata or {}, config=self._config.redaction)
+        kwargs: Dict[str, Any] = {
+            "name": name,
+            "session_id": self._session.session_id,
+            "project": self._config.project,
+            "metadata": clean_meta,
+        }
+        if trace_id is not None:
+            kwargs["trace_id"] = trace_id
+        trace = Trace(**kwargs)
+        return ActiveTrace(
+            client=self,
+            trace=trace,
+            capture_content=effective_capture,
+            cost_calculator=self._cost_calculator,
+        )
+
+    def get_trace(self, trace_id: str) -> Optional[Trace]:
+        """Retrieve a persisted trace with its spans and attempts."""
+        return self._storage.get_trace(trace_id)
+
+    def get_traces(
+        self,
+        project: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[Trace]:
+        """Retrieve persisted traces."""
+        return self._storage.get_traces(
+            session_id=self._session.session_id if project is None else None,
+            project=project,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+
+    def get_attempts(
+        self,
+        trace_id: Optional[str] = None,
+        span_id: Optional[str] = None,
+        provider: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[ProviderAttempt]:
+        """Retrieve persisted provider attempts."""
+        return self._storage.get_attempts(
+            trace_id=trace_id,
+            span_id=span_id,
+            provider=provider,
+            limit=limit,
+        )
 
     def track(
         self,
@@ -109,68 +273,137 @@ class EcoTrace:
         response: Optional[Any] = None,
         latency_ms: Optional[float] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        capture_content: Optional[bool] = None,
+        status: str = TelemetryStatus.SUCCESS.value,
+        error: Optional[Union[BaseException, str]] = None,
     ) -> TrackingResult:
-        """Track an AI request/response pair.
-
-        Args:
-            provider: Provider name (e.g. 'openai', 'gemini', 'groq').
-            model: Model name (e.g. 'gpt-4o-mini').
-            prompt: User prompt string or list of message dicts.
-            response: Optional raw API response or response text string.
-            latency_ms: Optional request latency in milliseconds.
-            metadata: Optional metadata dictionary.
-
-        Returns:
-            TrackingResult object containing the persisted event.
-        """
+        """Track an AI request/response pair (backward-compatible legacy API)."""
         if not self._config.enabled:
             dummy_event = RequestEvent(
                 provider=provider,
                 model=model,
-                prompt=prompt,
-                metadata=metadata or {},
+                prompt=prompt if (capture_content is not False) else "",
+                metadata=redact_secrets(metadata or {}, config=self._config.redaction),
+                content_captured=capture_content is not False,
             )
             return TrackingResult(event=dummy_event)
 
-        provider_impl = self.get_provider(provider)
+        effective_capture = True if capture_content is None else capture_content
+        try:
+            provider_impl = self.get_provider(provider)
+            req_capture = provider_impl.normalize_request(
+                prompt=prompt, model=model, metadata=metadata
+            )
 
-        req_capture = provider_impl.normalize_request(
-            prompt=prompt, model=model, metadata=metadata
-        )
+            resp_capture: Optional[ResponseCapture] = None
+            if response is not None:
+                if isinstance(response, ResponseCapture):
+                    resp_capture = response
+                else:
+                    resp_capture = provider_impl.normalize_response(response)
 
-        resp_capture: Optional[ResponseCapture] = None
-        if response is not None:
-            if isinstance(response, ResponseCapture):
-                resp_capture = response
-            else:
-                resp_capture = provider_impl.normalize_response(response)
-
-        return self._tracker.track(
-            request=req_capture,
-            response=resp_capture,
-            latency_ms=latency_ms,
-        )
+            return self._tracker.track(
+                request=req_capture,
+                response=resp_capture,
+                latency_ms=latency_ms,
+                capture_content=effective_capture,
+                status=status,
+                error=error,
+            )
+        except Exception as exc:
+            if not self._config.fail_open:
+                raise
+            self._record_telemetry_error("client.track", exc)
+            return TrackingResult(
+                event=RequestEvent(
+                    provider=provider,
+                    model=model,
+                    prompt=prompt if effective_capture else "",
+                    metadata=redact_secrets(metadata or {}, config=self._config.redaction),
+                    status=status,
+                    content_captured=effective_capture,
+                )
+            )
 
     def analyze(
         self,
         similarity_threshold: float = 0.60,
         limit: int = 1000,
     ) -> WorkloadReport:
-
-
-        """Run full multi-signal workload analysis on all tracked events in current session.
-
-        Args:
-            similarity_threshold: Cosine similarity threshold for semantic redundancy (default 0.85).
-            limit: Maximum number of events to analyze from storage.
-
-        Returns:
-            WorkloadReport containing duplicate detection, semantic similarity, token waste,
-            latency percentiles, efficiency score, recommendations, savings, and EcoScore.
-        """
+        """Run full multi-signal workload analysis on all tracked events in current session."""
         events = self.get_events(limit=limit)
         analyzer = WorkloadAnalyzer(similarity_threshold=similarity_threshold)
         return analyzer.analyze_events(events, project=self._config.project)
+
+    def analyze_traces(
+        self,
+        *,
+        project: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        request_type: Optional[str] = None,
+        time_range: str = "all",
+        interval: str = "hour",
+        p99_min_samples: int = 20,
+        limit: int = 5000,
+    ) -> TraceAnalyticsReport:
+        """Run trace-aware workload analytics without double-counting retry attempts."""
+        traces = self._storage.get_traces(
+            session_id=self._session.session_id if project is None else None,
+            project=project,
+            limit=limit,
+        )
+        engine = WorkloadAnalyticsEngine(cost_calculator=self._cost_calculator)
+        flt = AnalyticsFilter(
+            project=project,
+            provider=provider,
+            model=model,
+            request_type=request_type,
+            time_range=time_range,
+            interval=interval,
+            p99_min_samples=p99_min_samples,
+        )
+        return engine.analyze(traces, flt=flt)
+
+    def detect_inefficiencies(
+        self,
+        *,
+        project: Optional[str] = None,
+        limit: int = 5000,
+    ) -> DetectionReport:
+        """Run all independent inefficiency detectors across persisted traces."""
+        traces = self._storage.get_traces(
+            session_id=self._session.session_id if project is None else None,
+            project=project,
+            limit=limit,
+        )
+        engine = InefficiencyDetectionEngine(cost_calculator=self._cost_calculator)
+        return engine.detect(traces, project=project)
+
+    def recommend_optimizations(
+        self,
+        *,
+        project: Optional[str] = None,
+        limit: int = 5000,
+    ) -> List[StructuredRecommendation]:
+        """Generate developer-controlled optimization recommendations from traces."""
+        traces = self._storage.get_traces(
+            session_id=self._session.session_id if project is None else None,
+            project=project,
+            limit=limit,
+        )
+        advisor = OptimizationAdvisor(cost_calculator=self._cost_calculator)
+        return advisor.recommend(traces, project=project)
+
+    def measure_optimization(
+        self,
+        baseline_traces: List[Trace],
+        optimized_traces: List[Trace],
+    ) -> OptimizationComparison:
+        """Compare baseline vs. optimized trace sets without fabricating unmeasured savings."""
+        measurer = OptimizationMeasurer(cost_calculator=self._cost_calculator)
+        return measurer.compare(baseline_traces, optimized_traces)
 
     def get_events(
         self,
@@ -187,7 +420,7 @@ class EcoTrace:
         )
 
     def clear(self) -> None:
-        """Clear all stored events."""
+        """Clear all stored events and traces."""
         self._storage.clear()
 
     def launch_dashboard(
@@ -202,4 +435,3 @@ class EcoTrace:
             else "ecotrace.db"
         )
         run_dashboard(host=host, port=port, db_path=db_path, auto_seed=auto_seed)
-

@@ -7,27 +7,34 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from ecotrace.dashboard.seed import seed_database
 from ecotrace.dashboard.service import DashboardService
+from ecotrace.platform import PlatformStore, create_platform_router
 
 STATIC_DIR = Path(__file__).parent / "static"
 
 
-def create_app(db_path: str = "ecotrace.db") -> FastAPI:
+def create_app(
+    db_path: str = "ecotrace.db",
+    *,
+    admin_token: Optional[str] = None,
+) -> FastAPI:
     """Create and configure the FastAPI application."""
     service = DashboardService(db_path=db_path)
+    platform_store = PlatformStore(db_path=db_path)
 
     app = FastAPI(
         title="EcoTrace AI Observability Dashboard",
         description="Developer LLM observability and analytics platform",
-        version="0.1.0",
+        version="0.1.2",
     )
     app.state.service = service
+    app.state.platform_store = platform_store
 
     app.add_middleware(
         CORSMiddleware,
@@ -152,6 +159,60 @@ def create_app(db_path: str = "ecotrace.db") -> FastAPI:
         """Return database storage, pricing, and system details."""
         return service.get_settings_info()
 
+    @api_router.get("/traces")
+    async def get_traces(
+        project: Optional[str] = Query(None),
+        status: Optional[str] = Query(None),
+        provider: Optional[str] = Query(None),
+        time_range: str = Query("all"),
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+    ) -> Dict[str, Any]:
+        """Query persisted logical traces with span/attempt summaries."""
+        return service.get_traces(
+            project=project,
+            status=status,
+            provider=provider,
+            time_range=time_range,
+            limit=limit,
+            offset=offset,
+        )
+
+    @api_router.get("/traces/{trace_id}")
+    async def get_trace_details(trace_id: str) -> Dict[str, Any]:
+        """Return complete span hierarchy and provider attempts for a single trace."""
+        details = service.get_trace_details(trace_id)
+        if details is None:
+            raise HTTPException(status_code=404, detail="Trace not found")
+        return details
+
+    @api_router.get("/providers")
+    async def get_provider_analytics(
+        time_range: str = Query("all"),
+        project: Optional[str] = Query(None),
+    ) -> Dict[str, Any]:
+        """Return trace-aware provider & model analytics."""
+        return service.get_provider_analytics(time_range=time_range, project=project)
+
+    @api_router.get("/intelligence")
+    async def get_intelligence(project: Optional[str] = Query(None)) -> Dict[str, Any]:
+        """Return workload inefficiency detection findings."""
+        return service.get_intelligence_findings(project=project)
+
+    @api_router.get("/optimizations")
+    async def get_optimizations(project: Optional[str] = Query(None)) -> Dict[str, Any]:
+        """Return structured optimization recommendations."""
+        return service.get_optimization_center(project=project)
+
+    @api_router.post("/optimizations/compare")
+    async def compare_optimizations(
+        payload: Dict[str, Any] = Body(...),
+    ) -> Dict[str, Any]:
+        """Compare baseline vs. optimized trace IDs."""
+        baseline_ids = payload.get("baseline_trace_ids", [])
+        optimized_ids = payload.get("optimized_trace_ids", [])
+        return service.compare_trace_sets(baseline_ids, optimized_ids)
+
     @api_router.post("/seed")
     async def seed_data() -> Dict[str, Any]:
         """Seed realistic developer sample observability events."""
@@ -164,8 +225,15 @@ def create_app(db_path: str = "ecotrace.db") -> FastAPI:
         service.clear_database()
         return {"status": "success", "message": "Database cleared"}
 
-    # Register API router strictly under /api
+    # Register API router strictly under /api and authenticated Platform API under /api/v1
     app.include_router(api_router, prefix="/api")
+    platform_router = create_platform_router(
+        storage=service.storage,
+        platform_store=platform_store,
+        cost_calculator=service.cost_calculator,
+        admin_token=admin_token,
+    )
+    app.include_router(platform_router, prefix="/api/v1")
 
     return app
 

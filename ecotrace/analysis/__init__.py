@@ -12,6 +12,13 @@ from ecotrace.analysis.similarity import (
     SimilarityPair,
 )
 from ecotrace.analysis.tokens import TokenAnalyzer, TokenStats
+from ecotrace.analysis.workload import (
+    AnalyticsFilter,
+    LatencySummary,
+    TokenCoverageSummary,
+    TraceAnalyticsReport,
+    WorkloadAnalyticsEngine,
+)
 
 __all__ = [
     "DuplicateDetector",
@@ -30,4 +37,9 @@ __all__ = [
     "EfficiencyReport",
     "WorkloadAnalyzer",
     "WorkloadReport",
+    "WorkloadAnalyticsEngine",
+    "AnalyticsFilter",
+    "TraceAnalyticsReport",
+    "LatencySummary",
+    "TokenCoverageSummary",
 ]

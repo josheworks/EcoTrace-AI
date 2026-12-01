@@ -1,17 +1,25 @@
-"""SQLite storage backend."""
+"""SQLite storage backend with relational trace persistence and safe migrations."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ecotrace.exceptions import StorageError
 from ecotrace.storage.base import BaseStorage
-from ecotrace.storage.models import RequestEvent
+from ecotrace.storage.models import (
+    ProviderAttempt,
+    RequestEvent,
+    Span,
+    TelemetryStatus,
+    Trace,
+    UsageSource,
+)
 
-_CREATE_TABLE = """
+_CREATE_REQUEST_EVENTS = """
 CREATE TABLE IF NOT EXISTS request_events (
     request_id   TEXT PRIMARY KEY,
     session_id   TEXT,
@@ -29,61 +37,250 @@ CREATE TABLE IF NOT EXISTS request_events (
 );
 """
 
-_CREATE_INDEX_SESSION = """
-CREATE INDEX IF NOT EXISTS idx_session_id ON request_events(session_id);
+_CREATE_MIGRATIONS = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
 """
 
-_CREATE_INDEX_PROVIDER = """
-CREATE INDEX IF NOT EXISTS idx_provider ON request_events(provider);
+_REQUEST_EVENT_EXTENSION_COLUMNS: List[Tuple[str, str]] = [
+    ("trace_id", "TEXT"),
+    ("span_id", "TEXT"),
+    ("attempt_id", "TEXT"),
+    ("project", "TEXT"),
+    ("status", "TEXT DEFAULT 'success'"),
+    ("error_type", "TEXT"),
+    ("error_message", "TEXT"),
+    ("usage_available", "INTEGER DEFAULT 0"),
+    ("usage_source", "TEXT DEFAULT 'unavailable'"),
+    ("reported_input_tokens", "INTEGER"),
+    ("reported_output_tokens", "INTEGER"),
+    ("reported_total_tokens", "INTEGER"),
+    ("content_captured", "INTEGER DEFAULT 1"),
+]
+
+_CREATE_TRACES = """
+CREATE TABLE IF NOT EXISTS traces (
+    trace_id          TEXT PRIMARY KEY,
+    session_id        TEXT,
+    project           TEXT,
+    name              TEXT NOT NULL,
+    started_at        TEXT NOT NULL,
+    ended_at          TEXT,
+    duration_ms       REAL,
+    status            TEXT NOT NULL,
+    error_type        TEXT,
+    error_message     TEXT,
+    metadata          TEXT DEFAULT '{}',
+    request_event_ids TEXT DEFAULT '[]'
+);
 """
+
+_CREATE_SPANS = """
+CREATE TABLE IF NOT EXISTS spans (
+    span_id        TEXT PRIMARY KEY,
+    trace_id       TEXT NOT NULL,
+    parent_span_id TEXT,
+    name           TEXT NOT NULL,
+    kind           TEXT NOT NULL DEFAULT 'custom',
+    started_at     TEXT NOT NULL,
+    ended_at       TEXT,
+    duration_ms    REAL,
+    status         TEXT NOT NULL,
+    error_type     TEXT,
+    error_message  TEXT,
+    metadata       TEXT DEFAULT '{}',
+    FOREIGN KEY (trace_id) REFERENCES traces(trace_id) ON DELETE CASCADE
+);
+"""
+
+_CREATE_ATTEMPTS = """
+CREATE TABLE IF NOT EXISTS provider_attempts (
+    attempt_id               TEXT PRIMARY KEY,
+    trace_id                 TEXT NOT NULL,
+    span_id                  TEXT NOT NULL,
+    provider                 TEXT NOT NULL,
+    model                    TEXT NOT NULL,
+    attempt_number           INTEGER NOT NULL DEFAULT 1,
+    started_at               TEXT NOT NULL,
+    ended_at                 TEXT,
+    latency_ms               REAL,
+    ttft_ms                  REAL,
+    status                   TEXT NOT NULL,
+    error_type               TEXT,
+    error_message            TEXT,
+    is_retry                 INTEGER NOT NULL DEFAULT 0,
+    is_fallback              INTEGER NOT NULL DEFAULT 0,
+    is_streaming             INTEGER NOT NULL DEFAULT 0,
+    reported_input_tokens    INTEGER,
+    reported_output_tokens   INTEGER,
+    reported_total_tokens    INTEGER,
+    usage_available          INTEGER NOT NULL DEFAULT 0,
+    usage_source             TEXT NOT NULL DEFAULT 'unavailable',
+    estimated_input_tokens   INTEGER,
+    estimated_output_tokens  INTEGER,
+    estimated_total_tokens   INTEGER,
+    estimated_cost_usd       REAL,
+    request_hash             TEXT,
+    prompt                   TEXT,
+    response                 TEXT,
+    content_captured         INTEGER NOT NULL DEFAULT 0,
+    metadata                 TEXT DEFAULT '{}',
+    FOREIGN KEY (trace_id) REFERENCES traces(trace_id) ON DELETE CASCADE,
+    FOREIGN KEY (span_id) REFERENCES spans(span_id) ON DELETE CASCADE
+);
+"""
+
+_INDEX_STATEMENTS = [
+    "CREATE INDEX IF NOT EXISTS idx_session_id ON request_events(session_id);",
+    "CREATE INDEX IF NOT EXISTS idx_provider ON request_events(provider);",
+    "CREATE INDEX IF NOT EXISTS idx_request_events_trace_id ON request_events(trace_id);",
+    "CREATE INDEX IF NOT EXISTS idx_request_events_project ON request_events(project);",
+    "CREATE INDEX IF NOT EXISTS idx_traces_session_started ON traces(session_id, started_at);",
+    "CREATE INDEX IF NOT EXISTS idx_traces_project_started ON traces(project, started_at);",
+    "CREATE INDEX IF NOT EXISTS idx_traces_status ON traces(status);",
+    "CREATE INDEX IF NOT EXISTS idx_spans_trace_started ON spans(trace_id, started_at);",
+    "CREATE INDEX IF NOT EXISTS idx_attempts_trace_num ON provider_attempts(trace_id, attempt_number);",
+    "CREATE INDEX IF NOT EXISTS idx_attempts_span_num ON provider_attempts(span_id, attempt_number);",
+    "CREATE INDEX IF NOT EXISTS idx_attempts_provider_status ON provider_attempts(provider, status);",
+]
+
+
+def _parse_dt(value: Optional[str], fallback_now: bool = False) -> Optional[datetime]:
+    if not value:
+        return datetime.now(timezone.utc) if fallback_now else None
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _parse_json(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return default
 
 
 class SQLiteStorage(BaseStorage):
-    """SQLite-backed persistent storage for request events."""
+    """Thread-safe SQLite-backed persistent storage for events, traces, spans, and attempts."""
 
     def __init__(self, db_path: str = "ecotrace.db") -> None:
         self._db_path = db_path
+        self._lock = threading.RLock()
         try:
             self._conn = sqlite3.connect(db_path, check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute(_CREATE_TABLE)
-            self._conn.execute(_CREATE_INDEX_SESSION)
-            self._conn.execute(_CREATE_INDEX_PROVIDER)
-            self._conn.commit()
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._run_migrations()
         except sqlite3.Error as exc:
             raise StorageError(f"Failed to initialize SQLite storage: {exc}") from exc
 
+    def _run_migrations(self) -> None:
+        """Apply ordered, idempotent schema migrations safely on new or existing DBs."""
+        with self._lock:
+            self._conn.execute(_CREATE_REQUEST_EVENTS)
+            self._conn.execute(_CREATE_MIGRATIONS)
+
+            applied = {
+                row["version"]
+                for row in self._conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+
+            if 1 not in applied:
+                existing_cols = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(request_events)").fetchall()
+                }
+                for col_name, col_def in _REQUEST_EVENT_EXTENSION_COLUMNS:
+                    if col_name not in existing_cols:
+                        self._conn.execute(
+                            f"ALTER TABLE request_events ADD COLUMN {col_name} {col_def};"
+                        )
+                self._conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                    (1, "extend_request_events_for_traces", datetime.now(timezone.utc).isoformat()),
+                )
+
+            if 2 not in applied:
+                self._conn.execute(_CREATE_TRACES)
+                self._conn.execute(_CREATE_SPANS)
+                self._conn.execute(_CREATE_ATTEMPTS)
+                for stmt in _INDEX_STATEMENTS:
+                    self._conn.execute(stmt)
+                self._conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                    (2, "create_traces_spans_attempts", datetime.now(timezone.utc).isoformat()),
+                )
+            else:
+                for stmt in _INDEX_STATEMENTS:
+                    self._conn.execute(stmt)
+
+            self._conn.commit()
+
+    def get_schema_version(self) -> int:
+        """Return the highest applied schema migration version."""
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+
+    # --- Legacy RequestEvent CRUD ---
+
     def save_event(self, event: RequestEvent) -> None:
         """Insert or replace an event in the database."""
-        try:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO request_events
-                    (request_id, session_id, timestamp, provider, model,
-                     prompt, response, input_tokens, output_tokens,
-                     total_tokens, latency_ms, request_hash, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event.request_id,
-                    event.session_id,
-                    event.timestamp.isoformat() if event.timestamp else None,
-                    event.provider,
-                    event.model,
-                    json.dumps(event.prompt, default=str),
-                    event.response,
-                    event.input_tokens,
-                    event.output_tokens,
-                    event.total_tokens,
-                    event.latency_ms,
-                    event.request_hash,
-                    json.dumps(event.metadata, default=str),
-                ),
-            )
-            self._conn.commit()
-        except sqlite3.Error as exc:
-            raise StorageError(f"Failed to save event: {exc}") from exc
+        with self._lock:
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO request_events
+                        (request_id, session_id, timestamp, provider, model,
+                         prompt, response, input_tokens, output_tokens,
+                         total_tokens, latency_ms, request_hash, metadata,
+                         trace_id, span_id, attempt_id, project, status,
+                         error_type, error_message, usage_available, usage_source,
+                         reported_input_tokens, reported_output_tokens,
+                         reported_total_tokens, content_captured)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event.request_id,
+                        event.session_id,
+                        event.timestamp.isoformat() if event.timestamp else datetime.now(timezone.utc).isoformat(),
+                        event.provider,
+                        event.model,
+                        json.dumps(event.prompt, default=str),
+                        event.response,
+                        event.input_tokens,
+                        event.output_tokens,
+                        event.total_tokens,
+                        event.latency_ms,
+                        event.request_hash,
+                        json.dumps(event.metadata, default=str),
+                        event.trace_id,
+                        event.span_id,
+                        event.attempt_id,
+                        event.project,
+                        event.status,
+                        event.error_type,
+                        event.error_message,
+                        1 if event.usage_available else 0,
+                        event.usage_source,
+                        event.reported_input_tokens,
+                        event.reported_output_tokens,
+                        event.reported_total_tokens,
+                        1 if event.content_captured else 0,
+                    ),
+                )
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to save event: {exc}") from exc
 
     def _row_to_event(self, row: sqlite3.Row) -> RequestEvent:
         """Convert a database row to a RequestEvent."""
@@ -93,24 +290,17 @@ class SQLiteStorage(BaseStorage):
         except (json.JSONDecodeError, TypeError):
             prompt = prompt_raw
 
-        metadata_raw = row["metadata"]
-        try:
-            metadata = json.loads(metadata_raw)
-        except (json.JSONDecodeError, TypeError):
+        metadata = _parse_json(row["metadata"], {})
+        if not isinstance(metadata, dict):
             metadata = {}
 
-        ts = row["timestamp"]
-        if ts:
-            timestamp = datetime.fromisoformat(ts)
-            if timestamp.tzinfo is None:
-                timestamp = timestamp.replace(tzinfo=timezone.utc)
-        else:
-            timestamp = datetime.now(timezone.utc)
+        timestamp = _parse_dt(row["timestamp"], fallback_now=True)
+        keys = set(row.keys())
 
         return RequestEvent(
             request_id=row["request_id"],
             session_id=row["session_id"],
-            timestamp=timestamp,
+            timestamp=timestamp or datetime.now(timezone.utc),
             provider=row["provider"],
             model=row["model"],
             prompt=prompt,
@@ -121,20 +311,34 @@ class SQLiteStorage(BaseStorage):
             latency_ms=row["latency_ms"],
             request_hash=row["request_hash"],
             metadata=metadata,
+            trace_id=row["trace_id"] if "trace_id" in keys else None,
+            span_id=row["span_id"] if "span_id" in keys else None,
+            attempt_id=row["attempt_id"] if "attempt_id" in keys else None,
+            project=row["project"] if "project" in keys else None,
+            status=(row["status"] or TelemetryStatus.SUCCESS.value) if "status" in keys else TelemetryStatus.SUCCESS.value,
+            error_type=row["error_type"] if "error_type" in keys else None,
+            error_message=row["error_message"] if "error_message" in keys else None,
+            usage_available=bool(row["usage_available"]) if "usage_available" in keys else False,
+            usage_source=(row["usage_source"] or UsageSource.UNAVAILABLE.value) if "usage_source" in keys else UsageSource.UNAVAILABLE.value,
+            reported_input_tokens=row["reported_input_tokens"] if "reported_input_tokens" in keys else None,
+            reported_output_tokens=row["reported_output_tokens"] if "reported_output_tokens" in keys else None,
+            reported_total_tokens=row["reported_total_tokens"] if "reported_total_tokens" in keys else None,
+            content_captured=bool(row["content_captured"]) if "content_captured" in keys else True,
         )
 
     def get_event(self, request_id: str) -> Optional[RequestEvent]:
         """Retrieve an event by request ID."""
-        try:
-            row = self._conn.execute(
-                "SELECT * FROM request_events WHERE request_id = ?",
-                (request_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            return self._row_to_event(row)
-        except sqlite3.Error as exc:
-            raise StorageError(f"Failed to get event: {exc}") from exc
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM request_events WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return self._row_to_event(row)
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to get event: {exc}") from exc
 
     def get_events(
         self,
@@ -161,11 +365,12 @@ class SQLiteStorage(BaseStorage):
         query = f"SELECT * FROM request_events {where} ORDER BY timestamp DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
 
-        try:
-            rows = self._conn.execute(query, params).fetchall()
-            return [self._row_to_event(r) for r in rows]
-        except sqlite3.Error as exc:
-            raise StorageError(f"Failed to query events: {exc}") from exc
+        with self._lock:
+            try:
+                rows = self._conn.execute(query, params).fetchall()
+                return [self._row_to_event(r) for r in rows]
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to query events: {exc}") from exc
 
     def count_events(
         self,
@@ -189,20 +394,398 @@ class SQLiteStorage(BaseStorage):
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"SELECT COUNT(*) FROM request_events {where}"
 
-        try:
-            row = self._conn.execute(query, params).fetchone()
-            return row[0] if row else 0
-        except sqlite3.Error as exc:
-            raise StorageError(f"Failed to count events: {exc}") from exc
+        with self._lock:
+            try:
+                row = self._conn.execute(query, params).fetchone()
+                return row[0] if row else 0
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to count events: {exc}") from exc
+
+    # --- Trace / Span / ProviderAttempt CRUD ---
+
+    def _upsert_trace_row(self, trace: Trace) -> None:
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO traces
+                (trace_id, session_id, project, name, started_at, ended_at,
+                 duration_ms, status, error_type, error_message, metadata,
+                 request_event_ids)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trace.trace_id,
+                trace.session_id,
+                trace.project,
+                trace.name,
+                trace.started_at.isoformat() if trace.started_at else datetime.now(timezone.utc).isoformat(),
+                trace.ended_at.isoformat() if trace.ended_at else None,
+                trace.duration_ms,
+                trace.status,
+                trace.error_type,
+                trace.error_message,
+                json.dumps(trace.metadata, default=str),
+                json.dumps(trace.request_event_ids, default=str),
+            ),
+        )
+
+    def _upsert_span_row(self, span: Span) -> None:
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO spans
+                (span_id, trace_id, parent_span_id, name, kind, started_at,
+                 ended_at, duration_ms, status, error_type, error_message, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                span.span_id,
+                span.trace_id,
+                span.parent_span_id,
+                span.name,
+                span.kind,
+                span.started_at.isoformat() if span.started_at else datetime.now(timezone.utc).isoformat(),
+                span.ended_at.isoformat() if span.ended_at else None,
+                span.duration_ms,
+                span.status,
+                span.error_type,
+                span.error_message,
+                json.dumps(span.metadata, default=str),
+            ),
+        )
+
+    def _upsert_attempt_row(self, attempt: ProviderAttempt) -> None:
+        prompt_serialized = (
+            json.dumps(attempt.prompt, default=str)
+            if attempt.prompt is not None
+            else None
+        )
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO provider_attempts
+                (attempt_id, trace_id, span_id, provider, model, attempt_number,
+                 started_at, ended_at, latency_ms, ttft_ms, status, error_type,
+                 error_message, is_retry, is_fallback, is_streaming,
+                 reported_input_tokens, reported_output_tokens, reported_total_tokens,
+                 usage_available, usage_source, estimated_input_tokens,
+                 estimated_output_tokens, estimated_total_tokens, estimated_cost_usd,
+                 request_hash, prompt, response, content_captured, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                attempt.attempt_id,
+                attempt.trace_id,
+                attempt.span_id,
+                attempt.provider,
+                attempt.model,
+                attempt.attempt_number,
+                attempt.started_at.isoformat() if attempt.started_at else datetime.now(timezone.utc).isoformat(),
+                attempt.ended_at.isoformat() if attempt.ended_at else None,
+                attempt.latency_ms,
+                attempt.ttft_ms,
+                attempt.status,
+                attempt.error_type,
+                attempt.error_message,
+                1 if attempt.is_retry else 0,
+                1 if attempt.is_fallback else 0,
+                1 if attempt.is_streaming else 0,
+                attempt.reported_input_tokens,
+                attempt.reported_output_tokens,
+                attempt.reported_total_tokens,
+                1 if attempt.usage_available else 0,
+                attempt.usage_source,
+                attempt.estimated_input_tokens,
+                attempt.estimated_output_tokens,
+                attempt.estimated_total_tokens,
+                attempt.estimated_cost_usd,
+                attempt.request_hash,
+                prompt_serialized,
+                attempt.response,
+                1 if attempt.content_captured else 0,
+                json.dumps(attempt.metadata, default=str),
+            ),
+        )
+
+    def save_trace(self, trace: Trace) -> None:
+        """Persist a trace and all its spans and provider attempts atomically."""
+        with self._lock:
+            try:
+                self._upsert_trace_row(trace)
+                for span in trace.spans:
+                    span.trace_id = trace.trace_id
+                    self._upsert_span_row(span)
+                    for attempt in span.attempts:
+                        attempt.trace_id = trace.trace_id
+                        attempt.span_id = span.span_id
+                        self._upsert_attempt_row(attempt)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"Failed to save trace: {exc}") from exc
+
+    def save_span(self, span: Span) -> None:
+        """Persist a span and its attempts."""
+        with self._lock:
+            try:
+                self._upsert_span_row(span)
+                for attempt in span.attempts:
+                    attempt.trace_id = span.trace_id
+                    attempt.span_id = span.span_id
+                    self._upsert_attempt_row(attempt)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"Failed to save span: {exc}") from exc
+
+    def save_attempt(self, attempt: ProviderAttempt) -> None:
+        """Persist a single provider attempt."""
+        with self._lock:
+            try:
+                self._upsert_attempt_row(attempt)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"Failed to save attempt: {exc}") from exc
+
+    def _row_to_attempt(self, row: sqlite3.Row) -> ProviderAttempt:
+        prompt_raw = row["prompt"]
+        prompt = _parse_json(prompt_raw, prompt_raw) if prompt_raw is not None else None
+        metadata = _parse_json(row["metadata"], {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+
+        return ProviderAttempt(
+            attempt_id=row["attempt_id"],
+            trace_id=row["trace_id"],
+            span_id=row["span_id"],
+            provider=row["provider"],
+            model=row["model"],
+            attempt_number=row["attempt_number"],
+            started_at=_parse_dt(row["started_at"], fallback_now=True) or datetime.now(timezone.utc),
+            ended_at=_parse_dt(row["ended_at"]),
+            latency_ms=row["latency_ms"],
+            ttft_ms=row["ttft_ms"],
+            status=row["status"],
+            error_type=row["error_type"],
+            error_message=row["error_message"],
+            is_retry=bool(row["is_retry"]),
+            is_fallback=bool(row["is_fallback"]),
+            is_streaming=bool(row["is_streaming"]),
+            reported_input_tokens=row["reported_input_tokens"],
+            reported_output_tokens=row["reported_output_tokens"],
+            reported_total_tokens=row["reported_total_tokens"],
+            usage_available=bool(row["usage_available"]),
+            usage_source=row["usage_source"],
+            estimated_input_tokens=row["estimated_input_tokens"],
+            estimated_output_tokens=row["estimated_output_tokens"],
+            estimated_total_tokens=row["estimated_total_tokens"],
+            estimated_cost_usd=row["estimated_cost_usd"],
+            request_hash=row["request_hash"],
+            prompt=prompt,
+            response=row["response"],
+            content_captured=bool(row["content_captured"]),
+            metadata=metadata,
+        )
+
+    def _row_to_span(
+        self, row: sqlite3.Row, attempts: Optional[List[ProviderAttempt]] = None
+    ) -> Span:
+        metadata = _parse_json(row["metadata"], {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        return Span(
+            span_id=row["span_id"],
+            trace_id=row["trace_id"],
+            parent_span_id=row["parent_span_id"],
+            name=row["name"],
+            kind=row["kind"],
+            started_at=_parse_dt(row["started_at"], fallback_now=True) or datetime.now(timezone.utc),
+            ended_at=_parse_dt(row["ended_at"]),
+            duration_ms=row["duration_ms"],
+            status=row["status"],
+            error_type=row["error_type"],
+            error_message=row["error_message"],
+            metadata=metadata,
+            attempts=attempts or [],
+        )
+
+    def _row_to_trace(self, row: sqlite3.Row, spans: List[Span]) -> Trace:
+        metadata = _parse_json(row["metadata"], {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        event_ids = _parse_json(row["request_event_ids"], [])
+        if not isinstance(event_ids, list):
+            event_ids = []
+        return Trace(
+            trace_id=row["trace_id"],
+            session_id=row["session_id"],
+            project=row["project"],
+            name=row["name"],
+            started_at=_parse_dt(row["started_at"], fallback_now=True) or datetime.now(timezone.utc),
+            ended_at=_parse_dt(row["ended_at"]),
+            duration_ms=row["duration_ms"],
+            status=row["status"],
+            error_type=row["error_type"],
+            error_message=row["error_message"],
+            metadata=metadata,
+            spans=spans,
+            request_event_ids=event_ids,
+        )
+
+    def get_spans(self, trace_id: str) -> List[Span]:
+        """Retrieve spans (and nested attempts) for a trace."""
+        with self._lock:
+            try:
+                span_rows = self._conn.execute(
+                    "SELECT * FROM spans WHERE trace_id = ? ORDER BY started_at ASC",
+                    (trace_id,),
+                ).fetchall()
+                attempt_rows = self._conn.execute(
+                    "SELECT * FROM provider_attempts WHERE trace_id = ? ORDER BY attempt_number ASC, started_at ASC",
+                    (trace_id,),
+                ).fetchall()
+                attempts_by_span: Dict[str, List[ProviderAttempt]] = {}
+                for ar in attempt_rows:
+                    att = self._row_to_attempt(ar)
+                    attempts_by_span.setdefault(att.span_id, []).append(att)
+                return [
+                    self._row_to_span(sr, attempts_by_span.get(sr["span_id"], []))
+                    for sr in span_rows
+                ]
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to get spans: {exc}") from exc
+
+    def get_trace(self, trace_id: str) -> Optional[Trace]:
+        """Retrieve a full trace with nested spans and attempts."""
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM traces WHERE trace_id = ?",
+                    (trace_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                spans = self.get_spans(trace_id)
+                return self._row_to_trace(row, spans)
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to get trace: {exc}") from exc
+
+    def get_traces(
+        self,
+        session_id: Optional[str] = None,
+        project: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[Trace]:
+        """Query traces with optional filters."""
+        clauses = []
+        params: list = []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if project is not None:
+            clauses.append("project = ?")
+            params.append(project)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"SELECT * FROM traces {where} ORDER BY started_at DESC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+
+        with self._lock:
+            try:
+                rows = self._conn.execute(query, params).fetchall()
+                return [self._row_to_trace(r, self.get_spans(r["trace_id"])) for r in rows]
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to query traces: {exc}") from exc
+
+    def count_traces(
+        self,
+        session_id: Optional[str] = None,
+        project: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> int:
+        """Count traces matching optional filters."""
+        clauses = []
+        params: list = []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if project is not None:
+            clauses.append("project = ?")
+            params.append(project)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"SELECT COUNT(*) FROM traces {where}"
+
+        with self._lock:
+            try:
+                row = self._conn.execute(query, params).fetchone()
+                return row[0] if row else 0
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to count traces: {exc}") from exc
+
+    def get_attempts(
+        self,
+        trace_id: Optional[str] = None,
+        span_id: Optional[str] = None,
+        provider: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[ProviderAttempt]:
+        """Query provider attempts with optional filters."""
+        clauses = []
+        params: list = []
+        if trace_id is not None:
+            clauses.append("trace_id = ?")
+            params.append(trace_id)
+        if span_id is not None:
+            clauses.append("span_id = ?")
+            params.append(span_id)
+        if provider is not None:
+            clauses.append("provider = ?")
+            params.append(provider)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"SELECT * FROM provider_attempts {where} ORDER BY started_at ASC, attempt_number ASC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+
+        with self._lock:
+            try:
+                rows = self._conn.execute(query, params).fetchall()
+                return [self._row_to_attempt(r) for r in rows]
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to query attempts: {exc}") from exc
 
     def clear(self) -> None:
-        """Delete all events."""
-        try:
-            self._conn.execute("DELETE FROM request_events")
-            self._conn.commit()
-        except sqlite3.Error as exc:
-            raise StorageError(f"Failed to clear events: {exc}") from exc
+        """Delete all stored telemetry records."""
+        with self._lock:
+            try:
+                self._conn.execute("DELETE FROM provider_attempts")
+                self._conn.execute("DELETE FROM spans")
+                self._conn.execute("DELETE FROM traces")
+                self._conn.execute("DELETE FROM request_events")
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to clear storage: {exc}") from exc
+
+    def delete_project_data(self, project: str) -> int:
+        """Delete only telemetry records belonging strictly to `project`."""
+        with self._lock:
+            try:
+                cur_t = self._conn.execute("DELETE FROM traces WHERE project = ?", (project,))
+                cur_e = self._conn.execute("DELETE FROM request_events WHERE project = ?", (project,))
+                self._conn.commit()
+                return cur_t.rowcount + cur_e.rowcount
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"Failed to delete project telemetry: {exc}") from exc
 
     def close(self) -> None:
         """Close the database connection."""
-        self._conn.close()
+        with self._lock:
+            self._conn.close()

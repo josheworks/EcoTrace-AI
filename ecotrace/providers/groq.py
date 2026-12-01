@@ -2,82 +2,42 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict
 
-from ecotrace.capture.request import RequestCapture
 from ecotrace.capture.response import ResponseCapture
-from ecotrace.providers.base import BaseProvider
+from ecotrace.providers.base import _read_field, _safe_float
+from ecotrace.providers.openai_compatible import OpenAICompatibleProvider
 
 
-class GroqProvider(BaseProvider):
-    """Provider integration for Groq.
+class GroqProvider(OpenAICompatibleProvider):
+    """Provider integration for Groq (OpenAI-compatible chat API + x_groq timings)."""
 
-    Normalizes Groq-specific request/response formats into
-    EcoTrace's provider-agnostic data model.
-    Groq uses an OpenAI-compatible API format.
-    """
+    aliases = ()
 
-    @property
-    def name(self) -> str:
-        return "groq"
+    def __init__(self) -> None:
+        super().__init__(provider_name="groq")
 
-    def normalize_request(
-        self,
-        prompt: Union[str, List[Dict[str, Any]]],
-        model: str,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> RequestCapture:
-        """Normalize a Groq request."""
-        if isinstance(prompt, str):
-            messages = [{"role": "user", "content": prompt}]
-        else:
-            messages = prompt
+    def extract_usage_metadata(self, raw_response: Any) -> Dict[str, Any]:
+        details = super().extract_usage_metadata(raw_response)
+        x_groq = _read_field(raw_response, "x_groq")
+        usage = _read_field(x_groq, "usage") if x_groq is not None else _read_field(raw_response, "usage")
+        if usage is not None:
+            timing: Dict[str, float] = {}
+            for key in ("queue_time", "prompt_time", "completion_time", "total_time"):
+                val = _safe_float(_read_field(usage, key))
+                if val is not None:
+                    timing[key] = val
+            if timing:
+                details["groq_timing_seconds"] = timing
+        if x_groq is not None:
+            req_id = _read_field(x_groq, "id")
+            if req_id is not None:
+                details["groq_request_id"] = str(req_id)
+        return details
 
-        return RequestCapture(
-            prompt=messages,
-            provider=self.name,
-            model=model,
-            metadata=metadata or {},
-        )
-
-    def normalize_response(
-        self,
-        raw_response: Any,
-    ) -> ResponseCapture:
-        """Normalize a Groq API response.
-
-        Groq uses OpenAI-compatible response format.
-        """
-        if isinstance(raw_response, str):
-            return ResponseCapture(response=raw_response)
-
-        if isinstance(raw_response, dict):
-
-            usage = raw_response.get("usage", {})
-            choices = raw_response.get("choices", [])
-            content = None
-            if choices:
-                message = choices[0].get("message", {})
-                content = message.get("content")
-            return ResponseCapture(
-                response=content,
-                input_tokens=usage.get("prompt_tokens", 0),
-                output_tokens=usage.get("completion_tokens", 0),
-                total_tokens=usage.get("total_tokens", 0),
-                provider_metadata=raw_response,
-            )
-
-        try:
-            usage = getattr(raw_response, "usage", None)
-            choices = getattr(raw_response, "choices", [])
-            content = None
-            if choices:
-                content = getattr(choices[0].message, "content", None)
-            return ResponseCapture(
-                response=content,
-                input_tokens=getattr(usage, "prompt_tokens", 0) if usage else 0,
-                output_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
-                total_tokens=getattr(usage, "total_tokens", 0) if usage else 0,
-            )
-        except (AttributeError, IndexError):
-            return ResponseCapture(provider_metadata={"raw": str(raw_response)})
+    def normalize_response(self, raw_response: Any) -> ResponseCapture:
+        cap = super().normalize_response(raw_response)
+        extra = self.extract_usage_metadata(raw_response)
+        if extra:
+            cap.provider_metadata["usage_details"] = extra
+        return cap

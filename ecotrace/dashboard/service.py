@@ -17,13 +17,17 @@ from ecotrace.analysis.duplicates import DuplicateDetector
 from ecotrace.analysis.efficiency import EfficiencyAnalyzer
 from ecotrace.analysis.latency import LatencyAnalyzer
 from ecotrace.analysis.tokens import TokenAnalyzer
+from ecotrace.analysis.workload import AnalyticsFilter, WorkloadAnalyticsEngine
+from ecotrace.detection.engine import InefficiencyDetectionEngine
 from ecotrace.impact.carbon import CarbonEstimator
 from ecotrace.impact.cost import CostCalculator
 from ecotrace.impact.ecoscore import EcoScoreCalculator
 from ecotrace.impact.energy import EnergyEstimator
+from ecotrace.optimization.advisor import OptimizationAdvisor
+from ecotrace.optimization.measurement import OptimizationMeasurer
 from ecotrace.optimization.strategies import CachingStrategy
 from ecotrace.storage.base import BaseStorage
-from ecotrace.storage.models import RequestEvent
+from ecotrace.storage.models import RequestEvent, Trace
 from ecotrace.storage.sqlite import SQLiteStorage
 
 
@@ -929,8 +933,106 @@ class DashboardService:
         }
 
     def clear_database(self) -> None:
-        """Clear all stored events from database."""
+        """Clear all stored events and traces from database."""
         self.storage.clear()
+
+    def _get_all_traces(self, project: Optional[str] = None, limit: int = 10000) -> List[Trace]:
+        try:
+            return self.storage.get_traces(project=project, limit=limit)
+        except NotImplementedError:
+            return []
+
+    def get_traces(
+        self,
+        project: Optional[str] = None,
+        status: Optional[str] = None,
+        provider: Optional[str] = None,
+        time_range: str = "all",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """List logical traces with span/attempt summaries."""
+        all_traces = self._get_all_traces(project=project)
+        engine = WorkloadAnalyticsEngine(cost_calculator=self.cost_calculator)
+        filtered = engine.filter_traces(
+            all_traces,
+            AnalyticsFilter(project=project, provider=provider, time_range=time_range),
+        )
+        if status and status != "all":
+            filtered = [t for t in filtered if t.status == status]
+
+        total = len(filtered)
+        page = filtered[offset : offset + limit]
+        rows = []
+        for t in page:
+            rows.append(
+                {
+                    "trace_id": t.trace_id,
+                    "name": t.name,
+                    "project": t.project,
+                    "session_id": t.session_id,
+                    "status": t.status,
+                    "started_at": t.started_at.isoformat() if t.started_at else None,
+                    "ended_at": t.ended_at.isoformat() if t.ended_at else None,
+                    "duration_ms": t.duration_ms,
+                    "span_count": len(t.spans),
+                    "total_attempts": t.total_attempts,
+                    "failed_attempts": t.failed_attempts,
+                    "successful_attempts": t.successful_attempts,
+                    "final_provider": t.final_provider,
+                    "final_model": t.final_model,
+                    "usage_summary": t.usage_summary,
+                }
+            )
+        return {"total": total, "limit": limit, "offset": offset, "traces": rows}
+
+    def get_trace_details(self, trace_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve complete hierarchical trace details (spans + provider attempts)."""
+        try:
+            trace = self.storage.get_trace(trace_id)
+        except NotImplementedError:
+            return None
+        if trace is None:
+            return None
+        return trace.to_dict()
+
+    def get_provider_analytics(
+        self, time_range: str = "all", project: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Compute provider & model analytics from logical traces without double counting."""
+        traces = self._get_all_traces(project=project)
+        engine = WorkloadAnalyticsEngine(cost_calculator=self.cost_calculator)
+        report = engine.analyze(
+            traces, AnalyticsFilter(project=project, time_range=time_range)
+        )
+        return report.to_dict()
+
+    def get_intelligence_findings(self, project: Optional[str] = None) -> Dict[str, Any]:
+        """Run M3 inefficiency detectors over stored traces."""
+        traces = self._get_all_traces(project=project)
+        det = InefficiencyDetectionEngine(cost_calculator=self.cost_calculator)
+        return det.detect(traces, project=project).to_dict()
+
+    def get_optimization_center(self, project: Optional[str] = None) -> Dict[str, Any]:
+        """Return M4 structured recommendations over stored traces."""
+        traces = self._get_all_traces(project=project)
+        advisor = OptimizationAdvisor(cost_calculator=self.cost_calculator)
+        recs = advisor.recommend(traces, project=project)
+        return {
+            "total": len(recs),
+            "recommendations": [r.to_dict() for r in recs],
+        }
+
+    def compare_trace_sets(
+        self,
+        baseline_trace_ids: List[str],
+        optimized_trace_ids: List[str],
+    ) -> Dict[str, Any]:
+        """Measure before/after differences between two sets of persisted traces."""
+        baseline = [t for tid in baseline_trace_ids if (t := self.storage.get_trace(tid)) is not None]
+        optimized = [t for tid in optimized_trace_ids if (t := self.storage.get_trace(tid)) is not None]
+        measurer = OptimizationMeasurer(cost_calculator=self.cost_calculator)
+        return measurer.compare(baseline, optimized).to_dict()
 
     def close(self) -> None:
         """Close storage resources."""
