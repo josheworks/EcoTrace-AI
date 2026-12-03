@@ -8,7 +8,7 @@ from ecotrace.analysis.report import WorkloadReport
 class TestEndToEndPipeline(unittest.TestCase):
     def test_full_pipeline_analysis(self):
         """Test complete pipeline from tracking events to generating unified WorkloadReport."""
-        eco = EcoTrace(project="e2e-test")
+        eco = EcoTrace(project="e2e-test", capture_content=True)
 
         # 1. Track realistic mix of requests (duplicates, similar requests, high context)
         mock_resp = {

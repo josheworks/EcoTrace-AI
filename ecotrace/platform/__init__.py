@@ -9,6 +9,7 @@ from ecotrace.platform.deployment import (
 )
 from ecotrace.platform.models import APIKeyRecord, Project
 from ecotrace.platform.store import PlatformStore
+from ecotrace.platform.usage import PersistentUsageLedger, QuotaPolicy, QuotaStatus
 
 __all__ = [
     "Project",
@@ -18,5 +19,8 @@ __all__ = [
     "DeploymentConfig",
     "TelemetryBatchProcessor",
     "UsageMeter",
+    "PersistentUsageLedger",
+    "QuotaPolicy",
+    "QuotaStatus",
     "enforce_retention",
 ]

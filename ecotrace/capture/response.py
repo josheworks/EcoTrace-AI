@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 from ecotrace.storage.models import UsageSource
-from ecotrace.utils.sanitization import RedactionConfig, redact_secrets
+from ecotrace.utils.sanitization import RedactionConfig, redact_secrets, sanitize_content
 
 
 @dataclass
@@ -14,7 +14,8 @@ class ResponseCapture:
     """Captures and normalizes AI response data.
 
     Separates provider-reported usage from missing/unavailable usage while
-    preserving integer token fields for legacy consumers.
+    preserving integer token fields for legacy consumers, and sanitizes
+    response text and provider metadata by default.
     """
 
     response: Optional[str] = None
@@ -33,9 +34,10 @@ class ResponseCapture:
     is_streaming: bool = False
     ttft_ms: Optional[float] = None
     redaction_config: Optional[RedactionConfig] = field(default=None, repr=False)
+    sanitize_content_enabled: bool = field(default=True, repr=False)
 
     def __post_init__(self) -> None:
-        """Normalize usage availability, reported token counts, and sanitize metadata."""
+        """Normalize usage availability, reported token counts, and sanitize payloads."""
         has_reported = any(
             val is not None
             for val in (
@@ -88,6 +90,9 @@ class ResponseCapture:
                 self.reported_total_tokens = None
                 if self.usage_source is None:
                     self.usage_source = UsageSource.UNAVAILABLE.value
+
+        if self.sanitize_content_enabled and self.response is not None:
+            self.response = sanitize_content(self.response, config=self.redaction_config)
 
         if self.provider_metadata:
             self.provider_metadata = redact_secrets(

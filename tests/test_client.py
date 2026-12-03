@@ -23,8 +23,8 @@ class TestClient(unittest.TestCase):
         self.assertFalse(eco.config.enabled)
 
     def test_basic_tracking(self):
-        """Test tracking a simple request."""
-        eco = EcoTrace()
+        """Test tracking a simple request with explicit content capture opt-in."""
+        eco = EcoTrace(capture_content=True)
         result = eco.track(
             provider="openai",
             model="gpt-4o-mini",

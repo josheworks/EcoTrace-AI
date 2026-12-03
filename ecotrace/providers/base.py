@@ -102,12 +102,26 @@ def normalize_openai_compatible_response(
         first_choice = choices[0]
         finish_reason = _read_field(first_choice, "finish_reason")
         message = _read_field(first_choice, "message")
+        raw_content: Any = None
         if message is not None:
-            content = _read_field(message, "content")
+            raw_content = _read_field(message, "content")
         else:
             delta = _read_field(first_choice, "delta")
             if delta is not None:
-                content = _read_field(delta, "content")
+                raw_content = _read_field(delta, "content")
+
+        if isinstance(raw_content, list):
+            parts: List[str] = []
+            for item in raw_content:
+                if isinstance(item, str):
+                    parts.append(item)
+                else:
+                    text_val = _read_field(item, "text")
+                    if isinstance(text_val, str):
+                        parts.append(text_val)
+            content = "\n".join(parts) if parts else None
+        elif raw_content is not None:
+            content = str(raw_content)
 
     in_tok = _safe_int(_read_field(usage, "prompt_tokens")) if usage is not None else None
     out_tok = _safe_int(_read_field(usage, "completion_tokens")) if usage is not None else None

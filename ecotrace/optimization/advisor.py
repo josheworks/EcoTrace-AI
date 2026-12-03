@@ -43,7 +43,10 @@ class StructuredRecommendation:
     verification_method: str
     priority: str = "medium"
     project: Optional[str] = None
+    affected_request_count: int = 0
     status: str = "proposed"  # 'proposed', 'accepted', 'dismissed', 'verified'
+    recommendation_label: str = "Recommended optimization"
+    benefit_type: str = "Estimated opportunity"
     recommendation_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -56,6 +59,9 @@ class StructuredRecommendation:
             "explanation": self.explanation,
             "evidence": self.evidence,
             "expected_benefit": self.expected_benefit,
+            "affected_request_count": self.affected_request_count,
+            "recommendation_label": self.recommendation_label,
+            "benefit_type": self.benefit_type,
             "confidence": round(self.confidence, 3),
             "confidence_label": self.confidence_label,
             "implementation_suggestion": self.implementation_suggestion,
@@ -99,8 +105,40 @@ class OptimizationAdvisor:
 
         recs: List[StructuredRecommendation] = []
 
+        trace_by_id = {t.trace_id: t for t in scoped}
+
         # 1. Duplicate request caching
         for f in detection_rep.by_category("duplicate"):
+            dup_cost_savings: Optional[float] = None
+            if self._cost_calculator is not None and len(f.affected_trace_ids) > 1:
+                repeat_traces = [
+                    trace_by_id[tid]
+                    for tid in f.affected_trace_ids[1:]
+                    if tid in trace_by_id
+                ]
+                if repeat_traces:
+                    costs: List[Optional[float]] = []
+                    for rt in repeat_traces:
+                        att = rt.final_attempt
+                        if (
+                            att is None
+                            or not att.usage_available
+                            or att.reported_input_tokens is None
+                            or att.reported_output_tokens is None
+                        ):
+                            costs.append(None)
+                        else:
+                            pricing = self._cost_calculator._pricing.get(att.model)
+                            if not pricing:
+                                costs.append(None)
+                            else:
+                                costs.append(
+                                    (att.reported_input_tokens / 1000.0) * pricing.get("input", 0.0)
+                                    + (att.reported_output_tokens / 1000.0) * pricing.get("output", 0.0)
+                                )
+                    if costs and all(c is not None for c in costs):
+                        dup_cost_savings = round(sum(c for c in costs if c is not None), 6)
+
             recs.append(
                 StructuredRecommendation(
                     category=OptimizationCategory.DUPLICATE_CACHING.value,
@@ -111,6 +149,7 @@ class OptimizationAdvisor:
                     expected_benefit={
                         "duplicate_requests_avoidable": f.evidence.get("duplicate_count"),
                         "repeated_tokens_avoidable": f.evidence.get("repeated_reported_tokens"),
+                        "estimated_cost_savings_usd": dup_cost_savings,
                     },
                     confidence=f.confidence,
                     confidence_label=f.confidence_label,
@@ -125,6 +164,7 @@ class OptimizationAdvisor:
                     ),
                     priority="high" if f.severity == "high" else "medium",
                     project=f.project,
+                    affected_request_count=len(f.affected_trace_ids),
                 )
             )
 
@@ -153,6 +193,7 @@ class OptimizationAdvisor:
                     ),
                     priority="medium",
                     project=f.project,
+                    affected_request_count=len(f.affected_trace_ids),
                 )
             )
 
@@ -180,6 +221,7 @@ class OptimizationAdvisor:
                     ),
                     priority="low",
                     project=f.project,
+                    affected_request_count=len(f.affected_trace_ids),
                 )
             )
 
@@ -209,6 +251,7 @@ class OptimizationAdvisor:
                     ),
                     priority="high" if f.severity == "high" else "medium",
                     project=f.project,
+                    affected_request_count=len(f.affected_trace_ids),
                 )
             )
 
@@ -263,6 +306,7 @@ class OptimizationAdvisor:
                         ),
                         priority="medium",
                         project=project,
+                        affected_request_count=int(fastest_s.get("attempts", 0)) + int(slowest_s.get("attempts", 0)),
                     )
                 )
 
@@ -293,6 +337,7 @@ class OptimizationAdvisor:
                         ),
                         priority="high" if f.severity == "high" else "medium",
                         project=f.project,
+                        affected_request_count=len(f.affected_trace_ids),
                     )
                 )
 
@@ -343,6 +388,7 @@ class OptimizationAdvisor:
                             ),
                             priority="low",
                             project=project,
+                            affected_request_count=len(burst),
                         )
                     )
 

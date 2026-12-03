@@ -6,12 +6,13 @@ using cosine similarity over embeddings (or TF-IDF / n-gram vectorization fallba
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
 from abc import ABC, abstractmethod
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from ecotrace.storage.models import RequestEvent
 
@@ -140,11 +141,32 @@ class SimilarityAnalysisResult:
         }
 
 
+@dataclass(frozen=True)
+class PromptFeatures:
+    """Precomputed lexical feature representation for fast indexed similarity."""
+
+    text: str
+    text_lower: str
+    content_words: FrozenSet[str]
+    token_counts: Counter
+    norm: float
+    index_keys: FrozenSet[str]
+
+
 class SimilarityAnalyzer(ABC):
     """Abstract base class for semantic similarity analysis."""
 
-    def __init__(self, threshold: float = 0.85) -> None:
+    def __init__(
+        self,
+        threshold: float = 0.85,
+        max_candidates: int = 60,
+        window_seconds: Optional[float] = None,
+        max_posting_per_token: int = 80,
+    ) -> None:
         self.threshold = threshold
+        self.max_candidates = max_candidates
+        self.window_seconds = window_seconds
+        self.max_posting_per_token = max_posting_per_token
 
     @abstractmethod
     def analyze(
@@ -157,50 +179,128 @@ class SimilarityAnalyzer(ABC):
         self,
         events: List[RequestEvent],
         exclude_ids: Optional[Set[str]] = None,
+        *,
+        max_candidates: Optional[int] = None,
+        window_seconds: Optional[float] = None,
     ) -> SimilarityAnalysisResult:
-        """Batch analyze a full corpus of events for pairwise similarity.
-
-        Args:
-            events: List of RequestEvent objects.
-            exclude_ids: Optional set of request IDs to exclude (e.g. exact duplicates).
-
-        Returns:
-            SimilarityAnalysisResult object.
-        """
+        """Batch analyze a corpus using inverted token-index candidate prefiltering."""
         if not events:
             return SimilarityAnalysisResult()
 
         exclude = exclude_ids or set()
         candidates = [e for e in events if e.request_id not in exclude]
-
         if len(candidates) < 2:
-            return SimilarityAnalysisResult(total_compared=len(candidates))
+            return SimilarityAnalysisResult(total_compared=0, method_used=getattr(self, "backend_name", "standard"))
 
-        similar_pairs: List[SimilarityPair] = []
-        similar_ids: Set[str] = set()
+        encoder = getattr(self, "_encoder", None)
+        if encoder is not None:
+            # Delegate to exact encoder-backed path when dense embeddings are loaded
+            similar_pairs: List[SimilarityPair] = []
+            similar_ids: Set[str] = set()
+            total_compared = 0
+            potential_tokens = 0
+            for i in range(1, len(candidates)):
+                current = candidates[i]
+                history = candidates[:i]
+                total_compared += len(history)
+                res = self.analyze(current, history)
+                if res.is_similar and res.similar_to:
+                    similar_pairs.append(
+                        SimilarityPair(
+                            source_request_id=current.request_id,
+                            target_request_id=res.similar_to,
+                            similarity_score=res.similarity_score,
+                            is_similar=True,
+                            source_prompt=res.source_prompt,
+                            target_prompt=res.target_prompt,
+                            potential_wasted_tokens=current.total_tokens,
+                        )
+                    )
+                    similar_ids.add(current.request_id)
+                    potential_tokens += current.total_tokens
+            return SimilarityAnalysisResult(
+                total_compared=total_compared,
+                similar_pair_count=len(similar_pairs),
+                similar_pairs=similar_pairs,
+                similar_request_ids=similar_ids,
+                potential_redundant_tokens=potential_tokens,
+                method_used=getattr(self, "backend_name", "standard"),
+            )
+
+        cand_limit = self.max_candidates if max_candidates is None else max_candidates
+        win_sec = self.window_seconds if window_seconds is None else window_seconds
+        max_post = max(10, self.max_posting_per_token)
+
+        # Precompute lexical features once per candidate event
+        texts = [extract_prompt_text(e) for e in candidates]
+        feats = [BuiltInVectorSimilarity.extract_features(t) for t in texts]
+
+        posting: Dict[str, List[int]] = defaultdict(list)
+        exact_by_lower: Dict[str, int] = {}
+        similar_pairs = []
+        similar_ids = set()
         total_compared = 0
         potential_tokens = 0
 
-        # Process sequentially to match newer events against older ones
-        for i in range(1, len(candidates)):
-            current = candidates[i]
-            history = candidates[:i]
-            total_compared += len(history)
+        for i, cur_event in enumerate(candidates):
+            cur_feat = feats[i]
+            if not cur_feat.text:
+                continue
 
-            res = self.analyze(current, history)
-            if res.is_similar and res.similar_to:
-                similar_pair = SimilarityPair(
-                    source_request_id=current.request_id,
-                    target_request_id=res.similar_to,
-                    similarity_score=res.similarity_score,
-                    is_similar=True,
-                    source_prompt=res.source_prompt,
-                    target_prompt=res.target_prompt,
-                    potential_wasted_tokens=current.total_tokens,
+            cur_ts = cur_event.timestamp
+            best_score = 0.0
+            best_idx: Optional[int] = None
+
+            if cur_feat.text_lower in exact_by_lower:
+                prev_idx = exact_by_lower[cur_feat.text_lower]
+                if win_sec is None or abs((cur_ts - candidates[prev_idx].timestamp).total_seconds()) <= win_sec:
+                    best_score = 1.0
+                    best_idx = prev_idx
+                    total_compared += 1
+
+            if best_idx is None and cur_feat.index_keys:
+                top_indices = BuiltInVectorSimilarity.select_candidate_indices(
+                    cur_feat.index_keys,
+                    posting,
+                    max_candidates=cand_limit if cand_limit > 0 else 200,
+                    per_key_cap=max_post,
                 )
-                similar_pairs.append(similar_pair)
-                similar_ids.add(current.request_id)
-                potential_tokens += current.total_tokens
+                for j in top_indices:
+                    if win_sec is not None:
+                        if abs((cur_ts - candidates[j].timestamp).total_seconds()) > win_sec:
+                            continue
+                    total_compared += 1
+                    score = BuiltInVectorSimilarity.similarity_from_features(cur_feat, feats[j])
+                    if score > best_score:
+                        best_score = score
+                        best_idx = j
+
+            if best_idx is not None and best_score >= self.threshold:
+                target = candidates[best_idx]
+                similar_pairs.append(
+                    SimilarityPair(
+                        source_request_id=cur_event.request_id,
+                        target_request_id=target.request_id,
+                        similarity_score=round(best_score, 4),
+                        is_similar=True,
+                        source_prompt=cur_feat.text,
+                        target_prompt=feats[best_idx].text,
+                        potential_wasted_tokens=cur_event.total_tokens,
+                    )
+                )
+                similar_ids.add(cur_event.request_id)
+                potential_tokens += cur_event.total_tokens
+
+            # Register representative index for future queries (cap duplicate prompt explosions)
+            if cur_feat.text_lower not in exact_by_lower:
+                exact_by_lower[cur_feat.text_lower] = i
+                for key in cur_feat.index_keys:
+                    plist = posting[key]
+                    plist.append(i)
+                    if len(plist) > max_post * 2:
+                        posting[key] = plist[-max_post:]
+            else:
+                exact_by_lower[cur_feat.text_lower] = i
 
         return SimilarityAnalysisResult(
             total_compared=total_compared,
@@ -208,7 +308,11 @@ class SimilarityAnalyzer(ABC):
             similar_pairs=similar_pairs,
             similar_request_ids=similar_ids,
             potential_redundant_tokens=potential_tokens,
-            method_used=getattr(self, "backend_name", "standard"),
+            method_used=getattr(
+                self,
+                "backend_name",
+                "lexical_tfidf_ngram_fallback (cosine similarity, non-embedding)",
+            ),
         )
 
 
@@ -267,45 +371,120 @@ class BuiltInVectorSimilarity:
         return tokens
 
     @classmethod
-    def cosine_similarity(cls, text1: str, text2: str) -> float:
-        """Calculate a normalized similarity score emphasizing shared intent and semantic overlap."""
-        t1 = text1.strip()
-        t2 = text2.strip()
+    def extract_features(cls, text: str) -> PromptFeatures:
+        """Precompute content words, prefix index keys, and token norm once."""
+        cleaned = text.strip()
+        lowered = cleaned.lower()
+        words = re.findall(r"\w+", lowered)
+        norm_words = [
+            cls._stem_word(w)
+            for w in words
+            if w not in cls._STOP_WORDS and len(w) >= 2
+        ]
+        norm_words = [w for w in norm_words if w]
+        cw = frozenset(norm_words)
 
-        if not t1 or not t2:
+        tokens: List[str] = list(norm_words)
+        prefixes: Set[str] = set()
+        for w in norm_words:
+            if len(w) >= 4:
+                pref = w[:4]
+                tokens.append(pref)
+                prefixes.add(pref)
+
+        for i in range(len(norm_words) - 1):
+            tokens.append(f"{norm_words[i]}_{norm_words[i + 1]}")
+
+        vec = Counter(tokens)
+        norm = math.sqrt(sum(val * val for val in vec.values()))
+        return PromptFeatures(
+            text=cleaned,
+            text_lower=lowered,
+            content_words=cw,
+            token_counts=vec,
+            norm=norm,
+            index_keys=cw | frozenset(prefixes),
+        )
+
+    @staticmethod
+    def select_candidate_indices(
+        index_keys: FrozenSet[str],
+        posting: Dict[str, List[int]],
+        *,
+        max_candidates: int = 100,
+        per_key_cap: int = 80,
+        max_keys_per_query: int = 8,
+    ) -> List[int]:
+        """Select top candidate indices prioritized by rarest shared terms and recency."""
+        lists = [posting[k] for k in index_keys if k in posting]
+        if not lists:
+            return []
+        lists.sort(key=len)
+        hits: Dict[int, int] = {}
+        for plist in lists[:max_keys_per_query]:
+            for j in plist[-per_key_cap:]:
+                hits[j] = hits.get(j, 0) + 1
+        if not hits:
+            return []
+        if len(hits) <= max_candidates:
+            return sorted(hits, key=lambda idx: (hits[idx], idx), reverse=True)
+        return heapq.nlargest(max_candidates, hits, key=lambda idx: (hits[idx], idx))
+
+    @classmethod
+    def similarity_from_features(cls, f1: PromptFeatures, f2: PromptFeatures) -> float:
+        """Compute normalized lexical similarity directly from precomputed PromptFeatures."""
+        if not f1.text or not f2.text:
             return 0.0
-
-        if t1.lower() == t2.lower():
+        if f1.text_lower == f2.text_lower:
             return 1.0
 
-        cw1 = cls._content_words(t1)
-        cw2 = cls._content_words(t2)
-
+        cw1 = f1.content_words
+        cw2 = f2.content_words
         if cw1 and cw2:
             shared = cw1 & cw2
-            union = cw1 | cw2
-            content_overlap = len(shared) / len(union) if union else 0.0
-            min_share = len(shared) / min(len(cw1), len(cw2)) if min(len(cw1), len(cw2)) else 0.0
+            union_len = len(cw1) + len(cw2) - len(shared)
+            content_overlap = len(shared) / union_len if union_len else 0.0
+            min_len = len(cw1) if len(cw1) < len(cw2) else len(cw2)
+            min_share = len(shared) / min_len if min_len else 0.0
         else:
+            shared = frozenset()
             content_overlap = 0.0
             min_share = 0.0
 
-        vec1 = Counter(cls._tokenize(t1))
-        vec2 = Counter(cls._tokenize(t2))
-        common_tokens = set(vec1.keys()) & set(vec2.keys())
-        numerator = sum(vec1[x] * vec2[x] for x in common_tokens)
-        sum1 = sum(val**2 for val in vec1.values())
-        sum2 = sum(val**2 for val in vec2.values())
-        denominator = math.sqrt(sum1) * math.sqrt(sum2)
-        cosine_score = (float(numerator) / denominator) if denominator else 0.0
+        if f1.norm > 0.0 and f2.norm > 0.0:
+            v1 = f1.token_counts
+            v2 = f2.token_counts
+            if len(v1) > len(v2):
+                v1, v2 = v2, v1
+            v2_get = v2.get
+            numerator = 0
+            for tok, cnt in v1.items():
+                other = v2_get(tok)
+                if other:
+                    numerator += cnt * other
+            cosine_score = (float(numerator) / (f1.norm * f2.norm)) if numerator else 0.0
+        else:
+            cosine_score = 0.0
 
-        # Strong emphasis on real shared semantic keywords; this catches paraphrases without
-        # treating unrelated prompts as semantically similar.
         combined = (0.55 * min_share) + (0.25 * content_overlap) + (0.20 * cosine_score)
-        if min_share >= 0.5 and len(cw1 & cw2) >= 2:
+        if min_share >= 0.5 and len(shared) >= 2:
             combined = max(combined, 0.75)
 
         return max(0.0, min(1.0, combined))
+
+    @classmethod
+    def cosine_similarity(cls, text1: str, text2: str) -> float:
+        """Calculate a normalized lexical similarity score between two prompt strings."""
+        t1 = text1.strip()
+        t2 = text2.strip()
+        if not t1 or not t2:
+            return 0.0
+        if t1.lower() == t2.lower():
+            return 1.0
+        return cls.similarity_from_features(
+            cls.extract_features(t1),
+            cls.extract_features(t2),
+        )
 
 
 
@@ -313,22 +492,29 @@ class BuiltInVectorSimilarity:
 
 
 class EmbeddingSimilarityAnalyzer(SimilarityAnalyzer):
-    """Semantic similarity analyzer with pluggable embeddings.
+    """Similarity analyzer with optional dense embeddings or honest lexical fallback.
 
-    Uses `sentence_transformers` if installed, otherwise falls back gracefully
-    to `BuiltInVectorSimilarity` (TF-IDF + Cosine Similarity).
+    Uses `sentence_transformers` if installed; otherwise uses
+    `BuiltInVectorSimilarity` (lexical TF-IDF / n-gram cosine similarity fallback).
     """
 
     def __init__(
         self,
         threshold: float = 0.60,
         model_name: str = "all-MiniLM-L6-v2",
+        *,
+        max_candidates: int = 60,
+        window_seconds: Optional[float] = None,
     ) -> None:
 
-        super().__init__(threshold=threshold)
+        super().__init__(
+            threshold=threshold,
+            max_candidates=max_candidates,
+            window_seconds=window_seconds,
+        )
         self.model_name = model_name
         self._encoder = None
-        self.backend_name = "built-in tfidf/n-gram"
+        self.backend_name = "lexical_tfidf_ngram_fallback (cosine similarity, non-embedding)"
 
         # Try loading optional sentence_transformers dependency
         try:
@@ -337,7 +523,7 @@ class EmbeddingSimilarityAnalyzer(SimilarityAnalyzer):
             self.backend_name = f"sentence-transformers ({model_name})"
         except ImportError:
             self._encoder = None
-            self.backend_name = "built-in tfidf/n-gram fallback"
+            self.backend_name = "lexical_tfidf_ngram_fallback (cosine similarity, non-embedding)"
 
     def analyze(
         self, event: RequestEvent, corpus: List[RequestEvent]
@@ -389,9 +575,13 @@ class EmbeddingSimilarityAnalyzer(SimilarityAnalyzer):
 
         # Fallback to built-in vectorizer if sentence-transformers is unavailable or errored
         if self._encoder is None:
+            src_feat = BuiltInVectorSimilarity.extract_features(source_text)
             for target_event in valid_corpus:
                 target_text = extract_prompt_text(target_event)
-                sim = BuiltInVectorSimilarity.cosine_similarity(source_text, target_text)
+                cand_feat = BuiltInVectorSimilarity.extract_features(target_text)
+                if not (src_feat.index_keys & cand_feat.index_keys) and src_feat.text_lower != cand_feat.text_lower:
+                    continue
+                sim = BuiltInVectorSimilarity.similarity_from_features(src_feat, cand_feat)
                 if sim > best_score:
                     best_score = sim
                     best_match_id = target_event.request_id
@@ -426,11 +616,15 @@ class BasicSimilarityAnalyzer(SimilarityAnalyzer):
         best_match_id: Optional[str] = None
         best_target_prompt = ""
 
+        src_feat = BuiltInVectorSimilarity.extract_features(source_text)
         for candidate in corpus:
             if candidate.request_id == event.request_id:
                 continue
             cand_text = extract_prompt_text(candidate)
-            score = BuiltInVectorSimilarity.cosine_similarity(source_text, cand_text)
+            cand_feat = BuiltInVectorSimilarity.extract_features(cand_text)
+            if not (src_feat.index_keys & cand_feat.index_keys) and src_feat.text_lower != cand_feat.text_lower:
+                continue
+            score = BuiltInVectorSimilarity.similarity_from_features(src_feat, cand_feat)
 
             if score > best_score:
                 best_score = score

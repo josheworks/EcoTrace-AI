@@ -21,8 +21,13 @@ class EcoTraceConfig:
         storage_path: Path for SQLite database file.
         enabled: Whether tracking is active.
         debug: Whether debug logging is enabled.
-        capture_content: Whether trace-based APIs capture raw prompt/response bodies.
+        capture_content: Global default controlling whether prompt/response bodies
+            are persisted across all tracking APIs (`track`, `start_trace`, `@track`).
             Defaults to False (metadata-only privacy default).
+        sanitize_content: When `capture_content=True`, scrubs secrets/credentials
+            from prompt and response payloads before persistence (default True).
+        allow_capture_override: Whether per-request `capture_content=True` overrides
+            are permitted when global `capture_content=False` (default True).
         fail_open: When True (default), internal telemetry errors never break the
             host application.
         redaction: Optional custom RedactionConfig for secret/PII scrubbing.
@@ -37,36 +42,53 @@ class EcoTraceConfig:
     enabled: bool = True
     debug: bool = False
     capture_content: bool = False
+    sanitize_content: bool = True
+    allow_capture_override: bool = True
     fail_open: bool = True
     redaction: Optional[RedactionConfig] = None
     retention_days: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """Validate configuration after initialization."""
-        if self.storage not in ("memory", "sqlite"):
+        """Validate and normalize configuration after initialization."""
+        if not isinstance(self.storage, str):
+            raise ConfigurationError(
+                f"Unsupported storage backend type: {type(self.storage).__name__}. "
+                f"Supported: 'memory', 'sqlite'"
+            )
+        normalized_storage = self.storage.strip().lower()
+        if normalized_storage not in ("memory", "sqlite"):
             raise ConfigurationError(
                 f"Unsupported storage backend: {self.storage!r}. "
                 f"Supported: 'memory', 'sqlite'"
             )
+        self.storage = normalized_storage
+
+        if self.storage == "sqlite":
+            if not isinstance(self.storage_path, str) or not self.storage_path.strip():
+                raise ConfigurationError(
+                    "storage_path must be a non-empty path (or ':memory:') when storage='sqlite'."
+                )
+            self.storage_path = self.storage_path.strip()
+
+        if self.project is not None:
+            if not isinstance(self.project, str) or not self.project.strip():
+                raise ConfigurationError(
+                    "project must be a non-empty string when provided."
+                )
+            self.project = self.project.strip()
+
+        if self.metadata is None:
+            self.metadata = {}
+        elif not isinstance(self.metadata, dict):
+            raise ConfigurationError("metadata must be a dictionary.")
+
         if self.retention_days is not None and self.retention_days < 0:
             raise ConfigurationError("retention_days must be non-negative.")
 
     @classmethod
     def from_env(cls) -> EcoTraceConfig:
-        """Create configuration from environment variables.
-
-        Reads:
-            ECOTRACE_API_KEY
-            ECOTRACE_PROJECT
-            ECOTRACE_STORAGE
-            ECOTRACE_STORAGE_PATH
-            ECOTRACE_ENABLED
-            ECOTRACE_DEBUG
-            ECOTRACE_CAPTURE_CONTENT
-            ECOTRACE_FAIL_OPEN
-            ECOTRACE_RETENTION_DAYS
-        """
+        """Create configuration from environment variables."""
         retention_raw = os.environ.get("ECOTRACE_RETENTION_DAYS")
         retention_days = int(retention_raw) if retention_raw else None
         return cls(
@@ -78,6 +100,13 @@ class EcoTraceConfig:
             debug=os.environ.get("ECOTRACE_DEBUG", "false").lower() == "true",
             capture_content=(
                 os.environ.get("ECOTRACE_CAPTURE_CONTENT", "false").lower() == "true"
+            ),
+            sanitize_content=(
+                os.environ.get("ECOTRACE_SANITIZE_CONTENT", "true").lower() == "true"
+            ),
+            allow_capture_override=(
+                os.environ.get("ECOTRACE_ALLOW_CAPTURE_OVERRIDE", "true").lower()
+                == "true"
             ),
             fail_open=os.environ.get("ECOTRACE_FAIL_OPEN", "true").lower() == "true",
             retention_days=retention_days,
@@ -91,6 +120,7 @@ class EcoTraceConfig:
             f"project={self.project!r}, "
             f"storage={self.storage!r}, "
             f"capture_content={self.capture_content}, "
+            f"sanitize_content={self.sanitize_content}, "
             f"fail_open={self.fail_open}, "
             f"enabled={self.enabled})"
         )

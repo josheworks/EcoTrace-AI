@@ -37,12 +37,18 @@ class OptimizationComparison:
     error_rate_delta_pct: Optional[float] = None
     baseline_summary: Dict[str, Any] = field(default_factory=dict)
     optimized_summary: Dict[str, Any] = field(default_factory=dict)
+    measurement_label: str = "Experiment result"
     measured_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "valid": self.valid,
             "savings_claimed": self.savings_claimed,
+            "measurement_label": (
+                "Measured improvement"
+                if self.valid and self.savings_claimed
+                else "Experiment result (no verified reduction)"
+            ),
             "reason": self.reason,
             "baseline_requests": self.baseline_requests,
             "optimized_requests": self.optimized_requests,

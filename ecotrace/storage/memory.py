@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import threading
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from ecotrace.storage.base import BaseStorage
@@ -38,6 +39,7 @@ class MemoryStorage(BaseStorage):
         model: Optional[str] = None,
         limit: int = 100,
         offset: int = 0,
+        project: Optional[str] = None,
     ) -> List[RequestEvent]:
         """Filter and paginate in-memory events."""
         with self._lock:
@@ -45,6 +47,8 @@ class MemoryStorage(BaseStorage):
 
             if session_id is not None:
                 results = [e for e in results if e.session_id == session_id]
+            if project is not None:
+                results = [e for e in results if e.project == project]
             if provider is not None:
                 results = [e for e in results if e.provider == provider]
             if model is not None:
@@ -58,12 +62,15 @@ class MemoryStorage(BaseStorage):
         session_id: Optional[str] = None,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        project: Optional[str] = None,
     ) -> int:
         """Count events matching optional filters."""
         with self._lock:
             count = 0
             for event in self._events.values():
                 if session_id is not None and event.session_id != session_id:
+                    continue
+                if project is not None and event.project != project:
                     continue
                 if provider is not None and event.provider != provider:
                     continue
@@ -231,6 +238,23 @@ class MemoryStorage(BaseStorage):
             for eid in ev_ids:
                 self._events.pop(eid, None)
             return len(trace_ids) + len(ev_ids)
+
+    def delete_traces_before(self, project: str, cutoff: datetime) -> int:
+        """Delete traces (and their spans/attempts) older than `cutoff` for `project`."""
+        with self._lock:
+            c_utc = cutoff if cutoff.tzinfo else cutoff.replace(tzinfo=timezone.utc)
+            to_del = []
+            for tid, t in self._traces.items():
+                ts = t.started_at if t.started_at.tzinfo else t.started_at.replace(tzinfo=timezone.utc)
+                if t.project == project and ts < c_utc:
+                    to_del.append(tid)
+            for tid in to_del:
+                self._traces.pop(tid, None)
+            for sid in [sid for sid, s in self._spans.items() if s.trace_id in to_del]:
+                self._spans.pop(sid, None)
+            for aid in [aid for aid, a in self._attempts.items() if a.trace_id in to_del]:
+                self._attempts.pop(aid, None)
+            return len(to_del)
 
     def __len__(self) -> int:
         with self._lock:

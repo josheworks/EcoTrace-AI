@@ -24,7 +24,7 @@ def run_demo():
     print("=" * 60)
     print()
 
-    eco = EcoTrace(project="hackathon-demo-suite")
+    eco = EcoTrace(project="hackathon-demo-suite", capture_content=True)
 
     print("[1/5] OBSERVE: Simulating AI requests across providers...")
 

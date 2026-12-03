@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -136,8 +137,14 @@ CREATE TABLE IF NOT EXISTS provider_attempts (
 _INDEX_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_session_id ON request_events(session_id);",
     "CREATE INDEX IF NOT EXISTS idx_provider ON request_events(provider);",
+    "CREATE INDEX IF NOT EXISTS idx_request_events_timestamp ON request_events(timestamp);",
+    "CREATE INDEX IF NOT EXISTS idx_request_events_model ON request_events(model);",
+    "CREATE INDEX IF NOT EXISTS idx_request_events_hash ON request_events(request_hash);",
     "CREATE INDEX IF NOT EXISTS idx_request_events_trace_id ON request_events(trace_id);",
     "CREATE INDEX IF NOT EXISTS idx_request_events_project ON request_events(project);",
+    "CREATE INDEX IF NOT EXISTS idx_request_events_project_ts ON request_events(project, timestamp DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_request_events_provider_ts ON request_events(provider, timestamp DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_request_events_status ON request_events(status);",
     "CREATE INDEX IF NOT EXISTS idx_traces_session_started ON traces(session_id, started_at);",
     "CREATE INDEX IF NOT EXISTS idx_traces_project_started ON traces(project, started_at);",
     "CREATE INDEX IF NOT EXISTS idx_traces_status ON traces(status);",
@@ -172,9 +179,16 @@ class SQLiteStorage(BaseStorage):
     """Thread-safe SQLite-backed persistent storage for events, traces, spans, and attempts."""
 
     def __init__(self, db_path: str = "ecotrace.db") -> None:
+        if not isinstance(db_path, str) or not db_path.strip():
+            raise StorageError("SQLite db_path must be a non-empty path or ':memory:'.")
+        db_path = db_path.strip()
         self._db_path = db_path
         self._lock = threading.RLock()
         try:
+            if db_path != ":memory:" and not db_path.startswith("file:"):
+                parent_dir = os.path.dirname(os.path.abspath(db_path))
+                if parent_dir:
+                    os.makedirs(parent_dir, exist_ok=True)
             self._conn = sqlite3.connect(db_path, check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL;")
@@ -347,6 +361,7 @@ class SQLiteStorage(BaseStorage):
         model: Optional[str] = None,
         limit: int = 100,
         offset: int = 0,
+        project: Optional[str] = None,
     ) -> List[RequestEvent]:
         """Query events with optional filters."""
         clauses = []
@@ -354,6 +369,9 @@ class SQLiteStorage(BaseStorage):
         if session_id is not None:
             clauses.append("session_id = ?")
             params.append(session_id)
+        if project is not None:
+            clauses.append("project = ?")
+            params.append(project)
         if provider is not None:
             clauses.append("provider = ?")
             params.append(provider)
@@ -377,6 +395,7 @@ class SQLiteStorage(BaseStorage):
         session_id: Optional[str] = None,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        project: Optional[str] = None,
     ) -> int:
         """Count events matching filters."""
         clauses = []
@@ -384,6 +403,9 @@ class SQLiteStorage(BaseStorage):
         if session_id is not None:
             clauses.append("session_id = ?")
             params.append(session_id)
+        if project is not None:
+            clauses.append("project = ?")
+            params.append(project)
         if provider is not None:
             clauses.append("provider = ?")
             params.append(provider)
@@ -784,6 +806,130 @@ class SQLiteStorage(BaseStorage):
             except sqlite3.Error as exc:
                 self._conn.rollback()
                 raise StorageError(f"Failed to delete project telemetry: {exc}") from exc
+
+    def delete_traces_before(self, project: str, cutoff: datetime) -> int:
+        """Delete traces older than `cutoff` for `project`."""
+        with self._lock:
+            try:
+                c_iso = (
+                    cutoff.replace(tzinfo=timezone.utc)
+                    if cutoff.tzinfo is None
+                    else cutoff.astimezone(timezone.utc)
+                ).isoformat()
+                cur = self._conn.execute(
+                    "DELETE FROM traces WHERE project = ? AND started_at < ?",
+                    (project, c_iso),
+                )
+                self._conn.commit()
+                return cur.rowcount
+            except sqlite3.Error as exc:
+                self._conn.rollback()
+                raise StorageError(f"Failed to delete expired traces: {exc}") from exc
+
+    def get_trace_aggregate_stats(self, project: Optional[str] = None) -> Dict[str, Any]:
+        """Compute fast SQL-level trace summary counts without hydrating full spans/attempts."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if project is not None:
+            clauses.append("project = ?")
+            params.append(project)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            try:
+                t_row = self._conn.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS total_traces,
+                        COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0) AS successful_traces,
+                        COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS failed_traces,
+                        AVG(duration_ms) AS avg_duration_ms
+                    FROM traces {where}
+                    """,
+                    params,
+                ).fetchone()
+                att_sql = (
+                    "SELECT COUNT(*) AS total_attempts, "
+                    "COALESCE(SUM(pa.usage_available), 0) AS attempts_with_usage, "
+                    "SUM(pa.reported_total_tokens) AS reported_total_tokens "
+                    "FROM provider_attempts pa"
+                )
+                att_params: List[Any] = []
+                if project is not None:
+                    att_sql += " JOIN traces t ON t.trace_id = pa.trace_id WHERE t.project = ?"
+                    att_params.append(project)
+                a_row = self._conn.execute(att_sql, att_params).fetchone()
+                has_usage = bool(a_row and (a_row["attempts_with_usage"] or 0) > 0)
+                return {
+                    "total_traces": int(t_row["total_traces"]) if t_row else 0,
+                    "successful_traces": int(t_row["successful_traces"]) if t_row else 0,
+                    "failed_traces": int(t_row["failed_traces"]) if t_row else 0,
+                    "avg_duration_ms": (
+                        round(float(t_row["avg_duration_ms"]), 2)
+                        if t_row and t_row["avg_duration_ms"] is not None
+                        else None
+                    ),
+                    "total_attempts": int(a_row["total_attempts"]) if a_row else 0,
+                    "attempts_with_usage": int(a_row["attempts_with_usage"]) if a_row else 0,
+                    "reported_total_tokens": (
+                        int(a_row["reported_total_tokens"])
+                        if has_usage and a_row["reported_total_tokens"] is not None
+                        else None
+                    ),
+                }
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to aggregate trace stats: {exc}") from exc
+
+    def get_distinct_projects(self) -> List[str]:
+        """Return sorted list of distinct non-empty project identifiers."""
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT DISTINCT project FROM request_events
+                    WHERE project IS NOT NULL AND TRIM(project) != ''
+                    UNION
+                    SELECT DISTINCT project FROM traces
+                    WHERE project IS NOT NULL AND TRIM(project) != ''
+                    ORDER BY project ASC
+                    """
+                ).fetchall()
+                return [str(r[0]) for r in rows if r[0]]
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to list projects: {exc}") from exc
+
+    def get_live_signature(self, project: Optional[str] = None) -> Dict[str, Any]:
+        """Return lightweight counts and latest timestamps for polling change detection."""
+        with self._lock:
+            try:
+                if project is not None:
+                    ev_row = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt, MAX(timestamp) AS latest FROM request_events WHERE project = ?",
+                        (project,),
+                    ).fetchone()
+                    tr_row = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt, MAX(started_at) AS latest FROM traces WHERE project = ?",
+                        (project,),
+                    ).fetchone()
+                else:
+                    ev_row = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt, MAX(timestamp) AS latest FROM request_events"
+                    ).fetchone()
+                    tr_row = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt, MAX(started_at) AS latest FROM traces"
+                    ).fetchone()
+                ev_cnt = int(ev_row["cnt"]) if ev_row else 0
+                tr_cnt = int(tr_row["cnt"]) if tr_row else 0
+                ev_latest = str(ev_row["latest"]) if ev_row and ev_row["latest"] else ""
+                tr_latest = str(tr_row["latest"]) if tr_row and tr_row["latest"] else ""
+                return {
+                    "event_count": ev_cnt,
+                    "trace_count": tr_cnt,
+                    "latest_event_at": ev_latest or None,
+                    "latest_trace_at": tr_latest or None,
+                    "signature": f"{ev_cnt}:{ev_latest}|{tr_cnt}:{tr_latest}",
+                }
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to compute live signature: {exc}") from exc
 
     def close(self) -> None:
         """Close the database connection."""

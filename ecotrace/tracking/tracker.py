@@ -14,7 +14,12 @@ from ecotrace.tracking.context import get_current_ids, get_current_trace
 from ecotrace.tracking.events import EventEmitter
 from ecotrace.tracking.session import Session
 from ecotrace.utils.hashing import hash_request
-from ecotrace.utils.sanitization import RedactionConfig, redact_secrets, sanitize_error_message
+from ecotrace.utils.sanitization import (
+    RedactionConfig,
+    redact_secrets,
+    sanitize_content,
+    sanitize_error_message,
+)
 from ecotrace.utils.timestamps import utc_now
 
 _logger = logging.getLogger("ecotrace.telemetry")
@@ -35,6 +40,8 @@ class Tracker:
         fail_open: bool = True,
         debug: bool = False,
         redaction_config: Optional[RedactionConfig] = None,
+        capture_content: bool = True,
+        sanitize_content_enabled: bool = True,
     ) -> None:
         self._storage = storage
         self._session = session or Session()
@@ -43,6 +50,8 @@ class Tracker:
         self._fail_open = fail_open
         self._debug = debug
         self._redaction_config = redaction_config
+        self._capture_content = capture_content
+        self._sanitize_content_enabled = sanitize_content_enabled
         self._telemetry_errors: List[Dict[str, str]] = []
 
     @property
@@ -91,7 +100,8 @@ class Tracker:
         response: Optional[ResponseCapture] = None,
         latency_ms: Optional[float] = None,
         *,
-        capture_content: bool = True,
+        capture_content: Optional[bool] = None,
+        sanitize_content_enabled: Optional[bool] = None,
         status: str = TelemetryStatus.SUCCESS.value,
         error: Optional[BaseException | str] = None,
     ) -> TrackingResult:
@@ -99,13 +109,25 @@ class Tracker:
 
         Correlates with active Trace/Span context when present.
         """
+        effective_capture = (
+            self._capture_content if capture_content is None else capture_content
+        )
+        effective_sanitize = (
+            self._sanitize_content_enabled
+            if sanitize_content_enabled is None
+            else sanitize_content_enabled
+        )
+
         req_hash = hash_request(
             prompt=request.prompt,
             model=request.model,
             provider=request.provider,
         )
 
-        self._emit_safe("before_track", {"request": request.to_dict(include_content=capture_content)})
+        self._emit_safe(
+            "before_track",
+            {"request": request.to_dict(include_content=effective_capture)},
+        )
 
         trace_id, span_id = get_current_ids()
         clean_metadata = redact_secrets(request.metadata, config=self._redaction_config)
@@ -119,10 +141,18 @@ class Tracker:
                 err_type = "Error"
             err_msg = sanitize_error_message(error, config=self._redaction_config)
 
+        stored_prompt: Any = ""
+        if effective_capture:
+            stored_prompt = (
+                sanitize_content(request.prompt, config=self._redaction_config)
+                if effective_sanitize
+                else request.prompt
+            )
+
         event = RequestEvent(
             provider=request.provider,
             model=request.model,
-            prompt=request.prompt if capture_content else "",
+            prompt=stored_prompt,
             session_id=self._session.session_id,
             project=self._session.project,
             timestamp=utc_now(),
@@ -133,11 +163,18 @@ class Tracker:
             status=status,
             error_type=err_type,
             error_message=err_msg,
-            content_captured=capture_content,
+            content_captured=effective_capture,
         )
 
         if response is not None:
-            event.response = response.response if capture_content else None
+            if effective_capture and response.response is not None:
+                event.response = (
+                    sanitize_content(response.response, config=self._redaction_config)
+                    if effective_sanitize
+                    else response.response
+                )
+            else:
+                event.response = None
             event.input_tokens = response.input_tokens
             event.output_tokens = response.output_tokens
             event.total_tokens = response.total_tokens

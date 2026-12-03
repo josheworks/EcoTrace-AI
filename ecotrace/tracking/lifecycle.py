@@ -27,6 +27,7 @@ from ecotrace.utils.hashing import hash_request
 from ecotrace.utils.sanitization import (
     RedactionConfig,
     redact_secrets,
+    sanitize_content,
     sanitize_error_message,
 )
 from ecotrace.utils.timestamps import utc_now
@@ -44,12 +45,14 @@ class ActiveAttempt:
         span: "ActiveSpan",
         attempt: ProviderAttempt,
         capture_content: bool,
+        sanitize_content_enabled: bool = True,
         cost_calculator: Optional[CostCalculator] = None,
     ) -> None:
         self._client = client
         self._span = span
         self.attempt = attempt
         self._capture_content = capture_content
+        self._sanitize_content_enabled = sanitize_content_enabled
         self._cost_calculator = cost_calculator
         self._start_perf = time.perf_counter()
         self._streaming_deferred = False
@@ -60,15 +63,26 @@ class ActiveAttempt:
         return self._client.config.redaction
 
     def set_prompt(self, prompt: Union[str, List[Dict[str, Any]]]) -> None:
-        """Record request hash and optionally capture prompt if capture_content=True."""
+        """Record privacy-preserving request hashes and optionally sanitized prompt."""
         try:
             self.attempt.request_hash = hash_request(
                 prompt=prompt,
                 model=self.attempt.model,
                 provider=self.attempt.provider,
+                normalize=True,
+            )
+            self.attempt.metadata["exact_request_hash"] = hash_request(
+                prompt=prompt,
+                model=self.attempt.model,
+                provider=self.attempt.provider,
+                normalize=False,
             )
             if self._capture_content:
-                self.attempt.prompt = prompt
+                self.attempt.prompt = (
+                    sanitize_content(prompt, config=self.redaction_config)
+                    if self._sanitize_content_enabled
+                    else prompt
+                )
                 self.attempt.content_captured = True
         except Exception as exc:
             self._client._record_telemetry_error("attempt.set_prompt", exc)
@@ -155,7 +169,11 @@ class ActiveAttempt:
                     self.attempt.model = cap.model
 
             if self._capture_content and cap.response is not None:
-                self.attempt.response = cap.response
+                self.attempt.response = (
+                    sanitize_content(cap.response, config=self.redaction_config)
+                    if self._sanitize_content_enabled
+                    else cap.response
+                )
                 self.attempt.content_captured = True
 
             if cap.usage_available:
@@ -223,6 +241,7 @@ class ActiveAttempt:
             provider=provider_impl,
             start_perf=self._start_perf,
             capture_content=self._capture_content,
+            sanitize_content_enabled=self._sanitize_content_enabled,
             redaction_config=self.redaction_config,
             on_finalize=self._on_stream_finalized,
         )
@@ -237,6 +256,7 @@ class ActiveAttempt:
             provider=provider_impl,
             start_perf=self._start_perf,
             capture_content=self._capture_content,
+            sanitize_content_enabled=self._sanitize_content_enabled,
             redaction_config=self.redaction_config,
             on_finalize=self._on_stream_finalized,
         )
@@ -356,6 +376,7 @@ class ActiveSpan:
             span=self,
             attempt=attempt,
             capture_content=self._capture_content,
+            sanitize_content_enabled=self._client.config.sanitize_content,
             cost_calculator=self._cost_calculator,
         )
         if prompt is not None:
@@ -433,8 +454,8 @@ class ActiveSpan:
     ) -> ProviderAttempt:
         """Record a provider attempt synchronously inside this span."""
         num, auto_retry, auto_fallback = self._next_attempt_flags(provider, attempt_number)
-        effective_capture = (
-            self._capture_content if capture_content is None else capture_content
+        effective_capture = self._client._resolve_capture_content(
+            capture_content if capture_content is not None else self._capture_content
         )
         clean_meta = redact_secrets(metadata or {}, config=self._client.config.redaction)
         now = utc_now()
@@ -461,6 +482,7 @@ class ActiveSpan:
             span=self,
             attempt=attempt,
             capture_content=effective_capture,
+            sanitize_content_enabled=self._client.config.sanitize_content,
             cost_calculator=self._cost_calculator,
         )
         if prompt is not None:

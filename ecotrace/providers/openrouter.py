@@ -12,7 +12,7 @@ from ecotrace.providers.openai_compatible import OpenAICompatibleProvider
 class OpenRouterProvider(OpenAICompatibleProvider):
     """Provider integration for OpenRouter (OpenAI-compatible API + upstream routing metadata)."""
 
-    aliases = ("open-router",)
+    aliases = ("open-router", "open_router")
 
     def __init__(self) -> None:
         super().__init__(provider_name="openrouter")

@@ -589,7 +589,7 @@ class TestM0TelemetryFoundation(unittest.TestCase):
             host_fn("boom")
 
     def test_17_legacy_eco_track_backward_compatibility(self) -> None:
-        eco = EcoTrace()
+        eco = EcoTrace(capture_content=True)
         res = eco.track(
             provider="openrouter",
             model="openai/gpt-4o-mini",

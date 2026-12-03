@@ -783,13 +783,22 @@
           <p id="pageDescription">High-level telemetry, token consumption, and workload efficiency.</p>
         </div>
         <div class="header-controls">
+          <select id="projectFilterSelect" class="select" onchange="handleProjectChange()" title="Filter dashboard by EcoTrace project">
+            <option value="all" selected>All Projects</option>
+          </select>
           <select id="timeRangeSelect" class="select" onchange="handleTimeRangeChange()">
             <option value="24h">Last 24 Hours</option>
             <option value="7d">Last 7 Days</option>
             <option value="30d">Last 30 Days</option>
             <option value="all" selected>All Time</option>
           </select>
-          <button class="btn btn-sm" onclick="refreshCurrentPage()">
+          <span id="liveStatusIndicator" class="kpi-badge badge-green" title="Automatic polling status">Live: 5s</span>
+          <span id="lastUpdatedText" style="font-size: 12px; color: var(--text-muted); white-space: nowrap;">Last updated: -</span>
+          <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-secondary); cursor: pointer;">
+            <input type="checkbox" id="autoRefreshToggle" checked onchange="toggleAutoRefresh()" />
+            Auto-refresh
+          </label>
+          <button id="manualRefreshBtn" class="btn btn-sm" onclick="refreshCurrentPage(true)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
             Refresh
           </button>
@@ -1356,33 +1365,55 @@
         <!-- ==================== TRACE EXPLORER PAGE ==================== -->
         <section id="view-traces" class="hidden">
           <div class="card">
-            <div class="card-header">
-              <div class="card-title">Logical Traces &amp; Fallback Attempts</div>
-              <select id="traceStatusFilter" class="select-sm" onchange="fetchTraces()">
-                <option value="all">All Statuses</option>
-                <option value="success">Success</option>
-                <option value="error">Error</option>
-                <option value="timeout">Timeout</option>
-                <option value="cancelled">Cancelled</option>
-              </select>
+            <div class="card-header" style="flex-wrap: wrap; gap: 10px;">
+              <div class="card-title">Logical Traces &amp; Tracked Requests</div>
+              <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                <input id="traceSearchInput" type="text" class="input-sm" placeholder="Search trace, prompt, session..." oninput="debounceTraceSearch()" style="min-width: 200px;" />
+                <select id="traceProviderFilter" class="select-sm" onchange="state.tracePage = 0; fetchTraces()">
+                  <option value="all">All Providers</option>
+                </select>
+                <select id="traceModelFilter" class="select-sm" onchange="state.tracePage = 0; fetchTraces()">
+                  <option value="all">All Models</option>
+                </select>
+                <select id="traceDuplicateFilter" class="select-sm" onchange="state.tracePage = 0; fetchTraces()">
+                  <option value="all">All Requests</option>
+                  <option value="unique">Unique Only</option>
+                  <option value="repeated">Repeated Only</option>
+                </select>
+                <select id="traceStatusFilter" class="select-sm" onchange="state.tracePage = 0; fetchTraces()">
+                  <option value="all">All Statuses</option>
+                  <option value="success">Success</option>
+                  <option value="error">Error</option>
+                  <option value="timeout">Timeout</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+              </div>
             </div>
             <div class="table-container" style="border: none;">
               <table>
                 <thead>
                   <tr>
-                    <th>Trace</th>
-                    <th>Project</th>
+                    <th>Timestamp</th>
+                    <th>Trace / Request</th>
+                    <th>Project / Session</th>
+                    <th>Provider / Model</th>
+                    <th>Tokens (In / Out / Total)</th>
+                    <th>Latency</th>
+                    <th>Duplicate</th>
                     <th>Status</th>
-                    <th>Attempts</th>
-                    <th>Final Provider</th>
-                    <th>Duration</th>
-                    <th>Reported Tokens</th>
                   </tr>
                 </thead>
                 <tbody id="tracesTableBody">
-                  <tr><td colspan="7" class="empty-state">Loading traces...</td></tr>
+                  <tr><td colspan="8" class="empty-state">Loading traces...</td></tr>
                 </tbody>
               </table>
+            </div>
+            <div class="card-footer" style="display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-muted);">
+              <span>Showing <strong id="tracePageRange">0-0</strong> of <strong id="traceTotalCount">0</strong></span>
+              <div style="display: flex; gap: 6px;">
+                <button id="tracePrevBtn" class="btn btn-sm" onclick="prevTracePage()" disabled>Previous</button>
+                <button id="traceNextBtn" class="btn btn-sm" onclick="nextTracePage()" disabled>Next</button>
+              </div>
             </div>
           </div>
           <div id="traceDetailCard" class="card hidden" style="margin-top: 16px;">
@@ -1396,21 +1427,26 @@
 
         <!-- ==================== PROVIDER ANALYTICS PAGE ==================== -->
         <section id="view-providers" class="hidden">
-          <div class="card">
+          <div id="providerSufficiencyBanner" class="card" style="margin-bottom: 16px;">
+            <div class="card-body" id="providerSufficiencyBody" style="font-size: 13px; color: var(--text-secondary);">
+              Loading provider analytics summary...
+            </div>
+          </div>
+          <div class="card" style="margin-bottom: 16px;">
             <div class="card-header">
-              <div class="card-title">Provider Performance &amp; Usage Coverage</div>
+              <div class="card-title">Provider Performance, Latency &amp; Usage Coverage</div>
             </div>
             <div class="table-container" style="border: none;">
               <table>
                 <thead>
                   <tr>
                     <th>Provider</th>
-                    <th>Logical Requests</th>
-                    <th>Total Attempts</th>
-                    <th>Failure Rate</th>
-                    <th>Avg Latency</th>
+                    <th>Requests</th>
+                    <th>Attempts</th>
+                    <th>Error Rate</th>
+                    <th>Avg / P50 / P95 / P99 Latency</th>
                     <th>Usage Coverage</th>
-                    <th>Reported Tokens</th>
+                    <th>Tokens (In / Out / Total)</th>
                     <th>Estimated Cost</th>
                   </tr>
                 </thead>
@@ -1420,17 +1456,47 @@
               </table>
             </div>
           </div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Model Breakdown (Token Distribution, Latency &amp; Cost Estimates)</div>
+            </div>
+            <div class="table-container" style="border: none;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Provider(s)</th>
+                    <th>Requests</th>
+                    <th>Error Rate</th>
+                    <th>Avg / P50 / P95 Latency</th>
+                    <th>Tokens (In / Out / Total)</th>
+                    <th>Estimated Cost</th>
+                  </tr>
+                </thead>
+                <tbody id="providerModelsTableBody">
+                  <tr><td colspan="7" class="empty-state">Loading model breakdown...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </section>
 
         <!-- ==================== WORKLOAD INTELLIGENCE PAGE ==================== -->
         <section id="view-intelligence" class="hidden">
-          <div id="intelligenceFindingsContainer">
+          <div id="intelligenceSummaryContainer" style="margin-bottom: 16px;"></div>
+          <div id="intelligenceFindingsContainer" style="margin-bottom: 16px;">
             <div class="empty-state">Loading workload intelligence findings...</div>
           </div>
+          <div id="intelligenceSufficiencyContainer"></div>
         </section>
 
         <!-- ==================== OPTIMIZATION CENTER PAGE ==================== -->
         <section id="view-optimizations" class="hidden">
+          <div id="optimizationGuidanceBanner" class="card" style="margin-bottom: 16px;">
+            <div class="card-body" id="optimizationGuidanceBody" style="font-size: 13px; color: var(--text-secondary);">
+              Loading optimization analysis...
+            </div>
+          </div>
           <div id="optimizationCenterContainer">
             <div class="empty-state">Loading optimization recommendations...</div>
           </div>
@@ -1604,14 +1670,77 @@
   <!-- Dashboard JavaScript Application Logic -->
   <script>
     // State management
+    const AUTO_REFRESH_INTERVAL_MS = 5000;
     const state = {
       currentPage: 'overview',
       timeRange: 'all',
+      project: 'all',
       reqPage: 0,
       reqLimit: 50,
+      tracePage: 0,
+      traceLimit: 50,
       searchTimer: null,
+      traceSearchTimer: null,
+      autoRefreshEnabled: true,
+      pollTimer: null,
+      isRefreshing: false,
+      isPolling: false,
+      lastLiveSignature: null,
       charts: {}
     };
+
+    function formatCost(val, decimals = 4) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) {
+        return 'Unconfigured';
+      }
+      return `$${Number(val).toFixed(decimals)}`;
+    }
+
+    function appendProjectParam(paramsOrUrl) {
+      if (state.project && state.project !== 'all') {
+        if (paramsOrUrl instanceof URLSearchParams) {
+          paramsOrUrl.set('project', state.project);
+          return paramsOrUrl;
+        }
+        const sep = paramsOrUrl.includes('?') ? '&' : '?';
+        return `${paramsOrUrl}${sep}project=${encodeURIComponent(state.project)}`;
+      }
+      return paramsOrUrl;
+    }
+
+    function setLiveStatus(text, badgeClass) {
+      const el = document.getElementById('liveStatusIndicator');
+      if (!el) return;
+      el.textContent = text;
+      el.className = `kpi-badge ${badgeClass}`;
+    }
+
+    function updateLastUpdatedTimestamp() {
+      const el = document.getElementById('lastUpdatedText');
+      if (!el) return;
+      const now = new Date();
+      el.textContent = `Last updated: ${now.toTimeString().slice(0, 8)}`;
+    }
+
+    async function fetchProjectsList() {
+      try {
+        const res = await fetch('/api/projects');
+        if (!res.ok) return;
+        const data = await res.json();
+        const select = document.getElementById('projectFilterSelect');
+        if (!select) return;
+        const projects = data.projects || [];
+        const current = state.project;
+        select.innerHTML = '<option value="all">All Projects</option>' +
+          projects.map(p => `<option value="${escapeHtml(p)}" ${p === current ? 'selected' : ''}>${escapeHtml(p)}</option>`).join('');
+        if (current !== 'all' && !projects.includes(current)) {
+          state.project = 'all';
+          select.value = 'all';
+        }
+      } catch (err) {
+        console.debug('Project list refresh failed:', err);
+      }
+    }
 
     // Navigation
     function navigate(pageId) {
@@ -1633,10 +1762,10 @@
       // Update titles
       const titles = {
         overview: ['Overview', 'High-level telemetry, token consumption, and workload efficiency.'],
-        traces: ['Trace Explorer', 'Hierarchical traces, spans, provider attempts, and failure diagnostics.'],
-        providers: ['Provider Analytics', 'Provider comparison, failure rates, latency, and usage availability.'],
-        intelligence: ['Workload Intelligence', 'Structured duplicate, similarity, context, cost, and latency findings.'],
-        optimizations: ['Optimization Center', 'Developer-controlled recommendations, risk, and verification methods.'],
+        traces: ['Trace Explorer', 'Individual tracked requests, hierarchical traces, tokens, latency, and duplicate status.'],
+        providers: ['Provider Analytics', 'Provider and model breakdown, failure rates, latency percentiles, and usage coverage.'],
+        intelligence: ['Workload Intelligence', 'Evidence-backed duplicate, lexical similarity, context, cost, and latency diagnostics.'],
+        optimizations: ['Optimization Center', 'Actionable recommendations distinguishing estimated opportunities from measured savings.'],
         requests: ['Request Log', 'Detailed inspection of all tracked LLM request and response events.'],
         fingerprints: ['Request Fingerprints', 'Deterministic fingerprint occurrence grouping and duplicate analysis.'],
         models: ['Model Comparison', 'Side-by-side performance, latency, and cost telemetry by model.'],
@@ -1653,33 +1782,135 @@
       loadPageData(pageId);
     }
 
+    function handleProjectChange() {
+      const sel = document.getElementById('projectFilterSelect');
+      state.project = sel ? sel.value : 'all';
+      state.reqPage = 0;
+      state.tracePage = 0;
+      state.lastLiveSignature = null;
+      refreshCurrentPage(true);
+    }
+
     function handleTimeRangeChange() {
       state.timeRange = document.getElementById('timeRangeSelect').value;
-      refreshCurrentPage();
+      state.reqPage = 0;
+      state.tracePage = 0;
+      refreshCurrentPage(true);
     }
 
-    function refreshCurrentPage() {
-      loadPageData(state.currentPage);
+    async function refreshCurrentPage(isManual = false) {
+      if (state.isRefreshing) return;
+      state.isRefreshing = true;
+      try {
+        await fetchProjectsList();
+        await loadPageData(state.currentPage);
+        updateLastUpdatedTimestamp();
+        if (state.autoRefreshEnabled) {
+          setLiveStatus(document.hidden ? 'Paused (tab hidden)' : 'Live: 5s', document.hidden ? 'badge-gray' : 'badge-green');
+        } else {
+          setLiveStatus('Manual mode', 'badge-gray');
+        }
+        if (isManual) {
+          try {
+            const stRes = await fetch(appendProjectParam('/api/live-status'));
+            if (stRes.ok) {
+              const stData = await stRes.json();
+              state.lastLiveSignature = stData.signature;
+            }
+          } catch (_) {}
+        }
+      } catch (err) {
+        console.error('Dashboard refresh error:', err);
+        setLiveStatus('Retrying (5s)', 'badge-amber');
+      } finally {
+        state.isRefreshing = false;
+      }
     }
 
-    function loadPageData(pageId) {
-      if (pageId === 'overview') fetchOverview();
-      else if (pageId === 'traces') fetchTraces();
-      else if (pageId === 'providers') fetchProviderAnalytics();
-      else if (pageId === 'intelligence') fetchIntelligence();
-      else if (pageId === 'optimizations') fetchOptimizationCenter();
-      else if (pageId === 'requests') fetchRequests();
-      else if (pageId === 'fingerprints') fetchFingerprints();
-      else if (pageId === 'models') fetchModels();
-      else if (pageId === 'analytics') fetchAnalytics();
-      else if (pageId === 'recommendations') fetchRecommendations();
-      else if (pageId === 'settings') fetchSettings();
+    async function pollDashboard() {
+      if (!state.autoRefreshEnabled || document.hidden || state.isPolling || state.isRefreshing) {
+        return;
+      }
+      state.isPolling = true;
+      try {
+        const res = await fetch(appendProjectParam('/api/live-status'));
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const statusData = await res.json();
+        const sig = statusData.signature;
+        if (state.lastLiveSignature === null || sig !== state.lastLiveSignature) {
+          state.lastLiveSignature = sig;
+          await fetchProjectsList();
+          await loadPageData(state.currentPage);
+        }
+        updateLastUpdatedTimestamp();
+        setLiveStatus('Live: 5s', 'badge-green');
+      } catch (err) {
+        console.debug('Live poll error (will retry):', err);
+        setLiveStatus('Retrying (5s)', 'badge-amber');
+      } finally {
+        state.isPolling = false;
+      }
+    }
+
+    function startAutoRefresh() {
+      stopAutoRefresh();
+      if (!state.autoRefreshEnabled) return;
+      state.pollTimer = setInterval(pollDashboard, AUTO_REFRESH_INTERVAL_MS);
+    }
+
+    function stopAutoRefresh() {
+      if (state.pollTimer !== null) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+      }
+    }
+
+    function toggleAutoRefresh() {
+      const cb = document.getElementById('autoRefreshToggle');
+      state.autoRefreshEnabled = cb ? cb.checked : false;
+      if (state.autoRefreshEnabled) {
+        setLiveStatus('Live: 5s', 'badge-green');
+        startAutoRefresh();
+        pollDashboard();
+      } else {
+        stopAutoRefresh();
+        setLiveStatus('Paused (manual)', 'badge-gray');
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopAutoRefresh();
+        if (state.autoRefreshEnabled) {
+          setLiveStatus('Paused (tab hidden)', 'badge-gray');
+        }
+      } else if (state.autoRefreshEnabled) {
+        setLiveStatus('Live: 5s', 'badge-green');
+        startAutoRefresh();
+        pollDashboard();
+      }
+    });
+
+    async function loadPageData(pageId) {
+      if (pageId === 'overview') return fetchOverview();
+      if (pageId === 'traces') return fetchTraces();
+      if (pageId === 'providers') return fetchProviderAnalytics();
+      if (pageId === 'intelligence') return fetchIntelligence();
+      if (pageId === 'optimizations') return fetchOptimizationCenter();
+      if (pageId === 'requests') return fetchRequests();
+      if (pageId === 'fingerprints') return fetchFingerprints();
+      if (pageId === 'models') return fetchModels();
+      if (pageId === 'analytics') return fetchAnalytics();
+      if (pageId === 'recommendations') return fetchRecommendations();
+      if (pageId === 'settings') return fetchSettings();
     }
 
     // ==================== 1. OVERVIEW ====================
     async function fetchOverview() {
       try {
-        const res = await fetch(`/api/overview?time_range=${state.timeRange}`);
+        const res = await fetch(appendProjectParam(`/api/overview?time_range=${state.timeRange}`));
         const data = await res.json();
 
         // Update footer event count
@@ -1826,7 +2057,7 @@
             legend: { display: false },
             tooltip: {
               callbacks: {
-                label: ctx => `Estimated Cost: $${ctx.parsed.y.toFixed(4)}`
+                label: ctx => `Estimated Cost: ${formatCost(ctx.parsed.y, 4)}`
               }
             }
           },
@@ -1834,7 +2065,7 @@
             y: {
               beginAtZero: true,
               grid: { color: '#f1f5f9' },
-              ticks: { callback: v => `$${v.toFixed(3)}` }
+              ticks: { callback: v => formatCost(v, 3) }
             },
             x: { grid: { display: false } }
           }
@@ -1858,7 +2089,7 @@
           <td>${m.output_tokens.toLocaleString()}</td>
           <td>${m.tokens.toLocaleString()}</td>
           <td>${m.avg_latency} ms</td>
-          <td>$${m.cost.toFixed(4)}</td>
+          <td>${formatCost(m.cost, 4)}</td>
           <td>${m.duplicates > 0 ? `<span class="kpi-badge badge-amber">${m.duplicates} repeats</span>` : `<span class="kpi-badge badge-gray">0</span>`}</td>
         </tr>
       `).join('');
@@ -1885,6 +2116,7 @@
       if (provider !== 'all') params.append('provider', provider);
       if (model !== 'all') params.append('model', model);
       if (duplicateFilter !== 'all') params.append('duplicate_filter', duplicateFilter);
+      appendProjectParam(params);
 
       try {
         const res = await fetch(`/api/requests?${params.toString()}`);
@@ -1929,7 +2161,7 @@
           <td>${r.output_tokens.toLocaleString()}</td>
           <td style="font-weight: 600;">${r.total_tokens.toLocaleString()}</td>
           <td>${r.latency_ms} ms</td>
-          <td>$${r.estimated_cost_usd.toFixed(4)}</td>
+          <td>${formatCost(r.estimated_cost_usd, 4)}</td>
           <td>
             ${r.is_duplicate 
               ? `<span class="kpi-badge badge-amber" title="Occurrence #${r.occurrence_number} of this fingerprint">Repeated (#${r.occurrence_number})</span>` 
@@ -1989,7 +2221,7 @@
         document.getElementById('dOutputTokens').textContent = d.usage.output_tokens.toLocaleString();
         document.getElementById('dTotalTokens').textContent = d.usage.total_tokens.toLocaleString();
         document.getElementById('dLatency').textContent = `${d.usage.latency_ms} ms`;
-        document.getElementById('dCost').textContent = `$${d.usage.estimated_cost_usd.toFixed(6)}`;
+        document.getElementById('dCost').textContent = formatCost(d.usage.estimated_cost_usd, 6);
 
         // Content
         document.getElementById('dPromptContent').textContent = d.content.prompt;
@@ -2026,6 +2258,7 @@
       if (search) params.append('search', search);
       if (provider !== 'all') params.append('provider', provider);
       if (model !== 'all') params.append('model', model);
+      appendProjectParam(params);
 
       try {
         const res = await fetch(`/api/fingerprints?${params.toString()}`);
@@ -2035,7 +2268,7 @@
         document.getElementById('fpTotalUnique').textContent = data.summary.unique_fingerprints.toLocaleString();
         document.getElementById('fpRepeatedCount').textContent = data.summary.repeated_fingerprints.toLocaleString();
         document.getElementById('fpTokenSavings').textContent = `${data.summary.potential_savings_tokens.toLocaleString()} tokens`;
-        document.getElementById('fpCostSavings').textContent = `$${data.summary.potential_savings_cost_usd.toFixed(4)}`;
+        document.getElementById('fpCostSavings').textContent = formatCost(data.summary.potential_savings_cost_usd, 4);
 
         // Render Table
         const tbody = document.getElementById('fingerprintsTableBody');
@@ -2055,9 +2288,9 @@
             <td><span class="kpi-badge badge-gray">${escapeHtml(f.provider)}</span></td>
             <td style="max-width: 240px; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary);" title="${escapeHtml(f.prompt_preview)}">${escapeHtml(f.prompt_preview)}</td>
             <td>${f.total_tokens.toLocaleString()}</td>
-            <td>$${f.estimated_cost_usd.toFixed(4)}</td>
+            <td>${formatCost(f.estimated_cost_usd, 4)}</td>
             <td style="color: ${f.potential_savings_tokens > 0 ? 'var(--emerald)' : 'var(--text-muted)'}; font-weight: 600;">
-              ${f.potential_savings_tokens > 0 ? `${f.potential_savings_tokens.toLocaleString()} tok ($${f.potential_savings_cost_usd.toFixed(4)})` : '-'}
+              ${f.potential_savings_tokens > 0 ? `${f.potential_savings_tokens.toLocaleString()} tok (${formatCost(f.potential_savings_cost_usd, 4)})` : '-'}
             </td>
             <td style="color: var(--text-muted); font-size: 12px;">${formatTimestamp(f.first_seen)}</td>
             <td style="color: var(--text-muted); font-size: 12px;">${formatTimestamp(f.last_seen)}</td>
@@ -2085,7 +2318,7 @@
     // ==================== 4. MODELS ====================
     async function fetchModels() {
       try {
-        const res = await fetch('/api/models');
+        const res = await fetch(appendProjectParam('/api/models'));
         const data = await res.json();
         const models = data.models || [];
 
@@ -2108,7 +2341,7 @@
             <td>${m.p50_latency_ms} ms</td>
             <td>${m.p95_latency_ms} ms</td>
             <td>${m.p99_latency_ms} ms</td>
-            <td style="font-weight: 600;">$${m.estimated_cost_usd.toFixed(4)}</td>
+            <td style="font-weight: 600;">${formatCost(m.estimated_cost_usd, 4)}</td>
             <td>
               <span class="kpi-badge ${m.duplicate_rate_pct > 15 ? 'badge-amber' : 'badge-gray'}">${m.duplicate_rate_pct}% (${m.duplicate_count})</span>
             </td>
@@ -2176,7 +2409,7 @@
     // ==================== 5. ANALYTICS ====================
     async function fetchAnalytics() {
       try {
-        const res = await fetch(`/api/analytics?time_range=${state.timeRange}`);
+        const res = await fetch(appendProjectParam(`/api/analytics?time_range=${state.timeRange}`));
         const data = await res.json();
 
         // Efficiency metrics
@@ -2242,7 +2475,7 @@
             maintainAspectRatio: false,
             plugins: { legend: { display: false } },
             scales: {
-              y: { beginAtZero: true, ticks: { callback: v => `$${v.toFixed(3)}` } },
+              y: { beginAtZero: true, ticks: { callback: v => formatCost(v, 3) } },
               x: { grid: { display: false } }
             }
           }
@@ -2361,7 +2594,7 @@
     // ==================== 6. RECOMMENDATIONS ====================
     async function fetchRecommendations() {
       try {
-        const res = await fetch('/api/recommendations');
+        const res = await fetch(appendProjectParam('/api/recommendations'));
         const data = await res.json();
         const container = document.getElementById('recommendationsContainer');
 
@@ -2416,31 +2649,94 @@
     }
 
     // ==================== M5: TRACES, PROVIDERS, INTELLIGENCE, OPTIMIZATIONS ====================
+    function debounceTraceSearch() {
+      clearTimeout(state.traceSearchTimer);
+      state.traceSearchTimer = setTimeout(() => {
+        state.tracePage = 0;
+        fetchTraces();
+      }, 250);
+    }
+
+    function prevTracePage() {
+      if (state.tracePage > 0) {
+        state.tracePage--;
+        fetchTraces();
+      }
+    }
+
+    function nextTracePage() {
+      state.tracePage++;
+      fetchTraces();
+    }
+
     async function fetchTraces() {
       const status = document.getElementById('traceStatusFilter')?.value || 'all';
+      const provider = document.getElementById('traceProviderFilter')?.value || 'all';
+      const model = document.getElementById('traceModelFilter')?.value || 'all';
+      const dupFilter = document.getElementById('traceDuplicateFilter')?.value || 'all';
+      const search = document.getElementById('traceSearchInput')?.value || '';
       const tbody = document.getElementById('tracesTableBody');
       if (!tbody) return;
       try {
-        const res = await fetch(`/api/traces?status=${encodeURIComponent(status)}&time_range=${state.timeRange}`);
+        const params = new URLSearchParams({
+          time_range: state.timeRange,
+          limit: state.traceLimit,
+          offset: state.tracePage * state.traceLimit
+        });
+        if (status !== 'all') params.set('status', status);
+        if (provider !== 'all') params.set('provider', provider);
+        if (model !== 'all') params.set('model', model);
+        if (dupFilter !== 'all') params.set('duplicate_filter', dupFilter);
+        if (search) params.set('search', search);
+        appendProjectParam(params);
+
+        const res = await fetch(`/api/traces?${params.toString()}`);
         const data = await res.json();
+
+        if (data.filter_options) {
+          populateFilterDropdown('traceProviderFilter', data.filter_options.providers || [], provider);
+          populateFilterDropdown('traceModelFilter', data.filter_options.models || [], model);
+        }
+
+        const total = data.total || 0;
+        const start = total === 0 ? 0 : state.tracePage * state.traceLimit + 1;
+        const end = Math.min((state.tracePage + 1) * state.traceLimit, total);
+        const rangeEl = document.getElementById('tracePageRange');
+        const totalEl = document.getElementById('traceTotalCount');
+        const prevBtn = document.getElementById('tracePrevBtn');
+        const nextBtn = document.getElementById('traceNextBtn');
+        if (rangeEl) rangeEl.textContent = `${start}-${end}`;
+        if (totalEl) totalEl.textContent = total;
+        if (prevBtn) prevBtn.disabled = state.tracePage <= 0;
+        if (nextBtn) nextBtn.disabled = end >= total;
+
         if (!data.traces || data.traces.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No traces recorded yet.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No requests or traces match the selected filters yet. Send traffic via EcoTrace or adjust filters.</td></tr>';
           return;
         }
         tbody.innerHTML = data.traces.map(t => {
-          const tok = t.usage_summary && t.usage_summary.usage_available ? (t.usage_summary.reported_total_tokens ?? 0) : 'Unavailable';
-          return `<tr style="cursor:pointer;" onclick="inspectTrace('${escapeHtml(t.trace_id)}')">
-            <td><strong>${escapeHtml(t.name)}</strong><br><span class="mono-cell" style="font-size:11px;color:var(--text-muted);">${escapeHtml(t.trace_id.slice(0, 12))}</span></td>
-            <td>${escapeHtml(t.project || 'default')}</td>
-            <td><span class="kpi-badge">${escapeHtml(t.status)}</span></td>
-            <td>${t.total_attempts} (${t.failed_attempts} failed)</td>
-            <td>${escapeHtml(t.final_provider || '-')} / ${escapeHtml(t.final_model || '-')}</td>
-            <td>${t.duration_ms !== null && t.duration_ms !== undefined ? t.duration_ms.toFixed(1) + ' ms' : '-'}</td>
-            <td>${tok}</td>
+          const u = t.usage_summary || {};
+          const tokText = u.usage_available
+            ? `${(u.reported_input_tokens ?? 0).toLocaleString()} / ${(u.reported_output_tokens ?? 0).toLocaleString()} / <strong>${(u.reported_total_tokens ?? 0).toLocaleString()}</strong>`
+            : '<span style="color:var(--text-muted);">Unavailable</span>';
+          const dupBadge = t.is_duplicate
+            ? `<span class="kpi-badge badge-amber">Repeated (#${t.occurrence_number})</span>`
+            : `<span class="kpi-badge badge-green">Unique</span>`;
+          const statusClass = t.status === 'success' ? 'badge-green' : (t.status === 'error' || t.status === 'timeout' ? 'badge-amber' : 'badge-gray');
+          const sess = t.session_id ? t.session_id.slice(0, 8) + '...' : 'none';
+          return `<tr class="clickable-row" onclick="inspectTrace('${escapeHtml(t.trace_id)}')">
+            <td style="font-size:12px;color:var(--text-muted);white-space:nowrap;">${formatTimestamp(t.started_at)}</td>
+            <td><strong>${escapeHtml(t.name)}</strong><br><span class="mono-cell" style="font-size:11px;color:var(--text-muted);">${escapeHtml(t.trace_id.slice(0, 14))}</span></td>
+            <td>${escapeHtml(t.project || 'default')}<br><span class="mono-cell" style="font-size:11px;color:var(--text-muted);">sess: ${escapeHtml(sess)}</span></td>
+            <td><span class="kpi-badge badge-gray">${escapeHtml(t.final_provider || '-')}</span><br><span style="font-size:12px;">${escapeHtml(t.final_model || '-')}</span></td>
+            <td style="font-size:12px;">${tokText}</td>
+            <td>${t.duration_ms !== null && t.duration_ms !== undefined ? Number(t.duration_ms).toFixed(1) + ' ms' : '-'}</td>
+            <td>${dupBadge}</td>
+            <td><span class="kpi-badge ${statusClass}">${escapeHtml(t.status)}</span>${t.total_attempts > 1 ? `<br><span style="font-size:11px;color:var(--text-muted);">${t.total_attempts} attempts</span>` : ''}</td>
           </tr>`;
         }).join('');
       } catch (err) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Failed to load traces.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Failed to load traces. Will retry on next refresh.</td></tr>';
       }
     }
 
@@ -2452,98 +2748,291 @@
       const res = await fetch(`/api/traces/${encodeURIComponent(traceId)}`);
       if (!res.ok) return;
       const t = await res.json();
-      title.textContent = `Trace: ${t.name} (${t.trace_id.slice(0, 12)}) — ${t.status}`;
-      body.innerHTML = (t.spans || []).map(s => `
+      title.textContent = `Trace: ${t.name} (${t.trace_id.slice(0, 14)}) — ${t.status}`;
+      const headerHtml = `
+        <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--text-secondary);margin-bottom:12px;padding-bottom:8px;border-bottom:1px solid var(--border);">
+          <span><strong>Project:</strong> ${escapeHtml(t.project || 'default')}</span>
+          <span><strong>Session:</strong> <span class="mono-cell">${escapeHtml(t.session_id || 'none')}</span></span>
+          <span><strong>Duration:</strong> ${t.duration_ms !== null && t.duration_ms !== undefined ? Number(t.duration_ms).toFixed(1) + ' ms' : 'n/a'}</span>
+          <span><strong>Reported Tokens:</strong> ${t.usage_summary && t.usage_summary.usage_available ? `${t.usage_summary.reported_input_tokens ?? 0} in / ${t.usage_summary.reported_output_tokens ?? 0} out / ${t.usage_summary.reported_total_tokens ?? 0} total` : 'Unavailable'}</span>
+        </div>`;
+
+      body.innerHTML = headerHtml + ((t.spans || []).map(s => `
         <div style="border:1px solid var(--border);border-radius:6px;padding:12px;margin-bottom:10px;">
-          <div style="font-weight:600;margin-bottom:6px;">Span: ${escapeHtml(s.name)} [${escapeHtml(s.kind)}] — ${escapeHtml(s.status)} (${s.duration_ms !== null ? s.duration_ms.toFixed(1) + ' ms' : '-'})</div>
-          ${(s.attempts || []).map(a => `
-            <div style="padding:6px 10px;background:var(--bg-subtle);border-radius:4px;margin-top:4px;font-size:12px;">
+          <div style="font-weight:600;margin-bottom:6px;">Span: ${escapeHtml(s.name)} [${escapeHtml(s.kind)}] — ${escapeHtml(s.status)} (${s.duration_ms !== null && s.duration_ms !== undefined ? Number(s.duration_ms).toFixed(1) + ' ms' : '-'})</div>
+          ${(s.attempts || []).map(a => {
+            const promptHtml = a.content_captured && a.prompt
+              ? `<div style="margin-top:6px;"><strong>Prompt:</strong><pre class="code-box" style="margin-top:4px;max-height:160px;overflow:auto;">${escapeHtml(typeof a.prompt === 'string' ? a.prompt : JSON.stringify(a.prompt, null, 2))}</pre></div>`
+              : `<div style="margin-top:4px;color:var(--text-muted);">Prompt/Response: Not persisted (privacy default <code>capture_content=False</code>).</div>`;
+            const respHtml = a.content_captured && a.response
+              ? `<div style="margin-top:6px;"><strong>Response:</strong><pre class="code-box" style="margin-top:4px;max-height:160px;overflow:auto;">${escapeHtml(a.response)}</pre></div>`
+              : '';
+            return `
+            <div style="padding:8px 10px;background:var(--bg-subtle);border-radius:4px;margin-top:6px;font-size:12px;">
               <strong>#${a.attempt_number} ${escapeHtml(a.provider)} / ${escapeHtml(a.model)}</strong>
               — status: <strong>${escapeHtml(a.status)}</strong>
-              | latency: ${a.latency_ms !== null ? a.latency_ms + 'ms' : 'n/a'}
-              | tokens: ${a.usage_available ? a.reported_total_tokens : 'unavailable'}
-              ${a.error_message ? `<div style="color:var(--rose);margin-top:2px;">Error (${escapeHtml(a.error_type)}): ${escapeHtml(a.error_message)}</div>` : ''}
-            </div>
-          `).join('')}
+              | latency: ${a.latency_ms !== null && a.latency_ms !== undefined ? a.latency_ms + 'ms' : 'n/a'}
+              | tokens: ${a.usage_available ? `${a.reported_input_tokens ?? 0} in / ${a.reported_output_tokens ?? 0} out / ${a.reported_total_tokens ?? 0} total` : 'unavailable'}
+              ${a.error_message ? `<div style="color:var(--rose);margin-top:4px;">Error (${escapeHtml(a.error_type)}): ${escapeHtml(a.error_message)}</div>` : ''}
+              ${promptHtml}${respHtml}
+            </div>`;
+          }).join('')}
         </div>
-      `).join('') || '<div class="empty-state">No spans in this trace.</div>';
+      `).join('') || '<div class="empty-state">No spans in this trace.</div>');
       card.classList.remove('hidden');
     }
 
     async function fetchProviderAnalytics() {
       const tbody = document.getElementById('providersTableBody');
+      const modelBody = document.getElementById('providerModelsTableBody');
+      const bannerBody = document.getElementById('providerSufficiencyBody');
       if (!tbody) return;
-      const res = await fetch(`/api/providers?time_range=${state.timeRange}`);
+
+      const res = await fetch(appendProjectParam(`/api/providers?time_range=${state.timeRange}`));
       const data = await res.json();
+      const suf = data.data_sufficiency || {};
+      const lat = data.latency || {};
+      const tok = data.tokens || {};
+
+      if (bannerBody) {
+        if ((data.total_requests || 0) === 0) {
+          bannerBody.innerHTML = `<strong>No Provider Telemetry Yet (0 observations):</strong> Provider Analytics evaluates per-provider and per-model request volume, token coverage, error rates, and latency percentiles (P50 immediately, P95 at &ge;5 samples, P99 at &ge;${suf.min_samples_for_p99 || 20} samples). Record at least 1 request to populate this view.`;
+        } else {
+          const p95Txt = suf.p95_meaningful && lat.p95_ms !== null ? `${lat.p95_ms} ms` : `Need &ge;5 samples (${lat.sample_count || 0} observed)`;
+          const p99Txt = suf.p99_meaningful && lat.p99_ms !== null ? `${lat.p99_ms} ms` : `Need &ge;${suf.min_samples_for_p99 || 20} samples (${lat.sample_count || 0} observed)`;
+          const covTxt = tok.reported_usage_coverage_pct !== null && tok.reported_usage_coverage_pct !== undefined ? `${tok.reported_usage_coverage_pct}%` : 'n/a';
+          bannerBody.innerHTML = `
+            <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;">
+              <span><strong>Observed Requests:</strong> ${data.total_requests}</span>
+              <span><strong>Attempts:</strong> ${data.total_attempts}</span>
+              <span><strong>Avg Latency:</strong> ${lat.avg_ms !== null && lat.avg_ms !== undefined ? lat.avg_ms + ' ms' : 'n/a'}</span>
+              <span><strong>P50:</strong> ${lat.median_ms !== null && lat.median_ms !== undefined ? lat.median_ms + ' ms' : 'n/a'}</span>
+              <span><strong>P95:</strong> ${p95Txt}</span>
+              <span><strong>P99:</strong> ${p99Txt}</span>
+              <span><strong>Usage Coverage:</strong> ${covTxt}</span>
+            </div>
+            <div style="margin-top:6px;font-size:12px;color:var(--text-muted);">${escapeHtml(suf.cost_note || 'Cost values are estimates only.')}</div>`;
+        }
+      }
+
       const dist = data.provider_distribution || {};
       const keys = Object.keys(dist);
       if (keys.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No trace-level provider telemetry yet.</td></tr>';
-        return;
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No provider telemetry recorded for the current filter.</td></tr>';
+      } else {
+        tbody.innerHTML = keys.map(p => {
+          const s = dist[p];
+          const cov = s.attempts > 0 ? ((s.usage_available_attempts / s.attempts) * 100).toFixed(1) + '%' : 'n/a';
+          const latSummary = s.avg_latency_ms !== null
+            ? `${s.avg_latency_ms} / ${s.p50_latency_ms ?? 'n/a'} / ${s.p95_latency_ms ?? 'n/a (<5)'} / ${s.p99_latency_ms ?? 'n/a (<20)'} ms`
+            : 'n/a';
+          const tokSummary = s.reported_total_tokens !== null
+            ? `${(s.reported_input_tokens ?? 0).toLocaleString()} / ${(s.reported_output_tokens ?? 0).toLocaleString()} / <strong>${s.reported_total_tokens.toLocaleString()}</strong>`
+            : 'Unavailable';
+          return `<tr>
+            <td><strong>${escapeHtml(p)}</strong></td>
+            <td>${s.logical_requests}</td>
+            <td>${s.attempts}</td>
+            <td>${s.failure_rate_pct !== null ? s.failure_rate_pct + '%' : 'n/a'}</td>
+            <td style="font-size:12px;">${latSummary}</td>
+            <td>${cov}</td>
+            <td style="font-size:12px;">${tokSummary}</td>
+            <td>${s.cost_usd !== null ? '$' + Number(s.cost_usd).toFixed(5) + ' (est.)' : 'Unconfigured'}</td>
+          </tr>`;
+        }).join('');
       }
-      tbody.innerHTML = keys.map(p => {
-        const s = dist[p];
-        const cov = s.attempts > 0 ? ((s.usage_available_attempts / s.attempts) * 100).toFixed(1) + '%' : 'n/a';
-        return `<tr>
-          <td><strong>${escapeHtml(p)}</strong></td>
-          <td>${s.logical_requests}</td>
-          <td>${s.attempts}</td>
-          <td>${s.failure_rate_pct !== null ? s.failure_rate_pct + '%' : 'n/a'}</td>
-          <td>${s.avg_latency_ms !== null ? s.avg_latency_ms + ' ms' : 'n/a'}</td>
-          <td>${cov}</td>
-          <td>${s.reported_total_tokens !== null ? s.reported_total_tokens : 'Unavailable'}</td>
-          <td>${s.cost_usd !== null ? '$' + s.cost_usd.toFixed(5) : 'Unconfigured'}</td>
-        </tr>`;
-      }).join('');
+
+      if (modelBody) {
+        const mdist = data.model_distribution || {};
+        const mkeys = Object.keys(mdist);
+        if (mkeys.length === 0) {
+          modelBody.innerHTML = '<tr><td colspan="7" class="empty-state">No model telemetry recorded for the current filter.</td></tr>';
+        } else {
+          modelBody.innerHTML = mkeys.map(m => {
+            const s = mdist[m];
+            const provs = (s.providers || []).join(', ') || '-';
+            const latSummary = s.avg_latency_ms !== null
+              ? `${s.avg_latency_ms} / ${s.p50_latency_ms ?? 'n/a'} / ${s.p95_latency_ms ?? 'n/a (<5)'} ms`
+              : 'n/a';
+            const tokSummary = s.reported_total_tokens !== null
+              ? `${(s.reported_input_tokens ?? 0).toLocaleString()} / ${(s.reported_output_tokens ?? 0).toLocaleString()} / <strong>${s.reported_total_tokens.toLocaleString()}</strong>`
+              : 'Unavailable';
+            return `<tr>
+              <td><strong>${escapeHtml(m)}</strong></td>
+              <td><span class="kpi-badge badge-gray">${escapeHtml(provs)}</span></td>
+              <td>${s.logical_requests}</td>
+              <td>${s.failure_rate_pct !== null ? s.failure_rate_pct + '%' : 'n/a'}</td>
+              <td style="font-size:12px;">${latSummary}</td>
+              <td style="font-size:12px;">${tokSummary}</td>
+              <td>${s.cost_usd !== null ? '$' + Number(s.cost_usd).toFixed(5) + ' (est.)' : 'Unconfigured'}</td>
+            </tr>`;
+          }).join('');
+        }
+      }
     }
 
     async function fetchIntelligence() {
+      const sumEl = document.getElementById('intelligenceSummaryContainer');
       const el = document.getElementById('intelligenceFindingsContainer');
+      const sufEl = document.getElementById('intelligenceSufficiencyContainer');
       if (!el) return;
-      const res = await fetch('/api/intelligence');
+
+      const res = await fetch(appendProjectParam('/api/intelligence'));
       const data = await res.json();
-      if (!data.findings || data.findings.length === 0) {
-        el.innerHTML = '<div class="card"><div class="card-body empty-state">No inefficiency findings detected across recorded traces.</div></div>';
-        return;
+      const obs = data.observation_summary || {};
+      const status = data.analysis_status || 'empty';
+
+      if (sumEl) {
+        const statusBadge = status === 'active'
+          ? '<span class="kpi-badge badge-green">Active Analysis</span>'
+          : (status === 'low_data' ? '<span class="kpi-badge badge-amber">Low Data</span>' : '<span class="kpi-badge badge-gray">No Observations Yet</span>');
+        sumEl.innerHTML = `
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Workload Observation Coverage</div>
+              ${statusBadge}
+            </div>
+            <div class="card-body" style="display:flex;flex-wrap:wrap;gap:16px;font-size:13px;">
+              <span><strong>Requests Analyzed:</strong> ${obs.total_requests ?? 0}</span>
+              <span><strong>Unique Prompts:</strong> ${obs.unique_fingerprints ?? 0}</span>
+              <span><strong>Exact Duplicates:</strong> ${obs.duplicate_requests ?? 0}</span>
+              <span><strong>Captured Prompts:</strong> ${obs.content_captured_requests ?? 0}</span>
+              <span><strong>Usage Reported:</strong> ${obs.usage_available_requests ?? 0}</span>
+              <span><strong>Similarity Mode:</strong> ${escapeHtml(obs.similarity_method || 'unavailable')}</span>
+            </div>
+          </div>`;
       }
-      el.innerHTML = data.findings.map(f => `
-        <div class="card" style="margin-bottom:12px;">
-          <div class="card-header">
-            <div class="card-title">[${escapeHtml(f.category)}] ${escapeHtml(f.title)}</div>
-            <span class="kpi-badge">${escapeHtml(f.severity)} | conf ${f.confidence}</span>
-          </div>
-          <div class="card-body">
-            <p style="margin-bottom:6px;">${escapeHtml(f.description)}</p>
-            ${f.caveat ? `<p style="font-size:12px;color:var(--text-muted);">Caveat: ${escapeHtml(f.caveat)}</p>` : ''}
-          </div>
-        </div>
-      `).join('');
+
+      if (!data.findings || data.findings.length === 0) {
+        const emptyTitle = status === 'empty'
+          ? 'No Workload Data Recorded Yet'
+          : 'No Inefficiency Findings Triggered Yet';
+        const emptyDesc = status === 'empty'
+          ? 'Workload Intelligence detects exact duplicate prompts, lexical prompt similarity, large/repeated context, cost spikes, and latency outliers once requests are recorded.'
+          : `Observed ${obs.total_requests || 0} request(s) (${obs.unique_fingerprints || 0} unique, ${obs.duplicate_requests || 0} duplicate). No anomaly thresholds were exceeded yet; continue collecting workload traffic (5+ requests) for stronger pattern detection.`;
+        el.innerHTML = `
+          <div class="card">
+            <div class="card-body">
+              <h3 style="margin-bottom:6px;font-size:15px;">${emptyTitle}</h3>
+              <p style="font-size:13px;color:var(--text-secondary);">${emptyDesc}</p>
+            </div>
+          </div>`;
+      } else {
+        el.innerHTML = data.findings.map(f => {
+          const affectedCount = (f.affected_trace_ids || []).length;
+          const evPairs = Object.entries(f.evidence || {})
+            .filter(([, v]) => v !== null && v !== undefined && typeof v !== 'object')
+            .map(([k, v]) => `<span><strong>${escapeHtml(k)}:</strong> ${escapeHtml(String(v))}</span>`)
+            .join(' · ');
+          return `
+            <div class="card" style="margin-bottom:12px;">
+              <div class="card-header">
+                <div class="card-title">[${escapeHtml(f.category)}] ${escapeHtml(f.title)}</div>
+                <span class="kpi-badge ${f.severity === 'high' ? 'badge-amber' : 'badge-blue'}">${escapeHtml(f.severity)} | conf ${escapeHtml(f.confidence_label || '')} (${f.confidence}) | ${affectedCount} req(s)</span>
+              </div>
+              <div class="card-body">
+                <p style="margin-bottom:8px;">${escapeHtml(f.description)}</p>
+                ${evPairs ? `<div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">${evPairs}</div>` : ''}
+                ${f.caveat ? `<p style="font-size:12px;color:var(--text-muted);">Caveat: ${escapeHtml(f.caveat)}</p>` : ''}
+              </div>
+            </div>`;
+        }).join('');
+      }
+
+      if (sufEl && Array.isArray(data.data_sufficiency)) {
+        sufEl.innerHTML = `
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Detector Readiness &amp; Observation Thresholds</div>
+            </div>
+            <div class="card-body">
+              ${data.data_sufficiency.map(d => `
+                <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
+                    <strong>${escapeHtml(d.analysis)}</strong>
+                    <span class="kpi-badge ${d.sufficient ? 'badge-green' : 'badge-amber'}">${d.sufficient ? 'Sufficient' : 'Insufficient / Low Data'} (${d.observations}/${d.minimum_recommended} min)</span>
+                  </div>
+                  <div style="color:var(--text-secondary);font-size:12px;">${escapeHtml(d.what_it_analyzes)}</div>
+                  <div style="color:var(--text-muted);font-size:12px;margin-top:2px;">${escapeHtml(d.status_note)}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>`;
+      }
     }
 
     async function fetchOptimizationCenter() {
       const el = document.getElementById('optimizationCenterContainer');
+      const guidanceEl = document.getElementById('optimizationGuidanceBody');
       if (!el) return;
-      const res = await fetch('/api/optimizations');
+      const res = await fetch(appendProjectParam('/api/optimizations'));
       const data = await res.json();
+      const obs = data.observation_summary || {};
+      const status = data.analysis_status || 'empty';
+
+      if (guidanceEl) {
+        const badge = status === 'active'
+          ? '<span class="kpi-badge badge-green">Evidence-Backed</span>'
+          : (status === 'low_data' ? '<span class="kpi-badge badge-amber">Low Data</span>' : '<span class="kpi-badge badge-gray">No Telemetry Yet</span>');
+        guidanceEl.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <span>${escapeHtml(data.guidance || 'Recommendations are derived strictly from recorded telemetry.')}</span>
+            ${badge}
+          </div>`;
+      }
+
       if (!data.recommendations || data.recommendations.length === 0) {
-        el.innerHTML = '<div class="card"><div class="card-body empty-state">No trace-based optimization recommendations generated yet.</div></div>';
+        el.innerHTML = `
+          <div class="card">
+            <div class="card-body">
+              <h3 style="margin-bottom:6px;font-size:15px;">${status === 'empty' ? 'No Telemetry Recorded Yet' : 'No Actionable Optimizations Triggered Yet'}</h3>
+              <p style="font-size:13px;color:var(--text-secondary);margin-bottom:8px;">
+                Optimization Center analyzes exact duplicate prompts, large/repeated contexts, lexically similar prompts, provider latency differences, retry overhead, and small-request bursts.
+              </p>
+              <div style="font-size:12px;color:var(--text-muted);">
+                Current observations: <strong>${obs.total_requests ?? 0}</strong> request(s), <strong>${obs.duplicate_requests ?? 0}</strong> duplicate(s), <strong>${obs.usage_available_requests ?? 0}</strong> with token usage.
+                No savings are claimed before an optimization opportunity is observed and measured.
+              </div>
+            </div>
+          </div>`;
         return;
       }
-      el.innerHTML = data.recommendations.map(r => `
+      el.innerHTML = data.recommendations.map(r => {
+        const benefit = r.expected_benefit || {};
+        const benefitParts = [];
+        if (benefit.duplicate_requests_avoidable !== undefined && benefit.duplicate_requests_avoidable !== null) {
+          benefitParts.push(`${benefit.duplicate_requests_avoidable} repeatable request(s)`);
+        }
+        if (benefit.repeated_tokens_avoidable !== undefined && benefit.repeated_tokens_avoidable !== null) {
+          benefitParts.push(`~${Number(benefit.repeated_tokens_avoidable).toLocaleString()} tokens`);
+        }
+        if (benefit.estimated_cost_savings_usd !== undefined && benefit.estimated_cost_savings_usd !== null) {
+          benefitParts.push(`~$${Number(benefit.estimated_cost_savings_usd).toFixed(5)} est. savings`);
+        }
+        if (benefit.potential_latency_reduction_ms !== undefined && benefit.potential_latency_reduction_ms !== null) {
+          benefitParts.push(`~${benefit.potential_latency_reduction_ms} ms avg latency delta`);
+        }
+        if (benefit.target) {
+          benefitParts.push(benefit.target);
+        }
+        const benefitText = benefitParts.length > 0 ? benefitParts.join(' · ') : 'Qualitative improvement (pricing/usage incomplete)';
+        return `
         <div class="card" style="margin-bottom:12px;">
           <div class="card-header">
             <div class="card-title">[${escapeHtml(r.category)}] ${escapeHtml(r.title)}</div>
-            <span class="kpi-badge">${escapeHtml(r.priority)} | ${escapeHtml(r.confidence_label)}</span>
+            <span class="kpi-badge ${r.priority === 'high' ? 'badge-amber' : 'badge-blue'}">${escapeHtml(r.recommendation_label || 'Recommended optimization')} | ${escapeHtml(r.benefit_type || 'Estimated opportunity')} | ${escapeHtml(r.priority)} | conf ${escapeHtml(r.confidence_label)} (${r.confidence})</span>
           </div>
           <div class="card-body">
-            <p><strong>Finding:</strong> ${escapeHtml(r.finding)}</p>
-            <p><strong>Explanation:</strong> ${escapeHtml(r.explanation)}</p>
-            <p><strong>Suggestion:</strong> ${escapeHtml(r.implementation_suggestion)}</p>
+            <p><strong>Detected Issue:</strong> ${escapeHtml(r.finding)}</p>
+            <p><strong>Supporting Evidence:</strong> ${escapeHtml(r.explanation)}</p>
+            <p><strong>Affected Requests:</strong> ${r.affected_request_count ?? 0}</p>
+            <p><strong>Estimated Potential Savings (${escapeHtml(r.benefit_type || 'Estimated opportunity')}):</strong> ${escapeHtml(benefitText)}</p>
+            <p><strong>Recommended Action:</strong> ${escapeHtml(r.implementation_suggestion)}</p>
             <p><strong>Risk:</strong> ${escapeHtml(r.risk)}</p>
-            <p><strong>Verification:</strong> ${escapeHtml(r.verification_method)}</p>
+            <p><strong>Verification (Required for Measured Savings):</strong> ${escapeHtml(r.verification_method)}</p>
           </div>
-        </div>
-      `).join('');
+        </div>`;
+      }).join('');
     }
 
     // ==================== 7. SETTINGS ====================
@@ -2586,7 +3075,7 @@
         const res = await fetch('/api/seed', { method: 'POST' });
         const d = await res.json();
         alert(`Success! Created ${d.seeded_events} sample events.`);
-        refreshCurrentPage();
+        refreshCurrentPage(true);
       } catch (err) {
         alert('Failed to seed database: ' + err);
       }
@@ -2597,7 +3086,7 @@
       try {
         await fetch('/api/clear', { method: 'POST' });
         alert('Database cleared successfully.');
-        refreshCurrentPage();
+        refreshCurrentPage(true);
       } catch (err) {
         alert('Failed to clear database: ' + err);
       }
@@ -2639,8 +3128,11 @@
     }
 
     // Initialize application on load
-    window.addEventListener('DOMContentLoaded', () => {
+    window.addEventListener('DOMContentLoaded', async () => {
+      await fetchProjectsList();
       navigate('overview');
+      updateLastUpdatedTimestamp();
+      startAutoRefresh();
     });
   </script>
 </body>

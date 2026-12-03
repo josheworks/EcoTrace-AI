@@ -64,9 +64,15 @@ class ExactDuplicateDetector(BaseDetector):
                 parts["provider"] = att.provider
             return hash_string(json.dumps(parts, sort_keys=True))
 
-        if att.request_hash:
+        raw_hash: Optional[str] = None
+        if not self._config.lowercase or not self._config.collapse_whitespace:
+            raw_hash = att.metadata.get("exact_request_hash") or att.request_hash
+        else:
+            raw_hash = att.request_hash
+
+        if raw_hash:
             # Combine privacy-preserving hash with optional model/provider boundary
-            parts = {"request_hash": att.request_hash}
+            parts = {"request_hash": raw_hash}
             if self._config.include_model:
                 parts["model"] = att.model
             if self._config.include_provider:

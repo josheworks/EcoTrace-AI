@@ -9,7 +9,7 @@ from typing import Any, AsyncIterator, Callable, Iterator, List, Optional
 from ecotrace.capture.response import ResponseCapture
 from ecotrace.providers.base import BaseProvider
 from ecotrace.storage.models import ProviderAttempt, TelemetryStatus, UsageSource
-from ecotrace.utils.sanitization import RedactionConfig, sanitize_error_message
+from ecotrace.utils.sanitization import RedactionConfig, sanitize_content, sanitize_error_message
 
 
 def classify_exception(exc: BaseException) -> str:
@@ -33,6 +33,7 @@ class _StreamTelemetryState:
         provider: BaseProvider,
         start_perf: float,
         capture_content: bool,
+        sanitize_content_enabled: bool,
         redaction_config: Optional[RedactionConfig],
         on_finalize: Callable[[ProviderAttempt], None],
     ) -> None:
@@ -40,6 +41,7 @@ class _StreamTelemetryState:
         self.provider = provider
         self.start_perf = start_perf
         self.capture_content = capture_content
+        self.sanitize_content_enabled = sanitize_content_enabled
         self.redaction_config = redaction_config
         self.on_finalize = on_finalize
         self.chunks_text: List[str] = []
@@ -90,7 +92,12 @@ class _StreamTelemetryState:
                     exc, config=self.redaction_config
                 )
             if self.capture_content and self.chunks_text:
-                self.attempt.response = "".join(self.chunks_text)
+                joined = "".join(self.chunks_text)
+                self.attempt.response = (
+                    sanitize_content(joined, config=self.redaction_config)
+                    if self.sanitize_content_enabled
+                    else joined
+                )
                 self.attempt.content_captured = True
             self.on_finalize(self.attempt)
         except Exception:
@@ -107,6 +114,7 @@ class StreamWrapper:
         provider: BaseProvider,
         start_perf: float,
         capture_content: bool = False,
+        sanitize_content_enabled: bool = True,
         redaction_config: Optional[RedactionConfig] = None,
         on_finalize: Optional[Callable[[ProviderAttempt], None]] = None,
     ) -> None:
@@ -117,6 +125,7 @@ class StreamWrapper:
             provider=provider,
             start_perf=start_perf,
             capture_content=capture_content,
+            sanitize_content_enabled=sanitize_content_enabled,
             redaction_config=redaction_config,
             on_finalize=on_finalize or (lambda _a: None),
         )
@@ -183,6 +192,7 @@ class AsyncStreamWrapper:
         provider: BaseProvider,
         start_perf: float,
         capture_content: bool = False,
+        sanitize_content_enabled: bool = True,
         redaction_config: Optional[RedactionConfig] = None,
         on_finalize: Optional[Callable[[ProviderAttempt], None]] = None,
     ) -> None:
@@ -193,6 +203,7 @@ class AsyncStreamWrapper:
             provider=provider,
             start_perf=start_perf,
             capture_content=capture_content,
+            sanitize_content_enabled=sanitize_content_enabled,
             redaction_config=redaction_config,
             on_finalize=on_finalize or (lambda _a: None),
         )

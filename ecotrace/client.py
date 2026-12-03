@@ -23,6 +23,7 @@ from ecotrace.optimization import (
 )
 from ecotrace.capture.response import ResponseCapture
 from ecotrace.config import EcoTraceConfig
+from ecotrace.exceptions import ConfigurationError
 from ecotrace.impact.cost import CostCalculator
 from ecotrace.providers.base import BaseProvider
 from ecotrace.providers.gemini import GeminiProvider
@@ -46,7 +47,7 @@ from ecotrace.storage.sqlite import SQLiteStorage
 from ecotrace.tracking.lifecycle import ActiveTrace
 from ecotrace.tracking.session import Session
 from ecotrace.tracking.tracker import Tracker
-from ecotrace.utils.sanitization import redact_secrets
+from ecotrace.utils.sanitization import redact_secrets, sanitize_content
 
 
 class EcoTrace:
@@ -60,15 +61,37 @@ class EcoTrace:
         enabled: bool = True,
         config: Optional[EcoTraceConfig] = None,
         cost_calculator: Optional[CostCalculator] = None,
+        storage_path: str = "ecotrace.db",
+        capture_content: bool = False,
+        sanitize_content: bool = True,
+        debug: bool = False,
+        fail_open: bool = True,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
+        if storage is not None and not isinstance(storage, (str, BaseStorage)):
+            raise ConfigurationError(
+                f"storage must be 'memory', 'sqlite', or a BaseStorage instance; "
+                f"got {type(storage).__name__}."
+            )
+
         if config is not None:
+            if not isinstance(config, EcoTraceConfig):
+                raise ConfigurationError(
+                    f"config must be an EcoTraceConfig instance; got {type(config).__name__}."
+                )
             self._config = config
         else:
             self._config = EcoTraceConfig(
                 api_key=api_key,
                 project=project,
                 storage=storage if isinstance(storage, str) else "memory",
+                storage_path=storage_path,
                 enabled=enabled,
+                debug=debug,
+                capture_content=capture_content,
+                sanitize_content=sanitize_content,
+                fail_open=fail_open,
+                metadata={} if metadata is None else metadata,
             )
 
         if isinstance(storage, BaseStorage):
@@ -85,6 +108,8 @@ class EcoTrace:
             fail_open=self._config.fail_open,
             debug=self._config.debug,
             redaction_config=self._config.redaction,
+            capture_content=self._config.capture_content,
+            sanitize_content_enabled=self._config.sanitize_content,
         )
         self._cost_calculator = cost_calculator
 
@@ -195,6 +220,14 @@ class EcoTrace:
                 raise
             self._record_telemetry_error("storage.save_attempt", exc)
 
+    def _resolve_capture_content(self, override: Optional[bool] = None) -> bool:
+        """Resolve effective content capture obeying global privacy policy."""
+        if override is False:
+            return False
+        if override is True:
+            return bool(self._config.capture_content or self._config.allow_capture_override)
+        return bool(self._config.capture_content)
+
     def start_trace(
         self,
         name: str = "ai_request",
@@ -208,11 +241,7 @@ class EcoTrace:
         Supports both synchronous (`with eco.start_trace(...) as trace:`) and
         asynchronous (`async with eco.start_trace(...) as trace:`) usage.
         """
-        effective_capture = (
-            self._config.capture_content
-            if capture_content is None
-            else capture_content
-        )
+        effective_capture = self._resolve_capture_content(capture_content)
         clean_meta = redact_secrets(metadata or {}, config=self._config.redaction)
         kwargs: Dict[str, Any] = {
             "name": name,
@@ -275,26 +304,57 @@ class EcoTrace:
         metadata: Optional[Dict[str, Any]] = None,
         *,
         capture_content: Optional[bool] = None,
+        sanitize_content_enabled: Optional[bool] = None,
         status: str = TelemetryStatus.SUCCESS.value,
         error: Optional[Union[BaseException, str]] = None,
     ) -> TrackingResult:
-        """Track an AI request/response pair (backward-compatible legacy API)."""
+        """Track an AI request/response pair respecting EcoTraceConfig.capture_content."""
+        effective_capture = self._resolve_capture_content(capture_content)
+        effective_sanitize = (
+            self._config.sanitize_content
+            if sanitize_content_enabled is None
+            else sanitize_content_enabled
+        )
+
         if not self._config.enabled:
+            dummy_prompt: Any = ""
+            if effective_capture:
+                dummy_prompt = (
+                    sanitize_content(prompt, config=self._config.redaction)
+                    if effective_sanitize
+                    else prompt
+                )
             dummy_event = RequestEvent(
                 provider=provider,
                 model=model,
-                prompt=prompt if (capture_content is not False) else "",
+                prompt=dummy_prompt,
+                response=None,
                 metadata=redact_secrets(metadata or {}, config=self._config.redaction),
-                content_captured=capture_content is not False,
+                content_captured=effective_capture,
             )
             return TrackingResult(event=dummy_event)
 
-        effective_capture = True if capture_content is None else capture_content
         try:
             provider_impl = self.get_provider(provider)
             req_capture = provider_impl.normalize_request(
                 prompt=prompt, model=model, metadata=metadata
             )
+            if not effective_sanitize:
+                from ecotrace.capture.request import RequestCapture
+
+                unsanitized_prompt: Any = (
+                    [{"role": "user", "content": prompt}]
+                    if isinstance(prompt, str) and isinstance(req_capture.prompt, list)
+                    else prompt
+                )
+                req_capture = RequestCapture(
+                    prompt=unsanitized_prompt,
+                    provider=req_capture.provider,
+                    model=req_capture.model,
+                    metadata=metadata or {},
+                    redaction_config=self._config.redaction,
+                    sanitize_content_enabled=False,
+                )
 
             resp_capture: Optional[ResponseCapture] = None
             if response is not None:
@@ -302,12 +362,18 @@ class EcoTrace:
                     resp_capture = response
                 else:
                     resp_capture = provider_impl.normalize_response(response)
+                if not effective_capture and isinstance(resp_capture.provider_metadata, dict):
+                    for k in ("choices", "candidates", "response", "text", "messages", "prompt"):
+                        resp_capture.provider_metadata.pop(k, None)
+                if resp_capture.model and (not model or not str(model).strip() or model == "unknown"):
+                    req_capture.model = resp_capture.model
 
             return self._tracker.track(
                 request=req_capture,
                 response=resp_capture,
                 latency_ms=latency_ms,
                 capture_content=effective_capture,
+                sanitize_content_enabled=effective_sanitize,
                 status=status,
                 error=error,
             )
@@ -315,11 +381,18 @@ class EcoTrace:
             if not self._config.fail_open:
                 raise
             self._record_telemetry_error("client.track", exc)
+            fallback_prompt: Any = ""
+            if effective_capture:
+                fallback_prompt = (
+                    sanitize_content(prompt, config=self._config.redaction)
+                    if effective_sanitize
+                    else prompt
+                )
             return TrackingResult(
                 event=RequestEvent(
                     provider=provider,
                     model=model,
-                    prompt=prompt if effective_capture else "",
+                    prompt=fallback_prompt,
                     metadata=redact_secrets(metadata or {}, config=self._config.redaction),
                     status=status,
                     content_captured=effective_capture,
@@ -330,11 +403,14 @@ class EcoTrace:
         self,
         similarity_threshold: float = 0.60,
         limit: int = 1000,
+        *,
+        project: Optional[str] = None,
+        all_sessions: bool = False,
     ) -> WorkloadReport:
-        """Run full multi-signal workload analysis on all tracked events in current session."""
-        events = self.get_events(limit=limit)
+        """Run full multi-signal workload analysis on tracked events."""
+        events = self.get_events(limit=limit, project=project, all_sessions=all_sessions)
         analyzer = WorkloadAnalyzer(similarity_threshold=similarity_threshold)
-        return analyzer.analyze_events(events, project=self._config.project)
+        return analyzer.analyze_events(events, project=project or self._config.project)
 
     def analyze_traces(
         self,
@@ -410,8 +486,34 @@ class EcoTrace:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         limit: int = 1000,
+        *,
+        project: Optional[str] = None,
+        all_sessions: bool = False,
     ) -> List[RequestEvent]:
-        """Retrieve tracked events from storage."""
+        """Retrieve tracked events from storage.
+
+        By default returns events from the current client session. Pass `project`
+        or `all_sessions=True` to retrieve persisted events across sessions.
+        """
+        if project is not None or all_sessions:
+            try:
+                return self._storage.get_events(
+                    session_id=None,
+                    provider=provider,
+                    model=model,
+                    limit=limit,
+                    project=project,
+                )
+            except TypeError:
+                events = self._storage.get_events(
+                    session_id=None,
+                    provider=provider,
+                    model=model,
+                    limit=limit,
+                )
+                if project is not None:
+                    return [e for e in events if e.project == project]
+                return events
         return self._storage.get_events(
             session_id=self._session.session_id,
             provider=provider,
@@ -423,15 +525,39 @@ class EcoTrace:
         """Clear all stored events and traces."""
         self._storage.clear()
 
+    def close(self) -> None:
+        """Close underlying storage resources if supported."""
+        close_fn = getattr(self._storage, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    def __enter__(self) -> EcoTrace:
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
+
     def launch_dashboard(
         self, host: str = "127.0.0.1", port: int = 8000, auto_seed: bool = False
     ) -> None:
         """Launch the EcoTrace developer observability dashboard web server."""
         from ecotrace.dashboard.app import run_dashboard
 
-        db_path = (
-            self._config.storage_path
-            if self._config.storage == "sqlite"
-            else "ecotrace.db"
-        )
-        run_dashboard(host=host, port=port, db_path=db_path, auto_seed=auto_seed)
+        if isinstance(self._storage, SQLiteStorage):
+            run_dashboard(
+                host=host,
+                port=port,
+                db_path=self._storage._db_path,
+                auto_seed=auto_seed,
+            )
+        else:
+            run_dashboard(
+                host=host,
+                port=port,
+                db_path=self._config.storage_path,
+                auto_seed=auto_seed,
+                storage=self._storage,
+            )

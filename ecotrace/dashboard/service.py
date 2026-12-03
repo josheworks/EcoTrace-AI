@@ -27,8 +27,16 @@ from ecotrace.optimization.advisor import OptimizationAdvisor
 from ecotrace.optimization.measurement import OptimizationMeasurer
 from ecotrace.optimization.strategies import CachingStrategy
 from ecotrace.storage.base import BaseStorage
-from ecotrace.storage.models import RequestEvent, Trace
+from ecotrace.storage.models import (
+    ProviderAttempt,
+    RequestEvent,
+    Span,
+    TelemetryStatus,
+    Trace,
+    UsageSource,
+)
 from ecotrace.storage.sqlite import SQLiteStorage
+from ecotrace.utils.hashing import hash_request
 
 
 class DashboardService:
@@ -52,9 +60,53 @@ class DashboardService:
         self.ecoscore_calculator = EcoScoreCalculator()
         self.caching_strategy = CachingStrategy()
 
-    def _get_all_events(self) -> List[RequestEvent]:
-        """Fetch all events from storage ordered by timestamp descending."""
-        return self.storage.get_events(limit=100000, offset=0)
+    def _normalize_project(self, project: Optional[str]) -> Optional[str]:
+        if project is None:
+            return None
+        clean = project.strip()
+        if not clean or clean.lower() == "all":
+            return None
+        return clean
+
+    def _get_all_events(
+        self, limit: int = 10000, project: Optional[str] = None
+    ) -> List[RequestEvent]:
+        """Fetch bounded recent events from storage ordered by timestamp descending."""
+        proj_arg = self._normalize_project(project)
+        if proj_arg is not None:
+            try:
+                return self.storage.get_events(limit=limit, offset=0, project=proj_arg)  # type: ignore[call-arg]
+            except TypeError:
+                return [
+                    e
+                    for e in self.storage.get_events(limit=limit, offset=0)
+                    if e.project == proj_arg
+                ]
+        return self.storage.get_events(limit=limit, offset=0)
+
+    def _count_stored_events(
+        self,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        project: Optional[str] = None,
+    ) -> int:
+        proj_arg = self._normalize_project(project)
+        if proj_arg is not None:
+            try:
+                return self.storage.count_events(  # type: ignore[call-arg]
+                    provider=provider, model=model, project=proj_arg
+                )
+            except TypeError:
+                return len(
+                    [
+                        e
+                        for e in self.storage.get_events(
+                            provider=provider, model=model, limit=10000, offset=0
+                        )
+                        if e.project == proj_arg
+                    ]
+                )
+        return self.storage.count_events(provider=provider, model=model)
 
     def _filter_events_by_time(
         self,
@@ -87,9 +139,17 @@ class DashboardService:
         return events
 
     def _calculate_event_cost(self, event: RequestEvent) -> Optional[float]:
-        """Return estimated cost, or None when pricing is unavailable."""
-        res = self.cost_calculator.estimate([event])
-        return res.total_cost_usd
+        """Return estimated cost using O(1) rate lookup, or None when pricing is unavailable."""
+        pricing = self.cost_calculator._pricing.get(event.model)
+        if not pricing:
+            return None
+        input_rate = pricing.get("input", 0.0)
+        output_rate = pricing.get("output", 0.0)
+        return round(
+            (event.input_tokens / 1000.0) * input_rate
+            + (event.output_tokens / 1000.0) * output_rate,
+            6,
+        )
 
     def _index_fingerprints(self, events: List[RequestEvent]) -> Dict[str, List[RequestEvent]]:
         """Group events by their deterministic request_hash, sorted chronologically."""
@@ -103,9 +163,12 @@ class DashboardService:
             groups[h].sort(key=lambda x: x.timestamp or datetime.min.replace(tzinfo=timezone.utc))
         return groups
 
-    def get_overview(self, time_range: str = "all") -> Dict[str, Any]:
+    def get_overview(
+        self, time_range: str = "all", project: Optional[str] = None
+    ) -> Dict[str, Any]:
         """Produce the comprehensive Overview KPIs and summary charts."""
-        all_events = self._get_all_events()
+        proj_arg = self._normalize_project(project)
+        all_events = self._get_all_events(project=proj_arg)
         events = self._filter_events_by_time(all_events, time_range)
 
         total_requests = len(events)
@@ -288,8 +351,22 @@ class DashboardService:
                 "cost": cost_series,
             },
             "models_summary": models_summary,
-            "total_stored_events": len(all_events),
+            "total_stored_events": self._count_stored_events(project=proj_arg),
+            "trace_summary": self._get_trace_summary(project=proj_arg),
         }
+
+    def _get_trace_summary(self, project: Optional[str] = None) -> Dict[str, Any]:
+        """Return lightweight SQL-aggregated summary of persisted logical traces."""
+        if hasattr(self.storage, "get_trace_aggregate_stats"):
+            try:
+                return self.storage.get_trace_aggregate_stats(project=project)  # type: ignore[no-any-return]
+            except Exception:
+                pass
+        try:
+            total = self.storage.count_traces(project=project)
+        except NotImplementedError:
+            total = 0
+        return {"total_traces": total}
 
     def get_requests(
         self,
@@ -302,9 +379,75 @@ class DashboardService:
         sort_order: str = "desc",   # 'asc', 'desc'
         limit: int = 50,
         offset: int = 0,
+        project: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Fetch and filter individual request records."""
-        all_events = self._get_all_events()
+        proj_arg = self._normalize_project(project)
+        total_stored = self._count_stored_events(project=proj_arg)
+        prov_arg = provider if (provider and provider != "all") else None
+        model_arg = model if (model and model != "all") else None
+
+        if (
+            total_stored > 1000
+            and not search
+            and duplicate_filter in (None, "all")
+            and time_range == "all"
+            and sort_by == "timestamp"
+            and sort_order.lower() == "desc"
+        ):
+            total_filtered = self._count_stored_events(
+                provider=prov_arg, model=model_arg, project=proj_arg
+            )
+            try:
+                paginated = self.storage.get_events(  # type: ignore[call-arg]
+                    provider=prov_arg,
+                    model=model_arg,
+                    limit=limit,
+                    offset=offset,
+                    project=proj_arg,
+                )
+            except TypeError:
+                paginated = self.storage.get_events(
+                    provider=prov_arg, model=model_arg, limit=limit, offset=offset
+                )
+                if proj_arg is not None:
+                    paginated = [e for e in paginated if e.project == proj_arg]
+            rows = []
+            for e in paginated:
+                cost = self._calculate_event_cost(e)
+                rows.append(
+                    {
+                        "request_id": e.request_id,
+                        "session_id": e.session_id,
+                        "project": e.project,
+                        "timestamp": e.timestamp.isoformat() if e.timestamp else None,
+                        "provider": e.provider,
+                        "model": e.model,
+                        "request_hash": e.request_hash,
+                        "input_tokens": e.input_tokens,
+                        "output_tokens": e.output_tokens,
+                        "total_tokens": e.total_tokens,
+                        "latency_ms": round(e.latency_ms, 1),
+                        "estimated_cost_usd": round(cost, 5) if cost is not None else None,
+                        "is_duplicate": False,
+                        "occurrence_number": 1,
+                        "total_occurrences": 1,
+                    }
+                )
+            distinct_providers = sorted(list({e.provider for e in paginated}))
+            distinct_models = sorted(list({e.model for e in paginated}))
+            return {
+                "total": total_filtered,
+                "limit": limit,
+                "offset": offset,
+                "requests": rows,
+                "filter_options": {
+                    "providers": distinct_providers,
+                    "models": distinct_models,
+                },
+            }
+
+        all_events = self._get_all_events(project=proj_arg)
         events = self._filter_events_by_time(all_events, time_range)
 
         # Compute occurrence counts across the entire dataset
@@ -389,6 +532,7 @@ class DashboardService:
             rows.append({
                 "request_id": e.request_id,
                 "session_id": e.session_id,
+                "project": e.project,
                 "timestamp": e.timestamp.isoformat() if e.timestamp else None,
                 "provider": e.provider,
                 "model": e.model,
@@ -457,6 +601,7 @@ class DashboardService:
                 "provider": event.provider,
                 "model": event.model,
                 "session_id": event.session_id,
+                "project": event.project,
             },
             "fingerprint": {
                 "hash": event.request_hash,
@@ -494,9 +639,10 @@ class DashboardService:
         sort_order: str = "desc",
         limit: int = 50,
         offset: int = 0,
+        project: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Aggregate and analyze request fingerprints."""
-        all_events = self._get_all_events()
+        all_events = self._get_all_events(project=project)
         groups = self._index_fingerprints(all_events)
 
         records = []
@@ -600,9 +746,9 @@ class DashboardService:
             "fingerprints": paginated,
         }
 
-    def get_models_comparison(self) -> Dict[str, Any]:
+    def get_models_comparison(self, project: Optional[str] = None) -> Dict[str, Any]:
         """Aggregate model performance and cost metrics without ranking or declaring winners."""
-        all_events = self._get_all_events()
+        all_events = self._get_all_events(project=project)
         groups: Dict[str, List[RequestEvent]] = defaultdict(list)
         for e in all_events:
             groups[e.model].append(e)
@@ -642,9 +788,11 @@ class DashboardService:
             "models": models_list,
         }
 
-    def get_analytics(self, time_range: str = "all") -> Dict[str, Any]:
+    def get_analytics(
+        self, time_range: str = "all", project: Optional[str] = None
+    ) -> Dict[str, Any]:
         """Detailed analytical views for request volume, tokens, cost, latency, and efficiency."""
-        all_events = self._get_all_events()
+        all_events = self._get_all_events(project=project)
         events = self._filter_events_by_time(all_events, time_range)
 
         # 1. Timeline series (volume, tokens, cost, unique vs repeated)
@@ -790,9 +938,11 @@ class DashboardService:
             },
         }
 
-    def get_recommendations(self) -> List[Dict[str, Any]]:
+    def get_recommendations(
+        self, project: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         """Generate transparent, rule-based recommendations derived strictly from real data."""
-        all_events = self._get_all_events()
+        all_events = self._get_all_events(project=project)
         if not all_events:
             return []
 
@@ -936,38 +1086,296 @@ class DashboardService:
         """Clear all stored events and traces from database."""
         self.storage.clear()
 
+    def get_projects(self) -> List[str]:
+        """Return sorted distinct non-empty project names across events and traces."""
+        if hasattr(self.storage, "get_distinct_projects"):
+            try:
+                return list(self.storage.get_distinct_projects())  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        projects: set[str] = set()
+        for e in self._get_all_events():
+            if e.project and e.project.strip():
+                projects.add(e.project.strip())
+        for t in self._get_all_traces():
+            if t.project and t.project.strip():
+                projects.add(t.project.strip())
+        return sorted(projects)
+
+    def get_live_signature(self, project: Optional[str] = None) -> Dict[str, Any]:
+        """Return lightweight counts and timestamps for dashboard auto-refresh checks."""
+        proj_arg = self._normalize_project(project)
+        if hasattr(self.storage, "get_live_signature"):
+            try:
+                return dict(self.storage.get_live_signature(project=proj_arg))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        events = self._get_all_events(project=proj_arg)
+        traces = self._get_all_traces(project=proj_arg)
+        ev_latest = max((e.timestamp.isoformat() for e in events if e.timestamp), default="")
+        tr_latest = max((t.started_at.isoformat() for t in traces if t.started_at), default="")
+        return {
+            "event_count": len(events),
+            "trace_count": len(traces),
+            "latest_event_at": ev_latest or None,
+            "latest_trace_at": tr_latest or None,
+            "signature": f"{len(events)}:{ev_latest}|{len(traces)}:{tr_latest}",
+        }
+
     def _get_all_traces(self, project: Optional[str] = None, limit: int = 10000) -> List[Trace]:
         try:
             return self.storage.get_traces(project=project, limit=limit)
         except NotImplementedError:
             return []
 
+    def _event_to_trace(self, event: RequestEvent) -> Trace:
+        """Project an unlinked RequestEvent into a 1-span, 1-attempt Trace view."""
+        ts = event.timestamp or datetime.now(timezone.utc)
+        trace_id = event.trace_id or f"evt-{event.request_id}"
+        span_id = f"span-{event.request_id}"
+        attempt_id = event.attempt_id or f"att-{event.request_id}"
+
+        rep_in: Optional[int] = None
+        rep_out: Optional[int] = None
+        rep_tot: Optional[int] = None
+        if event.usage_available:
+            rep_in = (
+                event.reported_input_tokens
+                if event.reported_input_tokens is not None
+                else event.input_tokens
+            )
+            rep_out = (
+                event.reported_output_tokens
+                if event.reported_output_tokens is not None
+                else event.output_tokens
+            )
+            rep_tot = (
+                event.reported_total_tokens
+                if event.reported_total_tokens is not None
+                else event.total_tokens
+            )
+
+        att = ProviderAttempt(
+            attempt_id=attempt_id,
+            trace_id=trace_id,
+            span_id=span_id,
+            provider=event.provider,
+            model=event.model,
+            attempt_number=1,
+            started_at=ts,
+            ended_at=ts,
+            latency_ms=event.latency_ms,
+            status=event.status or TelemetryStatus.SUCCESS.value,
+            error_type=event.error_type,
+            error_message=event.error_message,
+            reported_input_tokens=rep_in,
+            reported_output_tokens=rep_out,
+            reported_total_tokens=rep_tot,
+            usage_available=bool(event.usage_available),
+            usage_source=(
+                event.usage_source
+                if event.usage_available
+                else UsageSource.UNAVAILABLE.value
+            ),
+            request_hash=event.request_hash,
+            prompt=event.prompt if event.content_captured else None,
+            response=event.response if event.content_captured else None,
+            content_captured=bool(event.content_captured),
+            metadata=dict(event.metadata or {}),
+        )
+        span = Span(
+            span_id=span_id,
+            trace_id=trace_id,
+            name="llm_request",
+            kind="llm",
+            started_at=ts,
+            ended_at=ts,
+            duration_ms=event.latency_ms,
+            status=event.status or TelemetryStatus.SUCCESS.value,
+            error_type=event.error_type,
+            error_message=event.error_message,
+            attempts=[att],
+        )
+        trace_name = "tracked_request"
+        if isinstance(event.metadata, dict):
+            trace_name = str(
+                event.metadata.get("request_type")
+                or event.metadata.get("endpoint")
+                or event.metadata.get("feature")
+                or "tracked_request"
+            )
+        return Trace(
+            trace_id=trace_id,
+            session_id=event.session_id,
+            project=event.project,
+            name=trace_name,
+            started_at=ts,
+            ended_at=ts,
+            duration_ms=event.latency_ms,
+            status=event.status or TelemetryStatus.SUCCESS.value,
+            error_type=event.error_type,
+            error_message=event.error_message,
+            metadata={
+                **(event.metadata or {}),
+                "_source": "request_event",
+                "_request_id": event.request_id,
+            },
+            spans=[span],
+            request_event_ids=[event.request_id],
+        )
+
+    def _get_combined_traces(
+        self, project: Optional[str] = None, limit: int = 10000
+    ) -> List[Trace]:
+        """Return persisted traces plus unlinked RequestEvents projected as single-attempt traces."""
+        proj_arg = self._normalize_project(project)
+        persisted = self._get_all_traces(project=proj_arg, limit=limit)
+        events = self._get_all_events(limit=limit, project=proj_arg)
+
+        known_trace_ids = {t.trace_id for t in persisted}
+        known_event_ids = {eid for t in persisted for eid in t.request_event_ids}
+
+        combined = list(persisted)
+        for ev in events:
+            if ev.request_id in known_event_ids:
+                continue
+            if ev.trace_id and ev.trace_id in known_trace_ids:
+                continue
+            combined.append(self._event_to_trace(ev))
+
+        combined.sort(
+            key=lambda t: t.started_at or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        )
+        return combined
+
+    def _trace_fingerprint(self, trace: Trace) -> Optional[str]:
+        att = trace.final_attempt or (trace.all_attempts[-1] if trace.all_attempts else None)
+        if att is None:
+            return None
+        if att.request_hash:
+            return att.request_hash
+        if att.content_captured and att.prompt is not None:
+            return hash_request(att.prompt, att.model, att.provider)
+        return None
+
     def get_traces(
         self,
         project: Optional[str] = None,
         status: Optional[str] = None,
         provider: Optional[str] = None,
+        model: Optional[str] = None,
+        search: Optional[str] = None,
+        duplicate_filter: Optional[str] = None,
         time_range: str = "all",
         limit: int = 50,
         offset: int = 0,
     ) -> Dict[str, Any]:
-        """List logical traces with span/attempt summaries."""
-        all_traces = self._get_all_traces(project=project)
+        """List logical traces and tracked request events with span/attempt summaries."""
+        proj_arg = self._normalize_project(project)
+        status_arg = status if (status and status != "all") else None
+        prov_arg = provider if (provider and provider != "all") else None
+        model_arg = model if (model and model != "all") else None
+
+        all_traces = self._get_combined_traces(project=proj_arg)
+
+        # Compute deterministic duplicate info chronologically across all traces in scope
+        fp_groups: Dict[str, List[Trace]] = defaultdict(list)
+        for t in sorted(
+            all_traces,
+            key=lambda x: x.started_at or datetime.min.replace(tzinfo=timezone.utc),
+        ):
+            fp = self._trace_fingerprint(t)
+            if fp:
+                fp_groups[fp].append(t)
+
+        dup_info: Dict[str, Dict[str, Any]] = {}
+        for _, grp in fp_groups.items():
+            for idx, t in enumerate(grp):
+                dup_info[t.trace_id] = {
+                    "is_duplicate": idx > 0,
+                    "occurrence_number": idx + 1,
+                    "total_occurrences": len(grp),
+                }
+
         engine = WorkloadAnalyticsEngine(cost_calculator=self.cost_calculator)
         filtered = engine.filter_traces(
             all_traces,
-            AnalyticsFilter(project=project, provider=provider, time_range=time_range),
+            AnalyticsFilter(
+                project=proj_arg,
+                provider=prov_arg,
+                model=model_arg,
+                time_range=time_range,
+            ),
         )
-        if status and status != "all":
-            filtered = [t for t in filtered if t.status == status]
+        if status_arg:
+            filtered = [t for t in filtered if t.status == status_arg]
+
+        if duplicate_filter == "unique":
+            filtered = [
+                t for t in filtered if not dup_info.get(t.trace_id, {}).get("is_duplicate", False)
+            ]
+        elif duplicate_filter == "repeated":
+            filtered = [
+                t for t in filtered if dup_info.get(t.trace_id, {}).get("is_duplicate", False)
+            ]
+
+        if search and search.strip():
+            s = search.strip().lower()
+            matched_search: List[Trace] = []
+            for t in filtered:
+                att = t.final_attempt
+                prompt_s = str(att.prompt).lower() if (att and att.content_captured and att.prompt) else ""
+                resp_s = str(att.response).lower() if (att and att.content_captured and att.response) else ""
+                haystack = " ".join(
+                    [
+                        t.trace_id.lower(),
+                        (t.name or "").lower(),
+                        (t.project or "").lower(),
+                        (t.session_id or "").lower(),
+                        (t.final_provider or "").lower(),
+                        (t.final_model or "").lower(),
+                        prompt_s,
+                        resp_s,
+                    ]
+                )
+                if s in haystack:
+                    matched_search.append(t)
+            filtered = matched_search
 
         total = len(filtered)
         page = filtered[offset : offset + limit]
+
+        distinct_providers = sorted(
+            {
+                a.provider
+                for t in all_traces
+                for a in t.all_attempts
+                if a.provider
+            }
+        )
+        distinct_models = sorted(
+            {
+                a.model
+                for t in all_traces
+                for a in t.all_attempts
+                if a.model
+            }
+        )
+
         rows = []
         for t in page:
+            d_info = dup_info.get(
+                t.trace_id,
+                {"is_duplicate": False, "occurrence_number": 1, "total_occurrences": 1},
+            )
+            att = t.final_attempt
+            source = "request_event" if t.metadata.get("_source") == "request_event" else "trace"
             rows.append(
                 {
                     "trace_id": t.trace_id,
+                    "source": source,
+                    "request_id": t.metadata.get("_request_id"),
                     "name": t.name,
                     "project": t.project,
                     "session_id": t.session_id,
@@ -982,45 +1390,240 @@ class DashboardService:
                     "final_provider": t.final_provider,
                     "final_model": t.final_model,
                     "usage_summary": t.usage_summary,
+                    "is_duplicate": d_info["is_duplicate"],
+                    "occurrence_number": d_info["occurrence_number"],
+                    "total_occurrences": d_info["total_occurrences"],
+                    "content_captured": bool(att.content_captured) if att else False,
                 }
             )
-        return {"total": total, "limit": limit, "offset": offset, "traces": rows}
+        return {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "traces": rows,
+            "filter_options": {
+                "providers": distinct_providers,
+                "models": distinct_models,
+            },
+        }
 
     def get_trace_details(self, trace_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieve complete hierarchical trace details (spans + provider attempts)."""
+        """Retrieve complete hierarchical trace details (or projected RequestEvent details)."""
+        trace: Optional[Trace] = None
         try:
             trace = self.storage.get_trace(trace_id)
         except NotImplementedError:
-            return None
+            trace = None
+
         if trace is None:
-            return None
+            lookup_id = trace_id[4:] if trace_id.startswith("evt-") else trace_id
+            ev = self.storage.get_event(lookup_id)
+            if ev is None:
+                return None
+            trace = self._event_to_trace(ev)
+
         return trace.to_dict()
 
     def get_provider_analytics(
         self, time_range: str = "all", project: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Compute provider & model analytics from logical traces without double counting."""
-        traces = self._get_all_traces(project=project)
+        """Compute provider & model analytics across traces and tracked events without double counting."""
+        proj_arg = self._normalize_project(project)
+        traces = self._get_combined_traces(project=proj_arg)
         engine = WorkloadAnalyticsEngine(cost_calculator=self.cost_calculator)
         report = engine.analyze(
-            traces, AnalyticsFilter(project=project, time_range=time_range)
+            traces, AnalyticsFilter(project=proj_arg, time_range=time_range)
         )
-        return report.to_dict()
+        data = report.to_dict()
+        models_seen = sorted(data.get("model_distribution", {}).keys())
+        priced_models = [m for m in models_seen if m in self.cost_calculator._pricing]
+        unpriced_models = [m for m in models_seen if m not in self.cost_calculator._pricing]
+        data["data_sufficiency"] = {
+            "total_requests": report.total_requests,
+            "min_samples_for_p95": 5,
+            "min_samples_for_p99": report.latency.p99_min_samples,
+            "p95_meaningful": report.latency.sample_count >= 5,
+            "p99_meaningful": report.latency.p99_meaningful,
+            "pricing_configured_models": priced_models,
+            "unpriced_models": unpriced_models,
+            "cost_note": (
+                "Cost values are estimates computed only where model pricing is configured "
+                "and provider usage is reported."
+            ),
+        }
+        return data
+
+    def _build_observation_summary(self, traces: List[Trace]) -> Dict[str, Any]:
+        """Compute factual observation counts and sufficiency metadata across traces."""
+        total = len(traces)
+        fps: set[str] = set()
+        dup_count = 0
+        content_captured_count = 0
+        usage_avail_count = 0
+        error_count = 0
+        in_tokens = 0
+        out_tokens = 0
+        tot_tokens = 0
+        latencies: List[float] = []
+        large_prompts = 0
+
+        for t in traces:
+            if t.status in (
+                TelemetryStatus.ERROR.value,
+                TelemetryStatus.TIMEOUT.value,
+                TelemetryStatus.CANCELLED.value,
+            ):
+                error_count += 1
+            if t.duration_ms is not None and t.duration_ms >= 0:
+                latencies.append(float(t.duration_ms))
+
+            fp = self._trace_fingerprint(t)
+            if fp:
+                if fp in fps:
+                    dup_count += 1
+                else:
+                    fps.add(fp)
+
+            att = t.final_attempt
+            if att and att.content_captured:
+                content_captured_count += 1
+
+            u = t.usage_summary
+            if u["usage_available"]:
+                usage_avail_count += 1
+                ri = u.get("reported_input_tokens") or 0
+                ro = u.get("reported_output_tokens") or 0
+                rt = u.get("reported_total_tokens") or (ri + ro)
+                in_tokens += ri
+                out_tokens += ro
+                tot_tokens += rt
+                if ri >= 2000:
+                    large_prompts += 1
+
+        return {
+            "total_requests": total,
+            "unique_fingerprints": len(fps),
+            "duplicate_requests": dup_count,
+            "content_captured_requests": content_captured_count,
+            "usage_available_requests": usage_avail_count,
+            "error_requests": error_count,
+            "total_input_tokens": in_tokens if usage_avail_count > 0 else None,
+            "total_output_tokens": out_tokens if usage_avail_count > 0 else None,
+            "total_tokens": tot_tokens if usage_avail_count > 0 else None,
+            "avg_input_tokens": round(in_tokens / usage_avail_count, 1) if usage_avail_count > 0 else None,
+            "avg_output_tokens": round(out_tokens / usage_avail_count, 1) if usage_avail_count > 0 else None,
+            "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
+            "large_prompt_count": large_prompts,
+            "similarity_method": (
+                "lexical_tfidf_ngram (non-embedding fallback)"
+                if content_captured_count >= 2
+                else "unavailable (requires >= 2 prompts with capture_content=True)"
+            ),
+        }
 
     def get_intelligence_findings(self, project: Optional[str] = None) -> Dict[str, Any]:
-        """Run M3 inefficiency detectors over stored traces."""
-        traces = self._get_all_traces(project=project)
+        """Run M3 inefficiency detectors over traces and tracked events with sufficiency diagnostics."""
+        proj_arg = self._normalize_project(project)
+        traces = self._get_combined_traces(project=proj_arg)
         det = InefficiencyDetectionEngine(cost_calculator=self.cost_calculator)
-        return det.detect(traces, project=project).to_dict()
+        report = det.detect(traces, project=proj_arg).to_dict()
+
+        obs = self._build_observation_summary(traces)
+        n = obs["total_requests"]
+        if n == 0:
+            status = "empty"
+        elif n < 3 or (report["finding_count"] == 0 and n < 5):
+            status = "low_data"
+        else:
+            status = "active"
+
+        report["observation_summary"] = obs
+        report["analysis_status"] = status
+        report["data_sufficiency"] = [
+            {
+                "analysis": "Exact Duplicate Detection",
+                "what_it_analyzes": "Identical prompt/model fingerprints using privacy-preserving SHA-256 hashes.",
+                "observations": n,
+                "minimum_recommended": 2,
+                "sufficient": n >= 2,
+                "status_note": (
+                    f"Analyzed {n} request(s); detected {obs['duplicate_requests']} exact duplicate(s)."
+                    if n >= 2
+                    else f"Observed {n} request(s). At least 2 requests are required to detect repeats."
+                ),
+            },
+            {
+                "analysis": "Prompt Similarity",
+                "what_it_analyzes": "Lexical TF-IDF/n-gram cosine overlap across captured prompts (does not claim semantic embeddings unless sentence-transformers is configured).",
+                "observations": obs["content_captured_requests"],
+                "minimum_recommended": 2,
+                "sufficient": obs["content_captured_requests"] >= 2,
+                "status_note": (
+                    f"Evaluated {obs['content_captured_requests']} captured prompt(s) via lexical TF-IDF/n-gram cosine overlap."
+                    if obs["content_captured_requests"] >= 2
+                    else "Requires at least 2 requests with capture_content=True; exact hash-only mode cannot compare phrasing similarity."
+                ),
+            },
+            {
+                "analysis": "Context & Token Usage Patterns",
+                "what_it_analyzes": "Large input contexts (>= 2,000 reported input tokens), skewed input/output ratios, and repeated system instructions.",
+                "observations": obs["usage_available_requests"],
+                "minimum_recommended": 3,
+                "sufficient": obs["usage_available_requests"] >= 3,
+                "status_note": (
+                    f"{obs['usage_available_requests']} request(s) include provider-reported token usage."
+                    if obs["usage_available_requests"] > 0
+                    else "No provider-reported token usage recorded yet; pass full provider JSON/SDK responses to track tokens."
+                ),
+            },
+            {
+                "analysis": "Latency & Error Diagnostics",
+                "what_it_analyzes": "Slow requests (>= 2,000 ms), retry/fallback overhead, and latency variance (>= 4 samples per provider).",
+                "observations": n,
+                "minimum_recommended": 4,
+                "sufficient": n >= 4,
+                "status_note": (
+                    f"Evaluated {n} latency measurement(s); {obs['error_requests']} error/timeout request(s) observed."
+                ),
+            },
+        ]
+        return report
 
     def get_optimization_center(self, project: Optional[str] = None) -> Dict[str, Any]:
-        """Return M4 structured recommendations over stored traces."""
-        traces = self._get_all_traces(project=project)
+        """Return M4 structured recommendations over traces and tracked events."""
+        proj_arg = self._normalize_project(project)
+        traces = self._get_combined_traces(project=proj_arg)
         advisor = OptimizationAdvisor(cost_calculator=self.cost_calculator)
-        recs = advisor.recommend(traces, project=project)
+        recs = advisor.recommend(traces, project=proj_arg)
+        obs = self._build_observation_summary(traces)
+        n = obs["total_requests"]
+
+        if n == 0:
+            status = "empty"
+            guidance = (
+                "No telemetry recorded yet. Send requests through EcoTrace to unlock caching, "
+                "context reduction, model selection, and latency recommendations."
+            )
+        elif not recs:
+            status = "low_data" if n < 5 else "active"
+            guidance = (
+                f"Analyzed {n} request(s) ({obs['unique_fingerprints']} unique fingerprint(s), "
+                f"{obs['duplicate_requests']} duplicate(s)). No optimization triggers met evidence thresholds yet; "
+                "record more varied or repeated workload traffic (5+ requests) to surface actionable opportunities."
+            )
+        else:
+            status = "active"
+            guidance = (
+                f"Generated {len(recs)} evidence-backed recommendation(s) across {n} observed request(s). "
+                "All projected savings are estimated opportunities until measured with OptimizationMeasurer."
+            )
+
         return {
             "total": len(recs),
             "recommendations": [r.to_dict() for r in recs],
+            "analysis_status": status,
+            "observation_summary": obs,
+            "guidance": guidance,
         }
 
     def compare_trace_sets(

@@ -407,6 +407,8 @@ class WorkloadAnalyticsEngine:
             key: str,
             att: ProviderAttempt,
             logical_count: int,
+            *,
+            extra_provider: Optional[str] = None,
         ) -> None:
             if key not in buckets:
                 buckets[key] = {
@@ -420,9 +422,13 @@ class WorkloadAnalyticsEngine:
                     "reported_total_tokens": None,
                     "usage_available_attempts": 0,
                 }
+                if extra_provider is not None:
+                    buckets[key]["providers"] = set()
                 cost_map[key] = 0.0
             b = buckets[key]
             b["attempts"] += 1
+            if extra_provider is not None:
+                b["providers"].add(att.provider)
             if att.succeeded:
                 b["successful_attempts"] += 1
             elif att.failed:
@@ -458,29 +464,41 @@ class WorkloadAnalyticsEngine:
                 att.model,
                 att,
                 model_logical.get(att.model, 0),
+                extra_provider=att.provider,
             )
+
+        def _finalize_bucket(key: str, b: Dict[str, Any], cost_map: Dict[str, Optional[float]]) -> None:
+            lats = sorted(b.pop("latencies"))
+            n_lat = len(lats)
+            b["latency_sample_count"] = n_lat
+            b["avg_latency_ms"] = round(sum(lats) / n_lat, 2) if n_lat else None
+            b["p50_latency_ms"] = (
+                round(LatencyAnalyzer._percentile(lats, 50), 2) if n_lat >= 1 else None
+            )
+            b["p95_latency_ms"] = (
+                round(LatencyAnalyzer._percentile(lats, 95), 2) if n_lat >= 5 else None
+            )
+            b["p99_meaningful"] = n_lat >= f.p99_min_samples
+            b["p99_latency_ms"] = (
+                round(LatencyAnalyzer._percentile(lats, 99), 2)
+                if b["p99_meaningful"]
+                else None
+            )
+            b["failure_rate_pct"] = (
+                round(b["failed_attempts"] / b["attempts"] * 100.0, 2)
+                if b["attempts"] > 0
+                else None
+            )
+            if "providers" in b:
+                b["providers"] = sorted(b["providers"])
+            c = cost_map.get(key)
+            b["cost_usd"] = round(c, 6) if c is not None else None
 
         for key, b in prov_stats.items():
-            lats = b.pop("latencies")
-            b["avg_latency_ms"] = round(sum(lats) / len(lats), 2) if lats else None
-            b["failure_rate_pct"] = (
-                round(b["failed_attempts"] / b["attempts"] * 100.0, 2)
-                if b["attempts"] > 0
-                else None
-            )
-            c = prov_costs_raw.get(key)
-            b["cost_usd"] = round(c, 6) if c is not None else None
+            _finalize_bucket(key, b, prov_costs_raw)
 
         for key, b in model_stats.items():
-            lats = b.pop("latencies")
-            b["avg_latency_ms"] = round(sum(lats) / len(lats), 2) if lats else None
-            b["failure_rate_pct"] = (
-                round(b["failed_attempts"] / b["attempts"] * 100.0, 2)
-                if b["attempts"] > 0
-                else None
-            )
-            c = model_costs_raw.get(key)
-            b["cost_usd"] = round(c, 6) if c is not None else None
+            _finalize_bucket(key, b, model_costs_raw)
 
         if all_attempts and all(
             self._compute_cost_for_attempt(a) is not None for a in all_attempts
