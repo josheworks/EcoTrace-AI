@@ -57,3 +57,14 @@ def hash_request(
         components["provider"] = provider
     serialized = json.dumps(components, sort_keys=True, default=str)
     return hash_string(serialized)
+
+
+def compute_prompt_hashes(
+    prompt: Union[str, List[Dict[str, Any]]],
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> tuple[str, str]:
+    """Return `(prompt_hash, normalized_prompt_hash)` for a prompt payload."""
+    exact = hash_request(prompt=prompt, model=model, provider=provider, normalize=False)
+    normalized = hash_request(prompt=prompt, model=model, provider=provider, normalize=True)
+    return exact, normalized

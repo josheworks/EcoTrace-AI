@@ -6,7 +6,7 @@ managing hierarchical Traces/Spans/ProviderAttempts, and running workload analys
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from ecotrace.analysis.report import WorkloadAnalyzer, WorkloadReport
 from ecotrace.analysis.workload import (
@@ -15,6 +15,7 @@ from ecotrace.analysis.workload import (
     WorkloadAnalyticsEngine,
 )
 from ecotrace.detection import DetectionReport, InefficiencyDetectionEngine
+from ecotrace.events.schema import UnifiedEvent
 from ecotrace.optimization import (
     OptimizationAdvisor,
     OptimizationComparison,
@@ -47,6 +48,7 @@ from ecotrace.storage.sqlite import SQLiteStorage
 from ecotrace.tracking.lifecycle import ActiveTrace
 from ecotrace.tracking.session import Session
 from ecotrace.tracking.tracker import Tracker
+from ecotrace.transport import CloudEventExporter
 from ecotrace.utils.sanitization import redact_secrets, sanitize_content
 
 
@@ -67,10 +69,19 @@ class EcoTrace:
         debug: bool = False,
         fail_open: bool = True,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        endpoint: Optional[str] = None,
+        batch_size: int = 20,
+        flush_interval_seconds: float = 1.0,
+        max_buffer_size: int = 1000,
+        timeout_seconds: float = 5.0,
+        max_retries: int = 3,
+        environment: Optional[str] = None,
+        cloud_send_fn: Optional[Callable[..., Any]] = None,
     ) -> None:
         if storage is not None and not isinstance(storage, (str, BaseStorage)):
             raise ConfigurationError(
-                f"storage must be 'memory', 'sqlite', or a BaseStorage instance; "
+                f"storage must be 'memory', 'sqlite', 'cloud', or a BaseStorage instance; "
                 f"got {type(storage).__name__}."
             )
 
@@ -84,7 +95,7 @@ class EcoTrace:
             self._config = EcoTraceConfig(
                 api_key=api_key,
                 project=project,
-                storage=storage if isinstance(storage, str) else "memory",
+                storage=storage if isinstance(storage, str) else ("cloud" if endpoint else "memory"),
                 storage_path=storage_path,
                 enabled=enabled,
                 debug=debug,
@@ -92,6 +103,13 @@ class EcoTrace:
                 sanitize_content=sanitize_content,
                 fail_open=fail_open,
                 metadata={} if metadata is None else metadata,
+                endpoint=endpoint,
+                batch_size=batch_size,
+                flush_interval_seconds=flush_interval_seconds,
+                max_buffer_size=max_buffer_size,
+                timeout_seconds=timeout_seconds,
+                max_retries=max_retries,
+                environment=environment,
             )
 
         if isinstance(storage, BaseStorage):
@@ -112,6 +130,27 @@ class EcoTrace:
             sanitize_content_enabled=self._config.sanitize_content,
         )
         self._cost_calculator = cost_calculator
+
+        self._exporter: Optional[CloudEventExporter] = None
+        if self._config.endpoint and self._config.enabled:
+            if not self._config.api_key:
+                raise ConfigurationError(
+                    "api_key is required when endpoint is configured for EcoTrace Cloud mode."
+                )
+            self._exporter = CloudEventExporter(
+                endpoint=self._config.endpoint,
+                api_key=self._config.api_key,
+                batch_size=self._config.batch_size,
+                flush_interval_seconds=self._config.flush_interval_seconds,
+                max_buffer_size=self._config.max_buffer_size,
+                timeout_seconds=self._config.timeout_seconds,
+                max_retries=self._config.max_retries,
+                retry_backoff_base=self._config.retry_backoff_base,
+                send_fn=cloud_send_fn,
+                on_error=lambda msg: self._record_telemetry_error(
+                    "cloud.export", RuntimeError(msg)
+                ),
+            )
 
         self._registry = ProviderRegistry()
         for _prov in (
@@ -151,6 +190,17 @@ class EcoTrace:
         return self._tracker.telemetry_errors
 
     @property
+    def cloud_stats(self) -> Optional[Dict[str, Any]]:
+        """Return delivery statistics when Cloud export is configured."""
+        return self._exporter.stats() if self._exporter is not None else None
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Flush buffered telemetry events to EcoTrace Cloud (no-op in local mode)."""
+        if self._exporter is None:
+            return True
+        return self._exporter.flush(timeout=timeout)
+
+    @property
     def providers(self) -> ProviderRegistry:
         """Return the extensible provider adapter registry."""
         return self._registry
@@ -175,11 +225,41 @@ class EcoTrace:
     def _emit_fail_open(self, event_name: str, data: Dict[str, Any]) -> None:
         self._tracker._emit_safe(event_name, data)
 
+    def _enqueue_cloud_event(
+        self, unified: UnifiedEvent, *, include_content: bool
+    ) -> None:
+        if self._exporter is None:
+            return
+        if self._config.environment and not unified.environment:
+            unified.environment = self._config.environment
+        payload = unified.to_dict(include_content=include_content)
+        if not payload.get("tenant_id"):
+            payload.pop("tenant_id", None)
+        proj_val = payload.get("project_id")
+        if not proj_val:
+            payload.pop("project_id", None)
+        elif not str(proj_val).startswith("proj_"):
+            meta = payload.setdefault("metadata", {})
+            if isinstance(meta, dict):
+                meta.setdefault("sdk_project", str(proj_val))
+            payload.pop("project_id", None)
+        if include_content:
+            payload["capture_content"] = True
+        self._exporter.enqueue(payload)
+
     def _persist_trace_fail_open(self, trace: Trace) -> None:
         if not self._config.enabled:
             return
         try:
             self._storage.save_trace(trace)
+            if (
+                self._exporter is not None
+                and trace.status != TelemetryStatus.RUNNING.value
+            ):
+                att = trace.final_attempt
+                cap = bool(att and att.content_captured)
+                unified = UnifiedEvent.from_trace(trace, include_content=cap)
+                self._enqueue_cloud_event(unified, include_content=cap)
         except NotImplementedError:
             pass
         except Exception as exc:
@@ -368,7 +448,7 @@ class EcoTrace:
                 if resp_capture.model and (not model or not str(model).strip() or model == "unknown"):
                     req_capture.model = resp_capture.model
 
-            return self._tracker.track(
+            result = self._tracker.track(
                 request=req_capture,
                 response=resp_capture,
                 latency_ms=latency_ms,
@@ -377,6 +457,12 @@ class EcoTrace:
                 status=status,
                 error=error,
             )
+            if self._exporter is not None:
+                unified = UnifiedEvent.from_request_event(
+                    result.event, include_content=effective_capture
+                )
+                self._enqueue_cloud_event(unified, include_content=effective_capture)
+            return result
         except Exception as exc:
             if not self._config.fail_open:
                 raise
@@ -526,7 +612,12 @@ class EcoTrace:
         self._storage.clear()
 
     def close(self) -> None:
-        """Close underlying storage resources if supported."""
+        """Flush cloud exporter (if active) and close underlying storage resources."""
+        if self._exporter is not None:
+            try:
+                self._exporter.close()
+            except Exception:
+                pass
         close_fn = getattr(self._storage, "close", None)
         if callable(close_fn):
             try:

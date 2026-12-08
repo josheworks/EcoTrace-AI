@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -11,6 +10,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ecotrace.exceptions import StorageError
+from ecotrace.platform.event_store import to_utc_iso
+from ecotrace.storage.database import DatabaseAdapter
 from ecotrace.storage.models import Trace
 
 _CREATE_USAGE_LEDGER = """
@@ -72,21 +73,20 @@ class QuotaStatus:
 
 
 class PersistentUsageLedger:
-    """Durable, idempotent per-project usage ledger backed by SQLite."""
+    """Durable, idempotent per-project usage ledger backed by SQLite or PostgreSQL."""
 
-    def __init__(self, db_path: str = "ecotrace.db") -> None:
+    def __init__(
+        self,
+        db_path: str = "ecotrace.db",
+        *,
+        db: Optional[DatabaseAdapter] = None,
+    ) -> None:
         self._db_path = db_path
         self._lock = threading.RLock()
+        self._owns_db = db is None
         try:
-            self._conn = sqlite3.connect(db_path, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute(_CREATE_USAGE_LEDGER)
-            self._conn.execute(_CREATE_SDK_EVENT_COUNTERS)
-            for stmt in _INDEX_USAGE:
-                self._conn.execute(stmt)
-            self._conn.commit()
-        except sqlite3.Error as exc:
+            self._db = db or DatabaseAdapter(backend="sqlite", db_path=db_path)
+        except Exception as exc:
             raise StorageError(f"Failed to initialize PersistentUsageLedger: {exc}") from exc
 
     def record_trace_ingestion(self, trace: Trace) -> bool:
@@ -108,14 +108,15 @@ class PersistentUsageLedger:
 
         with self._lock:
             try:
-                cur = self._conn.execute(
+                affected = self._db.execute(
                     """
-                    INSERT OR IGNORE INTO usage_ledger
+                    INSERT INTO usage_ledger
                         (entry_id, project_id, trace_id, recorded_at, trace_started_at,
                          logical_requests, provider_attempts, retry_attempts, fallback_attempts,
                          reported_input_tokens, reported_output_tokens, reported_total_tokens,
                          usage_available, status, metadata)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (project_id, trace_id) DO NOTHING
                     """,
                     (
                         entry_id,
@@ -135,9 +136,8 @@ class PersistentUsageLedger:
                         json.dumps({"final_provider": trace.final_provider, "final_model": trace.final_model}),
                     ),
                 )
-                self._conn.commit()
-                return cur.rowcount > 0
-            except sqlite3.Error as exc:
+                return affected > 0
+            except Exception as exc:
                 raise StorageError(f"Failed to record trace in usage ledger: {exc}") from exc
 
     def record_sdk_events(self, project_id: str, count: int = 1) -> None:
@@ -146,7 +146,7 @@ class PersistentUsageLedger:
             return
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
-            self._conn.execute(
+            self._db.execute(
                 """
                 INSERT INTO sdk_event_counters (project_id, event_count, updated_at)
                 VALUES (?, ?, ?)
@@ -156,7 +156,6 @@ class PersistentUsageLedger:
                 """,
                 (project_id or "default", count, now_iso),
             )
-            self._conn.commit()
 
     def get_project_usage(
         self,
@@ -170,14 +169,14 @@ class PersistentUsageLedger:
         params: List[Any] = [project_id]
         if start_time is not None:
             clauses.append("trace_started_at >= ?")
-            params.append(start_time.isoformat())
+            params.append(to_utc_iso(start_time))
         if end_time is not None:
             clauses.append("trace_started_at <= ?")
-            params.append(end_time.isoformat())
+            params.append(to_utc_iso(end_time))
 
         where = " AND ".join(clauses)
         with self._lock:
-            row = self._conn.execute(
+            row = self._db.fetchone(
                 f"""
                 SELECT
                     COUNT(*) AS entries,
@@ -193,12 +192,12 @@ class PersistentUsageLedger:
                 WHERE {where}
                 """,
                 params,
-            ).fetchone()
+            )
 
-            sdk_row = self._conn.execute(
+            sdk_row = self._db.fetchone(
                 "SELECT event_count FROM sdk_event_counters WHERE project_id = ?",
                 (project_id,),
-            ).fetchone()
+            )
 
         has_usage = bool(row and row["traces_with_usage"] > 0)
         return {
@@ -219,7 +218,7 @@ class PersistentUsageLedger:
     ) -> List[Dict[str, Any]]:
         """Return chronological usage ledger audit records strictly for `project_id`."""
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._db.fetchall(
                 """
                 SELECT entry_id, project_id, trace_id, recorded_at, trace_started_at,
                        logical_requests, provider_attempts, retry_attempts, fallback_attempts,
@@ -231,7 +230,7 @@ class PersistentUsageLedger:
                 LIMIT ? OFFSET ?
                 """,
                 (project_id, limit, offset),
-            ).fetchall()
+            )
         out = []
         for r in rows:
             d = dict(r)
@@ -276,4 +275,5 @@ class PersistentUsageLedger:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if self._owns_db:
+                self._db.close()

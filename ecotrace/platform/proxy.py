@@ -1,0 +1,698 @@
+"""OpenAI-compatible HTTP LLM Proxy router with streaming, retries, and UnifiedEvent capture."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from ecotrace.events.proxy import build_proxy_unified_event
+from ecotrace.platform.models import APIKeyRecord, Project
+from ecotrace.platform.pipeline import EventProcessingPipeline
+from ecotrace.platform.security import build_error_payload
+from ecotrace.platform.store import ACCEPTED_KEY_PREFIXES, PlatformStore
+from ecotrace.utils.sanitization import sanitize_error_message
+
+_logger = logging.getLogger("ecotrace.proxy")
+
+DEFAULT_PROVIDER_UPSTREAMS: Dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "groq": "https://api.groq.com/openai/v1",
+}
+
+_HOP_BY_HOP_REQUEST_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "accept-encoding",
+    }
+)
+
+_INTERNAL_PROXY_HEADERS = frozenset(
+    {
+        "x-api-key",
+        "x-ecotrace-key",
+        "x-adomo-key",
+        "x-provider-api-key",
+        "x-upstream-authorization",
+        "x-upstream-base-url",
+    }
+)
+
+_HOP_BY_HOP_RESPONSE_HEADERS = frozenset(
+    {
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "upgrade",
+    }
+)
+
+_RETRYABLE_UPSTREAM_STATUSES = frozenset({502, 503, 504})
+
+
+def _extract_proxy_auth_and_upstream_auth(
+    headers: Dict[str, str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Separate Adomo API key from upstream provider Authorization."""
+    adomo_key = (
+        headers.get("x-api-key")
+        or headers.get("x-ecotrace-key")
+        or headers.get("x-adomo-key")
+    )
+    auth_header = headers.get("authorization")
+
+    if not adomo_key and auth_header and auth_header.lower().startswith("bearer "):
+        cand = auth_header[7:].strip()
+        if cand.startswith(ACCEPTED_KEY_PREFIXES):
+            adomo_key = cand
+            auth_header = None
+
+    upstream_auth = headers.get("x-upstream-authorization")
+    if not upstream_auth:
+        provider_key = headers.get("x-provider-api-key")
+        if provider_key:
+            upstream_auth = f"Bearer {provider_key.strip()}"
+        elif auth_header:
+            upstream_auth = auth_header
+
+    return (adomo_key.strip() if adomo_key else None, upstream_auth)
+
+
+def _resolve_upstream_target(
+    *,
+    provider: str,
+    headers: Dict[str, str],
+    default_upstream_url: Optional[str],
+    allowed_upstreams: Optional[List[str]],
+) -> str:
+    override = (
+        headers.get("x-ecotrace-upstream-url")
+        or headers.get("x-upstream-base-url")
+        or default_upstream_url
+    )
+    base_url = (override or DEFAULT_PROVIDER_UPSTREAMS.get(provider) or "").strip()
+    if not base_url:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported proxy provider {provider!r} and no upstream base URL configured",
+        )
+
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(
+            status_code=422,
+            detail="Upstream URL must be a valid http:// or https:// URL",
+        )
+
+    if allowed_upstreams:
+        host = (parsed.hostname or "").lower()
+        netloc = parsed.netloc.lower()
+        permitted = any(
+            base_url.lower().startswith(a.lower())
+            or host == a.lower()
+            or netloc == a.lower()
+            for a in allowed_upstreams
+        )
+        if not permitted:
+            raise HTTPException(
+                status_code=403,
+                detail="Requested upstream base URL is not in ECOTRACE_PROXY_ALLOWED_UPSTREAMS",
+            )
+
+    clean = base_url.rstrip("/")
+    if clean.endswith("/chat/completions"):
+        return clean
+    return f"{clean}/chat/completions"
+
+
+def _build_upstream_headers(
+    raw_headers: Any, upstream_auth: Optional[str]
+) -> Dict[str, str]:
+    fwd: Dict[str, str] = {}
+    for k, v in raw_headers.items():
+        kl = k.lower()
+        if (
+            kl in _HOP_BY_HOP_REQUEST_HEADERS
+            or kl in _INTERNAL_PROXY_HEADERS
+            or kl.startswith("x-ecotrace-")
+            or kl.startswith("x-adomo-")
+            or kl == "authorization"
+        ):
+            continue
+        fwd[k] = v
+    if upstream_auth:
+        fwd["Authorization"] = upstream_auth
+    return fwd
+
+
+def _preserve_response_headers(upstream_headers: httpx.Headers) -> Dict[str, str]:
+    preserved: Dict[str, str] = {}
+    for k, v in upstream_headers.items():
+        kl = k.lower()
+        if kl in _HOP_BY_HOP_RESPONSE_HEADERS:
+            continue
+        preserved[k] = v
+    return preserved
+
+
+def _extract_non_stream_telemetry(
+    body_bytes: bytes,
+    status_code: int,
+    fallback_model: str,
+) -> Tuple[str, Optional[Dict[str, Any]], Optional[str], Optional[str], Optional[str]]:
+    """Return (model, usage, finish_reason, response_text, error_type)."""
+    model = fallback_model
+    usage: Optional[Dict[str, Any]] = None
+    finish_reason: Optional[str] = None
+    resp_text: Optional[str] = None
+    error_type: Optional[str] = f"http_{status_code}" if status_code >= 400 else None
+
+    try:
+        parsed = json.loads(body_bytes.decode("utf-8", errors="replace"))
+    except Exception:
+        return model, usage, finish_reason, resp_text, error_type
+
+    if not isinstance(parsed, dict):
+        return model, usage, finish_reason, resp_text, error_type
+
+    if isinstance(parsed.get("model"), str) and parsed["model"].strip():
+        model = parsed["model"].strip()
+
+    if status_code >= 400:
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict) and isinstance(err_obj.get("type"), str):
+            error_type = err_obj["type"]
+        return model, None, None, None, error_type
+
+    raw_usage = parsed.get("usage")
+    if isinstance(raw_usage, dict):
+        usage = raw_usage
+
+    choices = parsed.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        c0 = choices[0]
+        if isinstance(c0.get("finish_reason"), str):
+            finish_reason = c0["finish_reason"]
+        msg = c0.get("message")
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if isinstance(content, str):
+                resp_text = content
+            elif msg.get("tool_calls") is not None:
+                resp_text = json.dumps({"tool_calls": msg.get("tool_calls")}, default=str)
+        elif isinstance(c0.get("text"), str):
+            resp_text = c0["text"]
+
+    return model, usage, finish_reason, resp_text, error_type
+
+
+class _SSEInspector:
+    """Passively inspects SSE chunks without altering upstream bytes."""
+
+    def __init__(self, fallback_model: str) -> None:
+        self.model = fallback_model
+        self.usage: Optional[Dict[str, Any]] = None
+        self.finish_reason: Optional[str] = None
+        self.text_parts: List[str] = []
+        self._buf = ""
+
+    def feed(self, chunk: bytes) -> None:
+        try:
+            self._buf += chunk.decode("utf-8", errors="replace")
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._process_line(line.strip())
+        except Exception:
+            pass
+
+    def flush(self) -> None:
+        if self._buf.strip():
+            self._process_line(self._buf.strip())
+            self._buf = ""
+
+    def _process_line(self, line: str) -> None:
+        if not line.startswith("data:"):
+            return
+        data_str = line[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            return
+        try:
+            obj = json.loads(data_str)
+        except Exception:
+            return
+        if not isinstance(obj, dict):
+            return
+        if isinstance(obj.get("model"), str) and obj["model"].strip():
+            self.model = obj["model"].strip()
+        if isinstance(obj.get("usage"), dict):
+            self.usage = obj["usage"]
+        choices = obj.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            c0 = choices[0]
+            if isinstance(c0.get("finish_reason"), str):
+                self.finish_reason = c0["finish_reason"]
+            delta = c0.get("delta")
+            if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                self.text_parts.append(delta["content"])
+
+
+def create_proxy_router(
+    *,
+    platform_store: PlatformStore,
+    pipeline: EventProcessingPipeline,
+    default_upstream_url: Optional[str] = None,
+    default_timeout_seconds: float = 60.0,
+    default_max_retries: int = 0,
+    default_capture_content: bool = False,
+    allowed_upstreams: Optional[List[str]] = None,
+) -> APIRouter:
+    """Create the OpenAI-compatible HTTP proxy router."""
+    router = APIRouter()
+
+    def _authenticate_proxy(headers: Dict[str, str]) -> Tuple[APIKeyRecord, Project, Optional[str]]:
+        adomo_key, upstream_auth = _extract_proxy_auth_and_upstream_auth(headers)
+        if not adomo_key:
+            raise HTTPException(
+                status_code=401,
+                detail="Missing Adomo API key (provide X-API-Key, X-EcoTrace-Key, or Bearer et_live_...)",
+            )
+        record = platform_store.verify_api_key(adomo_key)
+        if record is None:
+            raise HTTPException(
+                status_code=401, detail="Invalid, expired, or revoked API key"
+            )
+        if not record.has_scope("ingest"):
+            raise HTTPException(
+                status_code=403, detail="API key lacks required scope: ingest"
+            )
+        project = platform_store.get_project(
+            record.project_id, tenant_id=record.tenant_id
+        )
+        if project is None:
+            raise HTTPException(status_code=404, detail="Authenticated project not found")
+        return record, project, upstream_auth
+
+    async def _record_proxy_event_safe(
+        *,
+        project: Project,
+        provider: str,
+        model: str,
+        endpoint: str,
+        http_method: str,
+        response_status: int,
+        latency_ms: float,
+        prompt: Any,
+        response_text: Optional[str],
+        usage: Optional[Dict[str, Any]],
+        finish_reason: Optional[str],
+        error_type: Optional[str],
+        trace_id: Optional[str],
+        request_id: Optional[str],
+        environment: Optional[str],
+        tags: List[str],
+        metadata: Dict[str, Any],
+        capture_content: bool,
+    ) -> None:
+        try:
+            event = build_proxy_unified_event(
+                provider=provider,
+                model=model,
+                tenant_id=project.tenant_id,
+                project_id=project.project_id,
+                endpoint=endpoint,
+                http_method=http_method,
+                response_status=response_status,
+                latency_ms=round(latency_ms, 3),
+                prompt=prompt,
+                response=response_text,
+                usage=usage,
+                finish_reason=finish_reason,
+                error_type=error_type,
+                trace_id=trace_id,
+                request_id=request_id,
+                environment=environment or project.environment,
+                tags=tags,
+                metadata=metadata,
+                allow_content_capture=project.capture_content_allowed,
+                capture_content=capture_content,
+            )
+            await asyncio.to_thread(pipeline.process_unified_event, event)
+        except Exception as exc:
+            _logger.warning(
+                "Fail-open proxy telemetry capture failed: %s",
+                sanitize_error_message(exc),
+            )
+
+    async def _handle_chat_completions(
+        request: Request,
+        path_provider: Optional[str] = None,
+    ) -> Response:
+        headers_lower = {k.lower(): v for k, v in request.headers.items()}
+        _auth, project, upstream_auth = _authenticate_proxy(headers_lower)
+
+        raw_body = await request.body()
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422, detail="Proxy request body must be valid JSON"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422, detail="Proxy request body must be a JSON object"
+            )
+
+        provider = (
+            path_provider
+            or headers_lower.get("x-ecotrace-provider")
+            or headers_lower.get("x-adomo-provider")
+            or "openai"
+        ).strip().lower() or "openai"
+
+        target_url = _resolve_upstream_target(
+            provider=provider,
+            headers=headers_lower,
+            default_upstream_url=default_upstream_url,
+            allowed_upstreams=allowed_upstreams,
+        )
+
+        timeout_s = default_timeout_seconds
+        if "x-ecotrace-timeout" in headers_lower:
+            try:
+                timeout_s = max(0.1, min(300.0, float(headers_lower["x-ecotrace-timeout"])))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Invalid X-EcoTrace-Timeout header") from exc
+
+        max_retries = default_max_retries
+        if "x-ecotrace-retries" in headers_lower:
+            try:
+                max_retries = max(0, min(3, int(headers_lower["x-ecotrace-retries"])))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Invalid X-EcoTrace-Retries header") from exc
+
+        model = str(payload.get("model") or "unknown").strip() or "unknown"
+        prompt = payload.get("messages") if "messages" in payload else payload.get("prompt")
+        is_stream = bool(payload.get("stream", False))
+        capture_req = (
+            headers_lower.get("x-ecotrace-capture-content", "").lower() == "true"
+            or default_capture_content
+        )
+        env = headers_lower.get("x-ecotrace-environment") or None
+        raw_tags = headers_lower.get("x-ecotrace-tags", "")
+        tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+        req_id = getattr(request.state, "request_id", None)
+        trace_id = getattr(request.state, "trace_id", None)
+        fwd_headers = _build_upstream_headers(request.headers, upstream_auth)
+
+        started = time.perf_counter()
+
+        if not is_stream:
+            upstream_resp: Optional[httpx.Response] = None
+            last_exc: Optional[Exception] = None
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                for attempt in range(max_retries + 1):
+                    try:
+                        upstream_resp = await client.post(
+                            target_url,
+                            headers=fwd_headers,
+                            content=raw_body,
+                        )
+                        if (
+                            upstream_resp.status_code in _RETRYABLE_UPSTREAM_STATUSES
+                            and attempt < max_retries
+                        ):
+                            await asyncio.sleep(0.05 * (2**attempt))
+                            continue
+                        break
+                    except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                        last_exc = exc
+                        if attempt < max_retries:
+                            await asyncio.sleep(0.05 * (2**attempt))
+                            continue
+                        break
+
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            if upstream_resp is None:
+                is_timeout = isinstance(last_exc, httpx.TimeoutException)
+                err_status = 504 if is_timeout else 502
+                err_type = "TimeoutError" if is_timeout else type(last_exc).__name__ if last_exc else "UpstreamError"
+                await _record_proxy_event_safe(
+                    project=project,
+                    provider=provider,
+                    model=model,
+                    endpoint=request.url.path,
+                    http_method=request.method,
+                    response_status=err_status,
+                    latency_ms=latency_ms,
+                    prompt=prompt,
+                    response_text=None,
+                    usage=None,
+                    finish_reason=None,
+                    error_type=err_type,
+                    trace_id=trace_id,
+                    request_id=req_id,
+                    environment=env,
+                    tags=tags,
+                    metadata={"streaming": False, "upstream_url": target_url},
+                    capture_content=capture_req,
+                )
+                return JSONResponse(
+                    status_code=err_status,
+                    content=build_error_payload(
+                        code="upstream_timeout" if is_timeout else "upstream_unavailable",
+                        message=f"Upstream provider request failed: {sanitize_error_message(last_exc) if last_exc else 'unavailable'}",
+                        request_id=req_id,
+                        trace_id=trace_id,
+                    ),
+                )
+
+            resp_model, usage, finish_reason, resp_text, err_type = _extract_non_stream_telemetry(
+                upstream_resp.content, upstream_resp.status_code, model
+            )
+            await _record_proxy_event_safe(
+                project=project,
+                provider=provider,
+                model=resp_model,
+                endpoint=request.url.path,
+                http_method=request.method,
+                response_status=upstream_resp.status_code,
+                latency_ms=latency_ms,
+                prompt=prompt,
+                response_text=resp_text,
+                usage=usage,
+                finish_reason=finish_reason,
+                error_type=err_type,
+                trace_id=trace_id,
+                request_id=req_id,
+                environment=env,
+                tags=tags,
+                metadata={"streaming": False, "upstream_url": target_url},
+                capture_content=capture_req,
+            )
+            return Response(
+                content=upstream_resp.content,
+                status_code=upstream_resp.status_code,
+                media_type=upstream_resp.headers.get("content-type"),
+                headers=_preserve_response_headers(upstream_resp.headers),
+            )
+
+        # Streaming request path
+        client = httpx.AsyncClient(timeout=timeout_s)
+        upstream_stream: Optional[httpx.Response] = None
+        last_exc = None
+        for attempt in range(max_retries + 1):
+            try:
+                req = client.build_request(
+                    "POST",
+                    target_url,
+                    headers=fwd_headers,
+                    content=raw_body,
+                )
+                upstream_stream = await client.send(req, stream=True)
+                if (
+                    upstream_stream.status_code in _RETRYABLE_UPSTREAM_STATUSES
+                    and attempt < max_retries
+                ):
+                    await upstream_stream.aclose()
+                    upstream_stream = None
+                    await asyncio.sleep(0.05 * (2**attempt))
+                    continue
+                break
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                last_exc = exc
+                if attempt < max_retries:
+                    await asyncio.sleep(0.05 * (2**attempt))
+                    continue
+                break
+
+        if upstream_stream is None:
+            await client.aclose()
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            is_timeout = isinstance(last_exc, httpx.TimeoutException)
+            err_status = 504 if is_timeout else 502
+            err_type = "TimeoutError" if is_timeout else type(last_exc).__name__ if last_exc else "UpstreamError"
+            await _record_proxy_event_safe(
+                project=project,
+                provider=provider,
+                model=model,
+                endpoint=request.url.path,
+                http_method=request.method,
+                response_status=err_status,
+                latency_ms=latency_ms,
+                prompt=prompt,
+                response_text=None,
+                usage=None,
+                finish_reason=None,
+                error_type=err_type,
+                trace_id=trace_id,
+                request_id=req_id,
+                environment=env,
+                tags=tags,
+                metadata={"streaming": True, "upstream_url": target_url},
+                capture_content=capture_req,
+            )
+            return JSONResponse(
+                status_code=err_status,
+                content=build_error_payload(
+                    code="upstream_timeout" if is_timeout else "upstream_unavailable",
+                    message=f"Upstream streaming request failed: {sanitize_error_message(last_exc) if last_exc else 'unavailable'}",
+                    request_id=req_id,
+                    trace_id=trace_id,
+                ),
+            )
+
+        if upstream_stream.status_code >= 400:
+            err_body = await upstream_stream.aread()
+            resp_headers = _preserve_response_headers(upstream_stream.headers)
+            media_type = upstream_stream.headers.get("content-type")
+            status_code = upstream_stream.status_code
+            await upstream_stream.aclose()
+            await client.aclose()
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            resp_model, _, _, _, err_type = _extract_non_stream_telemetry(
+                err_body, status_code, model
+            )
+            await _record_proxy_event_safe(
+                project=project,
+                provider=provider,
+                model=resp_model,
+                endpoint=request.url.path,
+                http_method=request.method,
+                response_status=status_code,
+                latency_ms=latency_ms,
+                prompt=prompt,
+                response_text=None,
+                usage=None,
+                finish_reason=None,
+                error_type=err_type,
+                trace_id=trace_id,
+                request_id=req_id,
+                environment=env,
+                tags=tags,
+                metadata={"streaming": True, "upstream_url": target_url},
+                capture_content=capture_req,
+            )
+            return Response(
+                content=err_body,
+                status_code=status_code,
+                media_type=media_type,
+                headers=resp_headers,
+            )
+
+        inspector = _SSEInspector(model)
+        resp_headers = _preserve_response_headers(upstream_stream.headers)
+        media_type = upstream_stream.headers.get("content-type", "text/event-stream")
+        status_code = upstream_stream.status_code
+
+        async def _stream_body() -> AsyncIterator[bytes]:
+            stream_err: Optional[str] = None
+            try:
+                async for chunk in upstream_stream.aiter_raw():
+                    inspector.feed(chunk)
+                    yield chunk
+                inspector.flush()
+            except Exception as exc:
+                stream_err = type(exc).__name__
+                raise
+            finally:
+                latency_ms = (time.perf_counter() - started) * 1000.0
+                try:
+                    await upstream_stream.aclose()
+                finally:
+                    await client.aclose()
+                await _record_proxy_event_safe(
+                    project=project,
+                    provider=provider,
+                    model=inspector.model,
+                    endpoint=request.url.path,
+                    http_method=request.method,
+                    response_status=502 if stream_err else status_code,
+                    latency_ms=latency_ms,
+                    prompt=prompt,
+                    response_text="".join(inspector.text_parts) if inspector.text_parts else None,
+                    usage=inspector.usage,
+                    finish_reason=inspector.finish_reason,
+                    error_type=stream_err,
+                    trace_id=trace_id,
+                    request_id=req_id,
+                    environment=env,
+                    tags=tags,
+                    metadata={"streaming": True, "upstream_url": target_url},
+                    capture_content=capture_req,
+                )
+
+        return StreamingResponse(
+            _stream_body(),
+            status_code=status_code,
+            media_type=media_type,
+            headers=resp_headers,
+        )
+
+    @router.post("/v1/chat/completions")
+    async def proxy_default_chat_completions(request: Request) -> Response:
+        """OpenAI-compatible Base URL proxy endpoint."""
+        return await _handle_chat_completions(request)
+
+    @router.post("/proxy/{provider}/v1/chat/completions")
+    async def proxy_provider_chat_completions(
+        provider: str, request: Request
+    ) -> Response:
+        """Provider-scoped OpenAI-compatible Base URL proxy endpoint."""
+        return await _handle_chat_completions(request, path_provider=provider)
+
+    @router.post("/api/v1/proxy/chat/completions")
+    async def proxy_api_v1_chat_completions(request: Request) -> Response:
+        """API-prefixed OpenAI-compatible proxy endpoint."""
+        return await _handle_chat_completions(request)
+
+    @router.post("/api/v1/proxy/{provider}/v1/chat/completions")
+    async def proxy_api_v1_provider_chat_completions(
+        provider: str, request: Request
+    ) -> Response:
+        """API-prefixed provider-scoped OpenAI-compatible proxy endpoint."""
+        return await _handle_chat_completions(request, path_provider=provider)
+
+    return router

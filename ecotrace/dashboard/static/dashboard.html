@@ -705,6 +705,30 @@
           </a>
         </li>
         <li class="nav-item">
+          <a class="nav-link" data-page="projects" onclick="navigate('projects')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2z"></path></svg>
+            Projects
+          </a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link" data-page="events" onclick="navigate('events')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+            Events
+          </a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link" data-page="detections" onclick="navigate('detections')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+            Detections
+          </a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link" data-page="apikeys" onclick="navigate('apikeys')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg>
+            API Keys
+          </a>
+        </li>
+        <li class="nav-item">
           <a class="nav-link" data-page="traces" onclick="navigate('traces')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
             Trace Explorer
@@ -768,10 +792,14 @@
 
       <div class="sidebar-footer">
         <div class="db-status">
-          <span><span class="status-dot"></span>Connected</span>
+          <span><span class="status-dot"></span><span id="cloudModeLabel">Local Mode</span></span>
           <span id="footerEventCount">0 events</span>
         </div>
         <div class="db-path-text" id="footerDbPath">ecotrace.db</div>
+        <div style="margin-top: 8px; display: flex; gap: 4px;">
+          <input id="sidebarApiKeyInput" type="password" placeholder="et_live_... Cloud Key" style="width: 100%; font-size: 11px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 4px;" />
+          <button class="btn btn-sm" style="padding: 3px 7px; font-size: 11px;" onclick="saveCloudApiKey()">Use</button>
+        </div>
       </div>
     </aside>
 
@@ -802,8 +830,8 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
             Refresh
           </button>
-          <button id="seedBtn" class="btn btn-sm" onclick="seedSampleData()" title="Populate realistic sample telemetry if database is empty">
-            Seed Sample Data
+          <button id="seedBtn" class="btn btn-sm" onclick="seedSampleData()" title="Populate local demo telemetry (Local Mode only)">
+            Seed Demo Data
           </button>
         </div>
       </header>
@@ -812,6 +840,16 @@
 
         <!-- ==================== 1. OVERVIEW PAGE ==================== -->
         <section id="view-overview">
+          <div id="cloudEmptyBanner" class="card hidden" style="margin-bottom: 16px; border-color: var(--accent-blue-border, #bfdbfe); background: #eff6ff;">
+            <div class="card-body">
+              <div style="font-weight: 600; margin-bottom: 4px;">No Cloud Events Recorded Yet for This Project</div>
+              <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 8px;">
+                Your tenant workspace is empty. Demo data is never mixed with production telemetry. Send events from the Python SDK or Proxy to begin observing workloads:
+              </p>
+              <pre style="margin: 0; padding: 10px; background: #fff; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; overflow-x: auto;"><code>from ecotrace import EcoTrace
+tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code></pre>
+            </div>
+          </div>
           <!-- Top KPI Cards -->
           <div class="kpi-grid">
             <div class="kpi-card">
@@ -1490,8 +1528,180 @@
           <div id="intelligenceSufficiencyContainer"></div>
         </section>
 
+        <!-- ==================== CLOUD PROJECTS PAGE ==================== -->
+        <section id="view-projects" class="hidden">
+          <div class="card" style="margin-bottom: 16px;">
+            <div class="card-header">
+              <div class="card-title">Tenant &amp; Project Overview</div>
+              <span class="kpi-badge badge-blue" id="cloudProjectsScopeBadge">Tenant Isolated</span>
+            </div>
+            <div class="card-body" id="cloudProjectsContainer">
+              <div class="empty-state">Connect a Cloud API Key (<code>et_live_...</code>) in the sidebar or Settings to inspect tenant projects.</div>
+            </div>
+          </div>
+          <div id="cloudTenantProjectsCard" class="card hidden">
+            <div class="card-header">
+              <div class="card-title">Projects in Organization</div>
+            </div>
+            <div class="card-body" id="cloudTenantProjectsList"></div>
+          </div>
+        </section>
+
+        <!-- ==================== CLOUD EVENTS PAGE ==================== -->
+        <section id="view-events" class="hidden">
+          <div class="card" style="margin-bottom: 16px;">
+            <div class="card-body" style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+              <input id="cloudEventSearch" class="input" type="text" placeholder="Search event_id, model, endpoint..." style="min-width: 220px;" />
+              <select id="cloudEventSourceFilter" class="select">
+                <option value="">All Sources (SDK &amp; Proxy)</option>
+                <option value="sdk">SDK</option>
+                <option value="proxy">Proxy</option>
+              </select>
+              <select id="cloudEventStatusFilter" class="select">
+                <option value="">All Statuses</option>
+                <option value="success">Success</option>
+                <option value="error">Error</option>
+              </select>
+              <button class="btn btn-sm" onclick="state.cloudEventPage=0; fetchCloudEvents();">Filter</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Unified Cloud Events</div>
+              <span id="cloudEventsCountLabel" style="font-size: 12px; color: var(--text-muted);">0 events</span>
+            </div>
+            <div class="table-container" style="border: none;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Event ID</th>
+                    <th>Source</th>
+                    <th>Provider / Model</th>
+                    <th>Status</th>
+                    <th>Tokens (In/Out)</th>
+                    <th>Cost</th>
+                    <th>Latency</th>
+                  </tr>
+                </thead>
+                <tbody id="cloudEventsBody">
+                  <tr><td colspan="8" class="empty-state">No cloud events loaded.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="card-body" style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border);">
+              <button class="btn btn-sm" onclick="if(state.cloudEventPage>0){state.cloudEventPage--; fetchCloudEvents();}">Previous</button>
+              <span id="cloudEventPageInfo" style="font-size: 12px; color: var(--text-muted);">Page 1</span>
+              <button class="btn btn-sm" onclick="state.cloudEventPage++; fetchCloudEvents();">Next</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== CLOUD DETECTIONS PAGE ==================== -->
+        <section id="view-detections" class="hidden">
+          <div class="card" style="margin-bottom: 16px;">
+            <div class="card-body" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+              <div style="font-size: 13px; color: var(--text-secondary);">
+                Detections identify duplicate requests, similar prompts, and context inefficiencies. <strong>Detections are estimated opportunities, not verified savings.</strong>
+              </div>
+              <select id="cloudDetectionTypeFilter" class="select" onchange="fetchCloudDetections()">
+                <option value="">All Detection Types</option>
+                <option value="exact_duplicate">Exact Duplicate</option>
+                <option value="semantic_similarity">Semantic Similarity</option>
+                <option value="context_efficiency">Context Efficiency</option>
+              </select>
+            </div>
+          </div>
+          <div id="cloudDetectionsContainer">
+            <div class="empty-state">Connect a Cloud API Key to view detections.</div>
+          </div>
+        </section>
+
+        <!-- ==================== API KEYS MANAGEMENT PAGE ==================== -->
+        <section id="view-apikeys" class="hidden">
+          <div id="newApiKeyBanner" class="card hidden" style="margin-bottom: 16px; border-color: var(--emerald-border); background: var(--emerald-light);">
+            <div class="card-body">
+              <div style="font-weight: 600; color: var(--emerald); margin-bottom: 4px;">New API Key Created — Copy Now (Shown Once)</div>
+              <code id="newApiKeyValue" style="font-family: var(--font-mono); font-size: 13px; user-select: all;"></code>
+            </div>
+          </div>
+          <div class="card" style="margin-bottom: 16px;">
+            <div class="card-header">
+              <div class="card-title">Issue Project API Key</div>
+            </div>
+            <div class="card-body" style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+              <input id="newKeyNameInput" class="input" type="text" placeholder="Key name (e.g. prod-sdk)" />
+              <label style="font-size: 12px;"><input type="checkbox" id="scopeIngest" checked /> Ingest</label>
+              <label style="font-size: 12px;"><input type="checkbox" id="scopeDashboard" checked /> Dashboard</label>
+              <label style="font-size: 12px;"><input type="checkbox" id="scopeAdmin" /> Admin</label>
+              <input id="newKeyExpiryInput" class="input" type="number" min="1" placeholder="Expiry days (optional)" style="width: 160px;" />
+              <button class="btn btn-primary btn-sm" onclick="createCloudApiKey()">Create Key</button>
+            </div>
+          </div>
+          <div class="card" style="margin-bottom: 16px;">
+            <div class="card-header">
+              <div class="card-title">Project API Keys</div>
+            </div>
+            <div class="table-container" style="border: none;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Prefix</th>
+                    <th>Scopes</th>
+                    <th>Status</th>
+                    <th>Expires</th>
+                    <th>Last Used</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="cloudKeysBody">
+                  <tr><td colspan="7" class="empty-state">Connect an Admin Cloud API Key to manage project keys.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">Security Audit Trail</div>
+            </div>
+            <div class="table-container" style="border: none;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Timestamp</th>
+                    <th>Action</th>
+                    <th>Resource</th>
+                    <th>Actor Key</th>
+                    <th>Request ID</th>
+                  </tr>
+                </thead>
+                <tbody id="cloudAuditBody">
+                  <tr><td colspan="5" class="empty-state">No audit logs loaded.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
         <!-- ==================== OPTIMIZATION CENTER PAGE ==================== -->
         <section id="view-optimizations" class="hidden">
+          <div id="cloudSavingsPanel" class="card hidden" style="margin-bottom: 16px;">
+            <div class="card-header">
+              <div class="card-title">Estimated Opportunities vs. Verified Measured Savings</div>
+            </div>
+            <div class="card-body" id="cloudSavingsSummary" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;"></div>
+            <div class="card-body" style="border-top: 1px solid var(--border); padding-top: 12px;">
+              <div style="font-size: 12px; font-weight: 600; margin-bottom: 8px;">Verify Before/After Optimization Savings</div>
+              <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                <input id="optMeasureTitle" class="input" type="text" placeholder="Optimization title (e.g. Cache rollout)" style="min-width: 220px;" />
+                <input id="optBaseHours" class="input" type="number" min="1" value="24" style="width: 110px;" title="Baseline hours before split" />
+                <input id="optAfterHours" class="input" type="number" min="1" value="1" style="width: 110px;" title="Recent optimized window hours" />
+                <button class="btn btn-primary btn-sm" onclick="measureCloudOptimization()">Measure Savings</button>
+              </div>
+              <div id="cloudOptimizationRecords" style="margin-top: 12px;"></div>
+            </div>
+          </div>
           <div id="optimizationGuidanceBanner" class="card" style="margin-bottom: 16px;">
             <div class="card-body" id="optimizationGuidanceBody" style="font-size: 13px; color: var(--text-secondary);">
               Loading optimization analysis...
@@ -1526,8 +1736,9 @@
                 <div class="drawer-val">WAL (Write-Ahead Logging)</div>
               </div>
 
-              <div style="display: flex; gap: 10px; border-top: 1px solid var(--border); padding-top: 14px;">
-                <button class="btn btn-sm" onclick="seedSampleData()">Seed Realistic Sample Data</button>
+              <div id="localStorageActions" style="display: flex; gap: 10px; align-items: center; border-top: 1px solid var(--border); padding-top: 14px;">
+                <span class="kpi-badge badge-amber">Demo / Local Only</span>
+                <button class="btn btn-sm" onclick="seedSampleData()">Seed Demo Sample Data</button>
                 <button class="btn btn-sm" style="color: var(--rose); border-color: var(--rose-border);" onclick="clearDatabase()">Clear All Stored Telemetry</button>
               </div>
             </div>
@@ -1679,6 +1890,9 @@
       reqLimit: 50,
       tracePage: 0,
       traceLimit: 50,
+      cloudEventPage: 0,
+      cloudEventLimit: 25,
+      cloudApiKey: (typeof localStorage !== 'undefined' ? (localStorage.getItem('ecotrace_cloud_api_key') || '') : ''),
       searchTimer: null,
       traceSearchTimer: null,
       autoRefreshEnabled: true,
@@ -1724,11 +1938,21 @@
 
     async function fetchProjectsList() {
       try {
+        const select = document.getElementById('projectFilterSelect');
+        if (!select) return;
+        if (state.cloudApiKey) {
+          const res = await fetch('/api/v1/projects', { headers: cloudHeaders() });
+          if (!res.ok) return;
+          const data = await res.json();
+          const projects = (data.projects || []).map(p => p.project_id);
+          const current = state.project;
+          select.innerHTML = '<option value="all">Authenticated Project</option>' +
+            projects.map(p => `<option value="${escapeHtml(p)}" ${p === current ? 'selected' : ''}>${escapeHtml(p)}</option>`).join('');
+          return;
+        }
         const res = await fetch('/api/projects');
         if (!res.ok) return;
         const data = await res.json();
-        const select = document.getElementById('projectFilterSelect');
-        if (!select) return;
         const projects = data.projects || [];
         const current = state.project;
         select.innerHTML = '<option value="all">All Projects</option>' +
@@ -1761,7 +1985,11 @@
 
       // Update titles
       const titles = {
-        overview: ['Overview', 'High-level telemetry, token consumption, and workload efficiency.'],
+        overview: ['Overview', 'High-level telemetry, token consumption, API expenditure, and workload efficiency.'],
+        projects: ['Projects', 'Tenant and project boundaries, retention policies, and content-capture settings.'],
+        events: ['Cloud Events', 'Unified SDK and Proxy observability events with date-range and provider filtering.'],
+        detections: ['Detections', 'Duplicate requests, prompt similarity, and context-efficiency opportunities.'],
+        apikeys: ['API Keys', 'Issue, rotate, and revoke scoped project API keys with audit logging.'],
         traces: ['Trace Explorer', 'Individual tracked requests, hierarchical traces, tokens, latency, and duplicate status.'],
         providers: ['Provider Analytics', 'Provider and model breakdown, failure rates, latency percentiles, and usage coverage.'],
         intelligence: ['Workload Intelligence', 'Evidence-backed duplicate, lexical similarity, context, cost, and latency diagnostics.'],
@@ -1812,10 +2040,18 @@
         }
         if (isManual) {
           try {
-            const stRes = await fetch(appendProjectParam('/api/live-status'));
-            if (stRes.ok) {
-              const stData = await stRes.json();
-              state.lastLiveSignature = stData.signature;
+            if (state.cloudApiKey) {
+              const stRes = await fetch(`/api/v1/overview?time_range=${state.timeRange}`, { headers: cloudHeaders() });
+              if (stRes.ok) {
+                const ov = await stRes.json();
+                state.lastLiveSignature = `${ov.observed?.total_requests ?? 0}:${ov.observed?.total_tokens ?? 0}`;
+              }
+            } else {
+              const stRes = await fetch(appendProjectParam('/api/live-status'));
+              if (stRes.ok) {
+                const stData = await stRes.json();
+                state.lastLiveSignature = stData.signature;
+              }
             }
           } catch (_) {}
         }
@@ -1833,12 +2069,20 @@
       }
       state.isPolling = true;
       try {
-        const res = await fetch(appendProjectParam('/api/live-status'));
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+        let sig = null;
+        if (state.cloudApiKey) {
+          const res = await fetch(`/api/v1/overview?time_range=${state.timeRange}`, { headers: cloudHeaders() });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const ov = await res.json();
+          sig = `${ov.observed?.total_requests ?? 0}:${ov.observed?.total_tokens ?? 0}`;
+        } else {
+          const res = await fetch(appendProjectParam('/api/live-status'));
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const statusData = await res.json();
+          sig = statusData.signature;
         }
-        const statusData = await res.json();
-        const sig = statusData.signature;
         if (state.lastLiveSignature === null || sig !== state.lastLiveSignature) {
           state.lastLiveSignature = sig;
           await fetchProjectsList();
@@ -1895,6 +2139,10 @@
 
     async function loadPageData(pageId) {
       if (pageId === 'overview') return fetchOverview();
+      if (pageId === 'projects') return fetchCloudProjects();
+      if (pageId === 'events') return fetchCloudEvents();
+      if (pageId === 'detections') return fetchCloudDetections();
+      if (pageId === 'apikeys') return fetchCloudApiKeys();
       if (pageId === 'traces') return fetchTraces();
       if (pageId === 'providers') return fetchProviderAnalytics();
       if (pageId === 'intelligence') return fetchIntelligence();
@@ -1910,6 +2158,63 @@
     // ==================== 1. OVERVIEW ====================
     async function fetchOverview() {
       try {
+        if (state.cloudApiKey) {
+          const res = await fetch(`/api/v1/overview?time_range=${state.timeRange}`, { headers: cloudHeaders() });
+          if (res.ok) {
+            const c = await res.json();
+            const obs = c.observed || {};
+            const dup = c.duplicates || {};
+            const est = c.estimated || {};
+            const ver = c.verified || {};
+            const emptyBanner = document.getElementById('cloudEmptyBanner');
+            if (emptyBanner) {
+              emptyBanner.classList.toggle('hidden', (obs.total_requests ?? 0) > 0);
+            }
+            document.getElementById('footerEventCount').textContent = `${obs.total_requests ?? 0} cloud events`;
+            document.getElementById('kpiTotalRequests').textContent = (obs.total_requests ?? 0).toLocaleString();
+            document.getElementById('kpiTotalTokens').textContent = obs.total_tokens !== null && obs.total_tokens !== undefined ? obs.total_tokens.toLocaleString() : 'Unavailable';
+            document.getElementById('kpiTokenSplit').textContent = `${obs.total_input_tokens ?? '-'} in / ${obs.total_output_tokens ?? '-'} out`;
+            document.getElementById('kpiInputTokens').textContent = obs.total_input_tokens !== null && obs.total_input_tokens !== undefined ? obs.total_input_tokens.toLocaleString() : '-';
+            document.getElementById('kpiOutputTokens').textContent = obs.total_output_tokens !== null && obs.total_output_tokens !== undefined ? obs.total_output_tokens.toLocaleString() : '-';
+            document.getElementById('kpiAvgLatency').textContent = obs.avg_latency_ms !== null && obs.avg_latency_ms !== undefined ? `${obs.avg_latency_ms} ms` : '-';
+            document.getElementById('kpiLatencyP50').textContent = `Error rate: ${obs.error_rate_pct ?? 0}%`;
+            const expCost = obs.reported_cost_usd ?? est.estimated_total_cost_usd;
+            document.getElementById('kpiEstimatedCost').textContent = expCost !== null && expCost !== undefined ? `$${Number(expCost).toFixed(4)}` : 'Unconfigured';
+            document.getElementById('kpiDuplicateRequests').textContent = (dup.duplicate_requests ?? 0).toLocaleString();
+            document.getElementById('kpiDuplicateRate').textContent = `${dup.duplicate_rate_pct ?? 0}% duplicate rate`;
+            document.getElementById('kpiEcoScore').textContent = `${est.identified_optimization_opportunities ?? 0}`;
+            const gradeBadge = document.getElementById('kpiEcoScoreGrade');
+            gradeBadge.textContent = `Verified saved: ${ver.actual_tokens_saved ?? 0} tok`;
+            gradeBadge.className = 'kpi-badge badge-blue';
+            document.getElementById('overviewLatP50').textContent = '-';
+            document.getElementById('overviewLatP95').textContent = '-';
+            document.getElementById('overviewLatP99').textContent = '-';
+            document.getElementById('overviewLatMin').textContent = '-';
+            document.getElementById('overviewLatAvg').textContent = obs.avg_latency_ms !== null && obs.avg_latency_ms !== undefined ? `${obs.avg_latency_ms} ms` : '-';
+            document.getElementById('overviewLatMax').textContent = '-';
+            document.getElementById('ecoEnergyWh').textContent = 'Optional';
+            document.getElementById('ecoCarbonG').textContent = 'Optional';
+            document.getElementById('ecoWastedTokens').textContent = (dup.repeated_token_consumption ?? 0).toLocaleString();
+            document.getElementById('ecoWastedCost').textContent = est.estimated_potential_savings_usd !== null && est.estimated_potential_savings_usd !== undefined ? `$${Number(est.estimated_potential_savings_usd).toFixed(4)}` : 'Unconfigured';
+            const daily = c.daily_trends || [];
+            const mapped = {
+              activity_chart: { labels: daily.map(d => d.date), requests: daily.map(d => d.requests) },
+              token_chart: { labels: daily.map(d => d.date), input_tokens: daily.map(d => d.input_tokens ?? d.total_tokens ?? 0), output_tokens: daily.map(d => d.output_tokens ?? 0) },
+              cost_chart: { labels: daily.map(d => d.date), cost: daily.map(d => d.reported_cost_usd) },
+              models_summary: (c.model_usage || []).map(m => ({
+                model: m.model, provider: m.provider, requests: m.requests,
+                input_tokens: m.input_tokens, output_tokens: m.output_tokens,
+                tokens: m.total_tokens, cost: m.reported_cost_usd ?? m.estimated_cost_usd,
+                avg_latency: m.avg_latency_ms ?? '-', duplicates: 0
+              })),
+            };
+            renderOverviewCharts(mapped);
+            renderOverviewModelsTable(mapped.models_summary);
+            return;
+          }
+        }
+        const emptyBanner = document.getElementById('cloudEmptyBanner');
+        if (emptyBanner) emptyBanner.classList.add('hidden');
         const res = await fetch(appendProjectParam(`/api/overview?time_range=${state.timeRange}`));
         const data = await res.json();
 
@@ -2084,11 +2389,11 @@
         <tr>
           <td style="font-weight: 600;">${escapeHtml(m.model)}</td>
           <td><span class="kpi-badge badge-gray">${escapeHtml(m.provider)}</span></td>
-          <td>${m.requests.toLocaleString()}</td>
-          <td>${m.input_tokens.toLocaleString()}</td>
-          <td>${m.output_tokens.toLocaleString()}</td>
-          <td>${m.tokens.toLocaleString()}</td>
-          <td>${m.avg_latency} ms</td>
+          <td>${(m.requests ?? 0).toLocaleString()}</td>
+          <td>${m.input_tokens !== null && m.input_tokens !== undefined ? m.input_tokens.toLocaleString() : '-'}</td>
+          <td>${m.output_tokens !== null && m.output_tokens !== undefined ? m.output_tokens.toLocaleString() : '-'}</td>
+          <td>${m.tokens !== null && m.tokens !== undefined ? m.tokens.toLocaleString() : 'Unavailable'}</td>
+          <td>${m.avg_latency !== null && m.avg_latency !== undefined && m.avg_latency !== '-' ? `${m.avg_latency} ms` : '-'}</td>
           <td>${formatCost(m.cost, 4)}</td>
           <td>${m.duplicates > 0 ? `<span class="kpi-badge badge-amber">${m.duplicates} repeats</span>` : `<span class="kpi-badge badge-gray">0</span>`}</td>
         </tr>
@@ -2409,8 +2714,46 @@
     // ==================== 5. ANALYTICS ====================
     async function fetchAnalytics() {
       try {
-        const res = await fetch(appendProjectParam(`/api/analytics?time_range=${state.timeRange}`));
-        const data = await res.json();
+        let data;
+        if (state.cloudApiKey) {
+          const cRes = await fetch(`/api/v1/analytics?time_range=${state.timeRange}`, { headers: cloudHeaders() });
+          if (!cRes.ok) return;
+          const c = await cRes.json();
+          const obs = c.observed || {};
+          const dup = c.duplicates || {};
+          const totalReq = obs.total_requests || 0;
+          const dupReq = dup.duplicate_requests || 0;
+          const uniqRatio = totalReq > 0 ? Math.max(0, (totalReq - dupReq) / totalReq) : 1.0;
+          const daily = c.daily_trends || [];
+          data = {
+            efficiency: {
+              score: uniqRatio,
+              unique_ratio: uniqRatio,
+              duplicate_count: dupReq,
+              estimated_wasted_tokens: dup.repeated_token_consumption || 0
+            },
+            timeline: {
+              labels: daily.map(d => d.date),
+              unique_requests: daily.map(d => d.requests),
+              repeated_requests: daily.map(() => 0),
+              cost: daily.map(d => d.reported_cost_usd),
+              input_tokens: daily.map(d => d.input_tokens ?? d.total_tokens ?? 0),
+              output_tokens: daily.map(d => d.output_tokens ?? 0),
+              avg_latency: daily.map(d => d.avg_latency_ms ?? 0)
+            },
+            providers: {
+              labels: (c.provider_usage || []).map(p => p.provider),
+              requests: (c.provider_usage || []).map(p => p.requests)
+            },
+            models: {
+              labels: (c.model_usage || []).map(m => m.model),
+              requests: (c.model_usage || []).map(m => m.requests)
+            }
+          };
+        } else {
+          const res = await fetch(appendProjectParam(`/api/analytics?time_range=${state.timeRange}`));
+          data = await res.json();
+        }
 
         // Efficiency metrics
         const eff = data.efficiency;
@@ -2964,8 +3307,45 @@
     async function fetchOptimizationCenter() {
       const el = document.getElementById('optimizationCenterContainer');
       const guidanceEl = document.getElementById('optimizationGuidanceBody');
+      const savPanel = document.getElementById('cloudSavingsPanel');
+      const savSummary = document.getElementById('cloudSavingsSummary');
+      const recordsBox = document.getElementById('cloudOptimizationRecords');
       if (!el) return;
-      const res = await fetch(appendProjectParam('/api/optimizations'));
+      if (state.cloudApiKey && savPanel && savSummary) {
+        try {
+          const sRes = await fetch('/api/v1/savings', { headers: cloudHeaders() });
+          if (sRes.ok) {
+            const sData = await sRes.json();
+            const est = sData.estimated || {};
+            const ver = sData.verified || {};
+            savPanel.classList.remove('hidden');
+            savSummary.innerHTML = `
+              <div><div style="font-size:11px;color:var(--text-muted);">ESTIMATED OPPORTUNITIES</div><div style="font-size:20px;font-weight:700;">${est.identified_opportunities ?? 0}</div><div style="font-size:12px;color:var(--text-secondary);">Est. ${est.estimated_tokens_avoidable ?? 0} tokens avoidable</div></div>
+              <div><div style="font-size:11px;color:var(--text-muted);">VERIFIED OPTIMIZATIONS</div><div style="font-size:20px;font-weight:700;color:var(--emerald);">${ver.verified_optimizations ?? 0}</div><div style="font-size:12px;color:var(--text-secondary);">Success rate: ${ver.optimization_success_rate_pct !== null && ver.optimization_success_rate_pct !== undefined ? ver.optimization_success_rate_pct + '%' : 'N/A'}</div></div>
+              <div><div style="font-size:11px;color:var(--text-muted);">ACTUAL MEASURED SAVINGS</div><div style="font-size:20px;font-weight:700;color:var(--emerald);">${ver.actual_tokens_saved !== null && ver.actual_tokens_saved !== undefined ? ver.actual_tokens_saved + ' tok' : '0 tok'}</div><div style="font-size:12px;color:var(--text-secondary);">${ver.actual_cost_saved_usd !== null && ver.actual_cost_saved_usd !== undefined ? '$' + Number(ver.actual_cost_saved_usd).toFixed(4) + ' saved' : 'No verified cost delta yet'}</div></div>`;
+            if (recordsBox) {
+              const recs = sData.records || [];
+              recordsBox.innerHTML = recs.length ? `
+                <table>
+                  <thead><tr><th>Title</th><th>Status</th><th>Baseline Req</th><th>Optimized Req</th><th>Tokens Saved</th><th>Cost Saved</th></tr></thead>
+                  <tbody>${recs.map(rec => `
+                    <tr>
+                      <td>${escapeHtml(rec.title)}</td>
+                      <td><span class="kpi-badge ${rec.verified ? 'badge-green' : 'badge-gray'}">${escapeHtml(rec.status)}</span></td>
+                      <td>${rec.baseline_requests}</td>
+                      <td>${rec.optimized_requests}</td>
+                      <td>${rec.tokens_saved !== null && rec.tokens_saved !== undefined ? rec.tokens_saved : '-'}</td>
+                      <td>${rec.cost_saved_usd !== null && rec.cost_saved_usd !== undefined ? '$' + Number(rec.cost_saved_usd).toFixed(4) : '-'}</td>
+                    </tr>`).join('')}
+                  </tbody>
+                </table>` : '<div style="font-size:12px;color:var(--text-muted);">No verified optimization measurements recorded yet.</div>';
+            }
+          }
+        } catch (_) {}
+      } else if (savPanel) {
+        savPanel.classList.add('hidden');
+      }
+      const res = await fetch(state.cloudApiKey ? '/api/v1/recommendations' : appendProjectParam('/api/optimizations'), state.cloudApiKey ? { headers: cloudHeaders() } : undefined);
       const data = await res.json();
       const obs = data.observation_summary || {};
       const status = data.analysis_status || 'empty';
@@ -3035,17 +3415,55 @@
       }).join('');
     }
 
+    async function measureCloudOptimization() {
+      if (!state.cloudApiKey) return alert('Connect an Admin Cloud API Key first.');
+      const title = (document.getElementById('optMeasureTitle')?.value || '').trim();
+      if (!title) return alert('Enter an optimization title.');
+      const baseHrs = Math.max(1, Number(document.getElementById('optBaseHours')?.value || 24));
+      const afterHrs = Math.max(1, Number(document.getElementById('optAfterHours')?.value || 1));
+      const nowMs = Date.now();
+      const splitMs = nowMs - afterHrs * 3600 * 1000;
+      const baseStartMs = splitMs - baseHrs * 3600 * 1000;
+      const res = await fetch('/api/v1/savings/measure', {
+        method: 'POST',
+        headers: cloudHeaders(),
+        body: JSON.stringify({
+          title,
+          category: 'duplicate_request_caching',
+          baseline_start: new Date(baseStartMs).toISOString(),
+          baseline_end: new Date(splitMs).toISOString(),
+          optimized_start: new Date(splitMs).toISOString(),
+          optimized_end: new Date(nowMs).toISOString(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || 'Measurement failed');
+      fetchOptimizationCenter();
+    }
+
     // ==================== 7. SETTINGS ====================
     async function fetchSettings() {
       try {
-        const res = await fetch('/api/settings');
-        const data = await res.json();
-
-        // Storage
-        document.getElementById('settingsStorageType').textContent = data.storage.type;
-        document.getElementById('settingsDbPath').textContent = data.storage.db_path;
-        document.getElementById('settingsDbSize').textContent = data.storage.file_size_formatted;
-        document.getElementById('settingsTotalEvents').textContent = data.storage.total_events.toLocaleString();
+        let data;
+        if (state.cloudApiKey) {
+          const res = await fetch('/api/v1/settings', { headers: cloudHeaders() });
+          if (!res.ok) return;
+          const c = await res.json();
+          const proj = c.project || {};
+          document.getElementById('settingsStorageType').textContent = `${(c.storage?.dialect || 'cloud').toUpperCase()} (Multi-Tenant Cloud)`;
+          document.getElementById('settingsDbPath').textContent = `Tenant ${c.tenant_id || '-'} / Project ${proj.project_id || '-'}`;
+          document.getElementById('settingsDbSize').textContent = proj.retention_days ? `Retention: ${proj.retention_days} days` : 'Retention: Unlimited';
+          document.getElementById('settingsTotalEvents').textContent = proj.capture_content_allowed ? 'Content Capture: Opt-in' : 'Content Capture: Disabled';
+          data = { pricing: c.pricing || {} };
+        } else {
+          const res = await fetch('/api/settings');
+          if (!res.ok) return;
+          data = await res.json();
+          document.getElementById('settingsStorageType').textContent = data.storage.type;
+          document.getElementById('settingsDbPath').textContent = data.storage.db_path;
+          document.getElementById('settingsDbSize').textContent = data.storage.file_size_formatted;
+          document.getElementById('settingsTotalEvents').textContent = data.storage.total_events.toLocaleString();
+        }
 
         // Pricing table
         const tbody = document.getElementById('settingsPricingBody');
@@ -3127,8 +3545,302 @@
         .replace(/"/g, '&quot;');
     }
 
+    function cloudHeaders() {
+      const h = { 'Content-Type': 'application/json' };
+      if (state.cloudApiKey) h['X-API-Key'] = state.cloudApiKey;
+      return h;
+    }
+
+    function syncCloudModeUI() {
+      const isCloud = Boolean(state.cloudApiKey);
+      const modeEl = document.getElementById('cloudModeLabel');
+      if (modeEl) modeEl.textContent = isCloud ? 'Cloud Tenant Mode' : 'Local Mode';
+      const seedBtn = document.getElementById('seedBtn');
+      if (seedBtn) seedBtn.classList.toggle('hidden', isCloud);
+      const localActions = document.getElementById('localStorageActions');
+      if (localActions) localActions.classList.toggle('hidden', isCloud);
+    }
+
+    function saveCloudApiKey() {
+      const inp = document.getElementById('sidebarApiKeyInput');
+      const val = inp ? inp.value.trim() : '';
+      state.cloudApiKey = val;
+      state.lastLiveSignature = null;
+      if (typeof localStorage !== 'undefined') {
+        if (val) localStorage.setItem('ecotrace_cloud_api_key', val);
+        else localStorage.removeItem('ecotrace_cloud_api_key');
+      }
+      syncCloudModeUI();
+      refreshCurrentPage(true);
+    }
+
+    async function fetchCloudProjects() {
+      const box = document.getElementById('cloudProjectsContainer');
+      const listCard = document.getElementById('cloudTenantProjectsCard');
+      const listBox = document.getElementById('cloudTenantProjectsList');
+      if (!box) return;
+      if (!state.cloudApiKey) {
+        box.innerHTML = '<div class="empty-state">Enter a Cloud API Key (<code>et_live_...</code>) in the sidebar to view your tenant projects.</div>';
+        if (listCard) listCard.classList.add('hidden');
+        return;
+      }
+      try {
+        const res = await fetch('/api/v1/projects/me', { headers: cloudHeaders() });
+        if (!res.ok) {
+          box.innerHTML = `<div class="empty-state">Unable to load project (${res.status}). Check your API key scopes.</div>`;
+          return;
+        }
+        const data = await res.json();
+        const p = data.project || {};
+        const org = data.organization || {};
+        box.innerHTML = `
+          <div class="drawer-grid" style="grid-template-columns: 200px 1fr; margin-bottom: 14px;">
+            <div class="drawer-key">Organization (Tenant):</div><div class="drawer-val">${escapeHtml(org.name || '-')} (<span class="mono-cell">${escapeHtml(org.org_id || p.tenant_id || '-')}</span>)</div>
+            <div class="drawer-key">Project Name:</div><div class="drawer-val">${escapeHtml(p.name || '-')}</div>
+            <div class="drawer-key">Project ID:</div><div class="drawer-val mono-cell">${escapeHtml(p.project_id || '-')}</div>
+            <div class="drawer-key">Environment:</div><div class="drawer-val">${escapeHtml(p.environment || 'production')}</div>
+            <div class="drawer-key">Content Capture Policy:</div><div class="drawer-val">${p.capture_content_allowed ? 'Opt-in allowed (sanitized)' : 'Metadata-only (disabled)'}</div>
+            <div class="drawer-key">Retention Policy:</div><div class="drawer-val">${p.retention_days ? p.retention_days + ' days' : 'Unlimited / Default'}</div>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center; border-top: 1px solid var(--border); padding-top: 12px;">
+            <input id="projPolicyRetDays" class="input" type="number" min="0" value="${p.retention_days ?? ''}" placeholder="Retention days" style="width: 140px;" />
+            <label style="font-size: 12px;"><input type="checkbox" id="projPolicyCapture" ${p.capture_content_allowed ? 'checked' : ''} /> Allow content capture</label>
+            <button class="btn btn-sm btn-primary" onclick="updateCloudProjectPolicy()">Save Policy</button>
+            <button class="btn btn-sm" onclick="enforceCloudRetention()">Enforce Retention Now</button>
+          </div>`;
+
+        const listRes = await fetch('/api/v1/projects', { headers: cloudHeaders() });
+        if (listRes.ok && listCard && listBox) {
+          const lData = await listRes.json();
+          const projs = lData.projects || [];
+          listCard.classList.remove('hidden');
+          listBox.innerHTML = projs.length ? `
+            <table>
+              <thead><tr><th>Name</th><th>Project ID</th><th>Environment</th><th>Retention</th><th>Content Capture</th></tr></thead>
+              <tbody>${projs.map(item => `
+                <tr>
+                  <td><strong>${escapeHtml(item.name)}</strong></td>
+                  <td class="mono-cell">${escapeHtml(item.project_id)}</td>
+                  <td>${escapeHtml(item.environment || 'production')}</td>
+                  <td>${item.retention_days ? item.retention_days + 'd' : 'Unlimited'}</td>
+                  <td>${item.capture_content_allowed ? 'Opt-in' : 'Metadata-only'}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>` : '<div class="empty-state">No projects found in tenant.</div>';
+        }
+      } catch (err) {
+        box.innerHTML = '<div class="empty-state">Failed to fetch project details.</div>';
+      }
+    }
+
+    async function updateCloudProjectPolicy() {
+      const rawDays = document.getElementById('projPolicyRetDays')?.value;
+      const cap = Boolean(document.getElementById('projPolicyCapture')?.checked);
+      const body = { capture_content_allowed: cap };
+      body.retention_days = rawDays !== '' && rawDays !== undefined ? Number(rawDays) : null;
+      const res = await fetch('/api/v1/projects/me', { method: 'PATCH', headers: cloudHeaders(), body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || 'Failed to update policy');
+      fetchCloudProjects();
+    }
+
+    async function enforceCloudRetention() {
+      const res = await fetch('/api/v1/retention/enforce', { method: 'POST', headers: cloudHeaders(), body: '{}' });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || 'Retention enforcement failed');
+      alert(`Retention status: ${data.status} (${data.deleted_events} events removed)`);
+      refreshCurrentPage(true);
+    }
+
+    async function fetchCloudEvents() {
+      const tbody = document.getElementById('cloudEventsBody');
+      if (!tbody) return;
+      if (!state.cloudApiKey) {
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Enter a Cloud API Key in the sidebar to query tenant events.</td></tr>';
+        return;
+      }
+      const params = new URLSearchParams({
+        limit: String(state.cloudEventLimit),
+        offset: String(state.cloudEventPage * state.cloudEventLimit),
+        time_range: state.timeRange,
+      });
+      const q = (document.getElementById('cloudEventSearch')?.value || '').trim();
+      const src = document.getElementById('cloudEventSourceFilter')?.value || '';
+      const st = document.getElementById('cloudEventStatusFilter')?.value || '';
+      if (q) params.set('search', q);
+      if (src) params.set('integration_source', src);
+      if (st) params.set('request_status', st);
+      try {
+        const res = await fetch(`/api/v1/events?${params.toString()}`, { headers: cloudHeaders() });
+        if (!res.ok) {
+          tbody.innerHTML = `<tr><td colspan="8" class="empty-state">Error ${res.status} loading cloud events.</td></tr>`;
+          return;
+        }
+        const data = await res.json();
+        document.getElementById('cloudEventsCountLabel').textContent = `${data.total} total events`;
+        document.getElementById('cloudEventPageInfo').textContent = `Page ${state.cloudEventPage + 1}`;
+        const rows = data.events || [];
+        if (!rows.length) {
+          tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No events recorded for this tenant yet. Send events via SDK or Proxy to begin observing workloads.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = rows.map(e => `
+          <tr>
+            <td>${formatTimestamp(e.timestamp)}</td>
+            <td class="mono-cell">${escapeHtml((e.event_id || '').slice(0, 14))}</td>
+            <td><span class="kpi-badge badge-gray">${escapeHtml(e.integration_source || 'sdk')}</span></td>
+            <td><strong>${escapeHtml(e.provider)}</strong> / ${escapeHtml(e.model)}</td>
+            <td><span class="kpi-badge ${e.request_status === 'success' ? 'badge-green' : 'badge-amber'}">${escapeHtml(e.request_status)}</span></td>
+            <td>${e.total_tokens !== null && e.total_tokens !== undefined ? `${e.input_tokens ?? '-'} / ${e.output_tokens ?? '-'}` : 'Unavailable'}</td>
+            <td>${e.total_cost !== null && e.total_cost !== undefined ? '$' + Number(e.total_cost).toFixed(5) : 'Unavailable'}</td>
+            <td>${e.latency_ms !== null && e.latency_ms !== undefined ? Number(e.latency_ms).toFixed(1) + ' ms' : '-'}</td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Failed to fetch cloud events.</td></tr>';
+      }
+    }
+
+    async function fetchCloudDetections() {
+      const box = document.getElementById('cloudDetectionsContainer');
+      if (!box) return;
+      if (!state.cloudApiKey) {
+        box.innerHTML = '<div class="empty-state">Enter a Cloud API Key in the sidebar to view duplicate, similarity, and context detections.</div>';
+        return;
+      }
+      const dtype = document.getElementById('cloudDetectionTypeFilter')?.value || '';
+      const params = new URLSearchParams({ time_range: state.timeRange });
+      if (dtype) params.set('detection_type', dtype);
+      const url = `/api/v1/detections?${params.toString()}`;
+      try {
+        const res = await fetch(url, { headers: cloudHeaders() });
+        if (!res.ok) {
+          box.innerHTML = `<div class="empty-state">Error ${res.status} loading detections.</div>`;
+          return;
+        }
+        const data = await res.json();
+        const items = data.detections || [];
+        if (!items.length) {
+          box.innerHTML = '<div class="card"><div class="card-body empty-state">No detections found yet. As duplicate or inefficient patterns emerge, opportunities will appear here.</div></div>';
+          return;
+        }
+        box.innerHTML = items.map(d => `
+          <div class="card" style="margin-bottom: 12px;">
+            <div class="card-header">
+              <div class="card-title">${escapeHtml(d.title)}</div>
+              <div>
+                <span class="kpi-badge badge-blue">${escapeHtml(d.detection_type)}</span>
+                <span class="kpi-badge ${d.severity === 'high' ? 'badge-amber' : 'badge-gray'}">${escapeHtml(d.severity)}</span>
+              </div>
+            </div>
+            <div class="card-body" style="font-size: 13px; color: var(--text-secondary);">
+              <p style="margin-bottom: 6px;">${escapeHtml(d.description)}</p>
+              <div style="display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px;">
+                <span>Occurrences: <strong>${d.occurrence_count}</strong></span>
+                <span>Repeated Tokens (est.): <strong>${d.repeated_tokens !== null && d.repeated_tokens !== undefined ? d.repeated_tokens : 'N/A'}</strong></span>
+                <span>Est. Cost Impact: <strong>${d.estimated_cost_impact !== null && d.estimated_cost_impact !== undefined ? '$' + Number(d.estimated_cost_impact).toFixed(5) : 'Unconfigured'}</strong></span>
+                <span>Similarity Score: <strong>${d.similarity_score !== null && d.similarity_score !== undefined ? d.similarity_score : '-'}</strong></span>
+              </div>
+            </div>
+          </div>
+        `).join('');
+      } catch (err) {
+        box.innerHTML = '<div class="empty-state">Failed to fetch detections.</div>';
+      }
+    }
+
+    async function fetchCloudApiKeys() {
+      const tbody = document.getElementById('cloudKeysBody');
+      const abody = document.getElementById('cloudAuditBody');
+      if (!tbody) return;
+      if (!state.cloudApiKey) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Enter an Admin Cloud API Key in the sidebar to manage keys.</td></tr>';
+        return;
+      }
+      try {
+        const res = await fetch('/api/v1/projects/keys', { headers: cloudHeaders() });
+        if (!res.ok) {
+          tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Access denied or error (${res.status}). Admin scope required to manage keys.</td></tr>`;
+          return;
+        }
+        const data = await res.json();
+        const keys = data.keys || [];
+        tbody.innerHTML = keys.length ? keys.map(k => `
+          <tr>
+            <td><strong>${escapeHtml(k.name)}</strong></td>
+            <td class="mono-cell">${escapeHtml(k.key_prefix)}...</td>
+            <td>${escapeHtml((k.scopes || []).join(', '))}</td>
+            <td><span class="kpi-badge ${k.active ? 'badge-green' : 'badge-gray'}">${k.revoked ? 'Revoked' : (k.expired ? 'Expired' : 'Active')}</span></td>
+            <td>${k.expires_at ? formatTimestamp(k.expires_at) : 'Never'}</td>
+            <td>${k.last_used_at ? formatTimestamp(k.last_used_at) : 'Never'}</td>
+            <td>
+              ${k.active ? `<button class="btn btn-sm" onclick="rotateCloudKey('${escapeHtml(k.key_id)}')">Rotate</button> <button class="btn btn-sm" style="color: var(--rose);" onclick="revokeCloudKey('${escapeHtml(k.key_id)}')">Revoke</button>` : '-'}
+            </td>
+          </tr>
+        `).join('') : '<tr><td colspan="7" class="empty-state">No keys found.</td></tr>';
+
+        const aRes = await fetch('/api/v1/audit-logs?limit=20', { headers: cloudHeaders() });
+        if (aRes.ok && abody) {
+          const aData = await aRes.json();
+          const logs = aData.audit_logs || [];
+          abody.innerHTML = logs.length ? logs.map(l => `
+            <tr>
+              <td>${formatTimestamp(l.created_at)}</td>
+              <td><strong>${escapeHtml(l.action)}</strong></td>
+              <td>${escapeHtml(l.resource_type)} (${escapeHtml((l.resource_id || '').slice(0, 14))})</td>
+              <td class="mono-cell">${escapeHtml((l.actor_key_id || '').slice(0, 14))}</td>
+              <td class="mono-cell">${escapeHtml(l.request_id || '-')}</td>
+            </tr>
+          `).join('') : '<tr><td colspan="5" class="empty-state">No audit logs recorded.</td></tr>';
+        }
+      } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Failed to fetch API keys.</td></tr>';
+      }
+    }
+
+    async function createCloudApiKey() {
+      if (!state.cloudApiKey) return alert('Connect an Admin Cloud API Key first.');
+      const name = (document.getElementById('newKeyNameInput')?.value || '').trim() || 'sdk-key';
+      const scopes = [];
+      if (document.getElementById('scopeIngest')?.checked) scopes.push('ingest');
+      if (document.getElementById('scopeDashboard')?.checked) scopes.push('dashboard');
+      if (document.getElementById('scopeAdmin')?.checked) scopes.push('admin');
+      if (!scopes.length) return alert('Select at least one scope.');
+      const expRaw = document.getElementById('newKeyExpiryInput')?.value;
+      const body = { name, scopes };
+      if (expRaw && Number(expRaw) > 0) body.expires_in_days = Number(expRaw);
+      const res = await fetch('/api/v1/projects/keys', { method: 'POST', headers: cloudHeaders(), body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || 'Failed to create key');
+      document.getElementById('newApiKeyValue').textContent = data.api_key;
+      document.getElementById('newApiKeyBanner').classList.remove('hidden');
+      fetchCloudApiKeys();
+    }
+
+    async function rotateCloudKey(keyId) {
+      if (!confirm('Rotate this API key? The previous key will be revoked immediately.')) return;
+      const res = await fetch(`/api/v1/projects/keys/${encodeURIComponent(keyId)}/rotate`, { method: 'POST', headers: cloudHeaders(), body: '{}' });
+      const data = await res.json();
+      if (!res.ok) return alert(data.detail || 'Rotation failed');
+      document.getElementById('newApiKeyValue').textContent = data.api_key;
+      document.getElementById('newApiKeyBanner').classList.remove('hidden');
+      fetchCloudApiKeys();
+    }
+
+    async function revokeCloudKey(keyId) {
+      if (!confirm('Revoke this API key permanently?')) return;
+      const res = await fetch(`/api/v1/projects/keys/${encodeURIComponent(keyId)}`, { method: 'DELETE', headers: cloudHeaders() });
+      if (!res.ok) return alert('Revocation failed');
+      fetchCloudApiKeys();
+    }
+
     // Initialize application on load
     window.addEventListener('DOMContentLoaded', async () => {
+      const inp = document.getElementById('sidebarApiKeyInput');
+      if (inp && state.cloudApiKey) {
+        inp.value = state.cloudApiKey;
+      }
+      syncCloudModeUI();
       await fetchProjectsList();
       navigate('overview');
       updateLastUpdatedTimestamp();

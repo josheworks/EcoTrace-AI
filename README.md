@@ -180,21 +180,43 @@ Register custom adapters with `eco.register_provider(custom_adapter)`. Provider-
 
 ---
 
-## Storage Configuration
+## Storage & Cloud Mode Configuration
 
 - **In-memory (default):** `EcoTrace(storage="memory")`
-- **SQLite (tested persistent backend):** `EcoTrace(storage="sqlite", storage_path="ecotrace.db")` (WAL mode + automatic idempotent schema migrations).
-- **PostgreSQL (experimental / driver-optional):** `PostgresStorage` adapter is provided in `ecotrace.storage.postgres`, though SQLite is the currently tested production persistence backend in this repository.
+- **SQLite (local persistent backend):** `EcoTrace(storage="sqlite", storage_path="ecotrace.db")` (WAL mode + ordered migrations).
+- **EcoTrace Cloud Mode:** Configure `api_key="et_live_..."` and `endpoint="https://api.example.com"` (or `ECOTRACE_API_KEY` + `ECOTRACE_ENDPOINT`) for non-blocking batched ingestion with bounded buffering and exponential-backoff retries.
+- **PostgreSQL (production multi-tenant server):** `ECOTRACE_STORAGE_BACKEND=postgres` with `ECOTRACE_DATABASE_URL` (`psycopg` driver via `ecotrace-ai[postgres]`).
+
+```python
+from ecotrace import EcoTrace, EcoTraceConfig
+
+# Configure Cloud mode (buffered async batch export, non-blocking)
+cloud_cfg = EcoTraceConfig(
+    api_key="et_live_example_1234567890",
+    endpoint="https://api.example.com",
+    environment="production",
+    batch_size=20,
+    max_buffer_size=1000,
+    timeout_seconds=5.0,
+    max_retries=3,
+)
+tracker = EcoTrace(config=cloud_cfg)
+tracker.close()
+```
 
 ---
 
-## Dashboard Startup
+## Dashboard & Cloud Server Startup
 
 ```bash
+# Local self-hosted dashboard
 ecotrace dashboard --host 127.0.0.1 --port 8000 --db ecotrace.db
+
+# Production Cloud API + Dashboard server (multi-worker ASGI)
+ecotrace serve --host 0.0.0.0 --port 8000 --workers 2
 ```
 
-Open `http://127.0.0.1:8000/ecotrace/`. Seed sample events with `--seed`.
+Open `http://127.0.0.1:8000/ecotrace/`. Seed local demo events with `--seed`.
 
 ---
 
@@ -208,7 +230,7 @@ export ECOTRACE_CORS_ORIGINS="http://localhost:8000"
 docker compose up -d --build
 ```
 
-Authenticated Platform API (`/api/v1/*`) uses `Authorization: Bearer eco_...` or `X-API-Key: eco_...` headers with strict project isolation and hashed key storage.
+Authenticated Cloud Platform API (`/api/v1/*`) uses `Authorization: Bearer et_live_...` or `X-API-Key: et_live_...` headers (`eco_*` also supported) with strict tenant/project isolation, SHA-256 key hashing, key rotation/expiration, and separate `ingest` vs `dashboard` scopes.
 
 ---
 

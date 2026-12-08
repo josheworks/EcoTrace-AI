@@ -1,18 +1,30 @@
-"""Authenticated, project-isolated Platform API router (Milestone M6)."""
+"""Authenticated, tenant-isolated Cloud Ingestion & Platform API router (/api/v1)."""
 
 from __future__ import annotations
 
+import asyncio
 import hmac
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 
 from ecotrace.analysis.workload import AnalyticsFilter, WorkloadAnalyticsEngine
+from ecotrace.events.validation import check_tenant_payload_mismatch
+from ecotrace.exceptions import ValidationError
 from ecotrace.impact.cost import CostCalculator
 from ecotrace.optimization.advisor import OptimizationAdvisor
-from ecotrace.platform.models import APIKeyRecord
-from ecotrace.platform.store import PlatformStore
+from ecotrace.platform.analytics import CloudAnalyticsEngine, VALID_TIME_RANGES
+from ecotrace.platform.event_store import CloudTelemetryRepository, to_utc_datetime
+from ecotrace.platform.models import APIKeyRecord, Project
+from ecotrace.platform.pipeline import EventProcessingPipeline
+from ecotrace.platform.security import build_error_payload
+from ecotrace.platform.store import (
+    ACCEPTED_KEY_PREFIXES,
+    ALLOWED_SCOPES,
+    PlatformStore,
+)
 from ecotrace.platform.usage import PersistentUsageLedger
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.models import (
@@ -35,11 +47,123 @@ def _extract_bearer_token(
     return None
 
 
-def _parse_iso_dt(value: Optional[str]) -> datetime:
+def _parse_iso_dt(value: Optional[str], *, strict: bool = False) -> datetime:
     if not value:
         return datetime.now(timezone.utc)
-    dt = datetime.fromisoformat(value)
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        if strict:
+            raise HTTPException(status_code=422, detail=f"Invalid ISO datetime: {value!r}") from exc
+        raise
+    return to_utc_datetime(dt)
+
+
+def _parse_optional_dt(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    return _parse_iso_dt(value, strict=True)
+
+
+def _validate_time_range(time_range: str) -> str:
+    if time_range not in VALID_TIME_RANGES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported time_range {time_range!r}; expected one of {VALID_TIME_RANGES}",
+        )
+    return time_range
+
+
+def _parse_and_validate_window(
+    time_range: str,
+    start_time: Optional[str],
+    end_time: Optional[str],
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    _validate_time_range(time_range)
+    st = _parse_optional_dt(start_time)
+    et = _parse_optional_dt(end_time)
+    if st is not None and et is not None and et < st:
+        raise HTTPException(
+            status_code=422,
+            detail="end_time must be on or after start_time",
+        )
+    return st, et
+
+
+def _resolve_time_window(
+    time_range: str,
+    start_time: Optional[str],
+    end_time: Optional[str],
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    st, et = _parse_and_validate_window(time_range, start_time, end_time)
+    if st is None and time_range in ("1h", "24h", "7d", "30d"):
+        deltas = {
+            "1h": timedelta(hours=1),
+            "24h": timedelta(hours=24),
+            "7d": timedelta(days=7),
+            "30d": timedelta(days=30),
+        }
+        st = datetime.now(timezone.utc) - deltas[time_range]
+    return st, et
+
+
+def _validate_key_prefix(payload: Dict[str, Any], default: str) -> str:
+    if "key_prefix" not in payload or payload["key_prefix"] is None:
+        return default
+    raw = payload["key_prefix"]
+    if not isinstance(raw, str) or raw not in ACCEPTED_KEY_PREFIXES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported key_prefix; expected one of {ACCEPTED_KEY_PREFIXES}",
+        )
+    return raw
+
+
+def _validate_scopes(
+    payload: Dict[str, Any], default: Sequence[str]
+) -> List[str]:
+    if "scopes" not in payload or payload["scopes"] is None:
+        return list(default)
+    raw = payload["scopes"]
+    if not isinstance(raw, list) or len(raw) == 0:
+        raise HTTPException(status_code=422, detail="scopes must be a non-empty list")
+    cleaned: List[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise HTTPException(status_code=422, detail="Each scope must be a non-empty string")
+        s = item.strip().lower()
+        if s not in ALLOWED_SCOPES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported scope {item!r}; allowed: {sorted(ALLOWED_SCOPES)}",
+            )
+        if s not in cleaned:
+            cleaned.append(s)
+    return cleaned
+
+
+def _validate_positive_expiry(
+    payload: Dict[str, Any], *, reject_explicit_null: bool = False
+) -> Optional[int]:
+    if "expires_in_days" not in payload:
+        return None
+    val = payload["expires_in_days"]
+    if val is None:
+        if reject_explicit_null:
+            raise HTTPException(
+                status_code=422,
+                detail="expires_in_days must be a positive integer when provided",
+            )
+        return None
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="expires_in_days must be a positive integer",
+        )
+    return val
 
 
 def create_platform_router(
@@ -50,10 +174,21 @@ def create_platform_router(
     admin_token: Optional[str] = None,
     allow_open_registration: bool = False,
     usage_ledger: Optional[PersistentUsageLedger] = None,
+    pipeline: Optional[EventProcessingPipeline] = None,
+    analytics_engine: Optional[CloudAnalyticsEngine] = None,
+    max_batch_size: int = 100,
+    ingestion_timeout_seconds: float = 10.0,
 ) -> APIRouter:
-    """Create the `/api/v1` FastAPI router with strict project-level authorization."""
+    """Create the `/api/v1` FastAPI router with strict tenant & project isolation."""
     router = APIRouter()
     effective_admin_token = admin_token if admin_token else None
+    repo = CloudTelemetryRepository(platform_store.db)
+    eff_pipeline = pipeline or EventProcessingPipeline(
+        platform_store.db, cost_calculator=cost_calculator
+    )
+    eff_analytics = analytics_engine or CloudAnalyticsEngine(
+        platform_store.db, cost_calculator=cost_calculator
+    )
 
     def _authenticate(
         required_scope: str,
@@ -67,7 +202,7 @@ def create_platform_router(
                 raise HTTPException(status_code=401, detail="Missing API key")
             record = platform_store.verify_api_key(raw)
             if record is None:
-                raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+                raise HTTPException(status_code=401, detail="Invalid, expired, or revoked API key")
             if not record.has_scope(required_scope):
                 raise HTTPException(
                     status_code=403,
@@ -92,22 +227,115 @@ def create_platform_router(
         ):
             raise HTTPException(status_code=403, detail="Invalid admin token")
 
-    # --- Project Registration & Key Management ---
+    def _resolve_project(auth: APIKeyRecord) -> Project:
+        proj = platform_store.get_project(auth.project_id, tenant_id=auth.tenant_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Authenticated project not found")
+        return proj
 
-    @router.post("/projects")
-    async def register_project(
+    def _enforce_project_scope(auth: APIKeyRecord, requested_project_id: Optional[str]) -> str:
+        if requested_project_id and requested_project_id != auth.project_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Cross-project access denied for project-scoped API key",
+            )
+        return auth.project_id
+
+    # --- Health ---
+
+    @router.get("/health")
+    async def api_health() -> JSONResponse:
+        """Cloud API health check verifying database connectivity."""
+        db_ok = platform_store.db.ping()
+        status = "healthy" if db_ok else "degraded"
+        code = 200 if db_ok else 503
+        return JSONResponse(
+            status_code=code,
+            content={
+                "status": status,
+                "database": "ok" if db_ok else "unavailable",
+                "dialect": platform_store.db.dialect,
+                "version": "0.1.2",
+            },
+        )
+
+    # --- Organization, Project Registration & Key Management ---
+
+    @router.post("/organizations")
+    async def create_organization(
+        request: Request,
         payload: Dict[str, Any] = Body(...),
         _: None = Depends(_require_admin_registration),
     ) -> Dict[str, Any]:
-        """Register a new project and issue its initial admin API key."""
+        """Create an Organization (tenant) with an initial project and `et_live_` admin key."""
+        name = str(payload.get("name", "")).strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="Organization name is required")
+        org = platform_store.create_organization(
+            name=name,
+            slug=payload.get("slug"),
+            metadata=payload.get("metadata") or {},
+        )
+        proj_name = str(payload.get("project_name", "Default Project")).strip() or "Default Project"
+        proj = platform_store.create_project(
+            name=proj_name,
+            tenant_id=org.org_id,
+            environment=str(payload.get("environment", "production")),
+            capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+        )
+        raw_key, key_rec = platform_store.issue_api_key(
+            proj.project_id,
+            name="default-admin",
+            scopes=("ingest", "dashboard", "read", "write", "admin"),
+            key_prefix="et_live_",
+        )
+        platform_store.record_audit_log(
+            tenant_id=org.org_id,
+            project_id=proj.project_id,
+            actor_key_id=key_rec.key_id,
+            action="organization.created",
+            resource_type="organization",
+            resource_id=org.org_id,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        platform_store.record_audit_log(
+            tenant_id=org.org_id,
+            project_id=proj.project_id,
+            actor_key_id=key_rec.key_id,
+            action="project.created",
+            resource_type="project",
+            resource_id=proj.project_id,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        return {
+            "organization": org.to_dict(),
+            "project": proj.to_dict(),
+            "api_key": raw_key,
+            "key_record": key_rec.to_public_dict(),
+        }
+
+    @router.post("/projects")
+    async def register_project(
+        request: Request,
+        payload: Dict[str, Any] = Body(...),
+        _: None = Depends(_require_admin_registration),
+    ) -> Dict[str, Any]:
+        """Register a new project and issue its initial API key."""
         name = str(payload.get("name", "")).strip()
         if not name:
             raise HTTPException(status_code=422, detail="Project name is required")
 
+        scopes = _validate_scopes(
+            payload, ("ingest", "dashboard", "read", "write", "admin")
+        )
+        key_prefix = _validate_key_prefix(payload, "eco_")
+
         project = platform_store.create_project(
             name=name,
+            tenant_id=payload.get("tenant_id") or payload.get("org_id"),
             slug=payload.get("slug"),
             owner_id=payload.get("owner_id"),
+            environment=str(payload.get("environment", "production")),
             retention_days=payload.get("retention_days"),
             capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
             metadata=redact_secrets(payload.get("metadata") or {}),
@@ -115,7 +343,17 @@ def create_platform_router(
         raw_key, key_rec = platform_store.issue_api_key(
             project.project_id,
             name=str(payload.get("key_name", "default")),
-            scopes=("read", "write", "admin"),
+            scopes=scopes,
+            key_prefix=key_prefix,
+        )
+        platform_store.record_audit_log(
+            tenant_id=project.tenant_id,
+            project_id=project.project_id,
+            actor_key_id=key_rec.key_id,
+            action="project.created",
+            resource_type="project",
+            resource_id=project.project_id,
+            request_id=getattr(request.state, "request_id", None),
         )
         return {
             "project": project.to_dict(),
@@ -123,52 +361,589 @@ def create_platform_router(
             "key_record": key_rec.to_public_dict(),
         }
 
+    @router.get("/projects")
+    async def list_tenant_projects(
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+    ) -> Dict[str, Any]:
+        """List projects belonging strictly to the authenticated tenant."""
+        projects = platform_store.list_projects(tenant_id=auth.tenant_id)
+        return {
+            "tenant_id": auth.tenant_id,
+            "projects": [p.to_dict() for p in projects if p.project_id == auth.project_id or auth.has_scope("admin")],
+        }
+
     @router.get("/projects/me")
     async def get_my_project(
-        auth: APIKeyRecord = Depends(_authenticate("read")),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
-        project = platform_store.get_project(auth.project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found")
-        return {"project": project.to_dict()}
+        project = _resolve_project(auth)
+        org = platform_store.get_organization(auth.tenant_id)
+        return {
+            "project": project.to_dict(),
+            "organization": org.to_dict() if org else None,
+        }
+
+    @router.patch("/projects/me")
+    async def update_my_project_policy(
+        request: Request,
+        payload: Dict[str, Any] = Body(...),
+        auth: APIKeyRecord = Depends(_authenticate("admin")),
+    ) -> Dict[str, Any]:
+        """Update current project's retention, content-capture, or environment policy."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+
+        kwargs: Dict[str, Any] = {}
+        if "retention_days" in payload:
+            r_days = payload["retention_days"]
+            if r_days is not None and (isinstance(r_days, bool) or not isinstance(r_days, int) or r_days < 0):
+                raise HTTPException(status_code=422, detail="retention_days must be a non-negative integer or null")
+            kwargs["retention_days"] = r_days
+        if "capture_content_allowed" in payload:
+            if not isinstance(payload["capture_content_allowed"], bool):
+                raise HTTPException(status_code=422, detail="capture_content_allowed must be a boolean")
+            kwargs["capture_content_allowed"] = payload["capture_content_allowed"]
+        if "environment" in payload:
+            env_val = payload["environment"]
+            if not isinstance(env_val, str) or not env_val.strip():
+                raise HTTPException(status_code=422, detail="environment must be a non-empty string")
+            kwargs["environment"] = env_val.strip()
+
+        updated = platform_store.update_project_policy(
+            auth.project_id, tenant_id=auth.tenant_id, **kwargs
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Authenticated project not found")
+
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=auth.project_id,
+            actor_key_id=auth.key_id,
+            action="project.policy_updated",
+            resource_type="project",
+            resource_id=auth.project_id,
+            request_id=getattr(request.state, "request_id", None),
+            details={k: v for k, v in kwargs.items()},
+        )
+        return {"project": updated.to_dict()}
+
+    @router.post("/organizations/projects")
+    async def create_org_project(
+        request: Request,
+        payload: Dict[str, Any] = Body(...),
+        auth: APIKeyRecord = Depends(_authenticate("admin")),
+    ) -> Dict[str, Any]:
+        """Create an additional project strictly within the authenticated organization."""
+        req_tenant = payload.get("tenant_id") or payload.get("org_id")
+        if req_tenant is not None and str(req_tenant).strip() != "" and str(req_tenant).strip() != auth.tenant_id:
+            raise HTTPException(status_code=403, detail="Cannot create a project in another organization")
+        name = str(payload.get("name", "")).strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="Project name is required")
+
+        ret_days = payload.get("retention_days")
+        if ret_days is not None and (isinstance(ret_days, bool) or not isinstance(ret_days, int) or ret_days < 0):
+            raise HTTPException(status_code=422, detail="retention_days must be a non-negative integer or null")
+
+        scopes = _validate_scopes(
+            payload, ("ingest", "dashboard", "read", "write", "admin")
+        )
+        key_prefix = _validate_key_prefix(payload, "et_live_")
+
+        project = platform_store.create_project(
+            name=name,
+            tenant_id=auth.tenant_id,
+            slug=payload.get("slug"),
+            owner_id=payload.get("owner_id"),
+            environment=str(payload.get("environment", "production")),
+            retention_days=ret_days,
+            capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+            metadata=redact_secrets(payload.get("metadata") or {}),
+        )
+        raw_key, key_rec = platform_store.issue_api_key(
+            project.project_id,
+            name=str(payload.get("key_name", "default")),
+            scopes=scopes,
+            key_prefix=key_prefix,
+        )
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=project.project_id,
+            actor_key_id=auth.key_id,
+            action="project.created",
+            resource_type="project",
+            resource_id=project.project_id,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        return {
+            "project": project.to_dict(),
+            "api_key": raw_key,
+            "key_record": key_rec.to_public_dict(),
+        }
+
+    @router.get("/organizations/users")
+    async def list_org_users(
+        auth: APIKeyRecord = Depends(_authenticate("admin")),
+    ) -> Dict[str, Any]:
+        """List users belonging to the authenticated organization."""
+        users = platform_store.list_users(auth.tenant_id)
+        return {
+            "tenant_id": auth.tenant_id,
+            "users": [u.to_dict() for u in users],
+        }
+
+    @router.post("/organizations/users")
+    async def create_org_user(
+        request: Request,
+        payload: Dict[str, Any] = Body(...),
+        auth: APIKeyRecord = Depends(_authenticate("admin")),
+    ) -> Dict[str, Any]:
+        """Create a user strictly within the authenticated organization."""
+        req_org = payload.get("org_id") or payload.get("tenant_id")
+        if req_org is not None and str(req_org).strip() != "" and str(req_org).strip() != auth.tenant_id:
+            raise HTTPException(status_code=403, detail="Cannot create a user in another organization")
+        email = str(payload.get("email", "")).strip().lower()
+        if not email or "@" not in email:
+            raise HTTPException(status_code=422, detail="Valid user email is required")
+        role = str(payload.get("role", "member")).strip().lower()
+        if role not in ("owner", "admin", "member", "viewer"):
+            raise HTTPException(status_code=422, detail="role must be one of owner, admin, member, viewer")
+        name = str(payload.get("name", "")).strip()
+        try:
+            user = platform_store.create_user(
+                auth.tenant_id, email=email, name=name, role=role
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail="User with this email already exists") from exc
+
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=auth.project_id,
+            actor_key_id=auth.key_id,
+            action="user.created",
+            resource_type="user",
+            resource_id=user.user_id,
+            request_id=getattr(request.state, "request_id", None),
+            details={"role": role},
+        )
+        return {"user": user.to_dict()}
 
     @router.get("/projects/keys")
     async def list_keys(
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
-        records = platform_store.list_api_keys(auth.project_id)
+        records = platform_store.list_api_keys(auth.project_id, tenant_id=auth.tenant_id)
         return {"keys": [k.to_public_dict() for k in records]}
 
     @router.post("/projects/keys")
     async def create_key(
+        request: Request,
         payload: Dict[str, Any] = Body(...),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
         name = str(payload.get("name", "token")).strip() or "token"
-        scopes = payload.get("scopes", ["read", "write"])
-        if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
-            raise HTTPException(status_code=422, detail="Invalid scopes list")
+        scopes = _validate_scopes(payload, ("ingest", "dashboard"))
+        expires_in_days = _validate_positive_expiry(payload, reject_explicit_null=False)
+        key_prefix = _validate_key_prefix(payload, "et_live_")
         raw_key, rec = platform_store.issue_api_key(
-            auth.project_id, name=name, scopes=scopes
+            auth.project_id,
+            name=name,
+            scopes=scopes,
+            key_prefix=key_prefix,
+            expires_in_days=expires_in_days,
+        )
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=auth.project_id,
+            actor_key_id=auth.key_id,
+            action="api_key.created",
+            resource_type="api_key",
+            resource_id=rec.key_id,
+            request_id=getattr(request.state, "request_id", None),
+            details={"name": name, "scopes": scopes},
         )
         return {"api_key": raw_key, "key_record": rec.to_public_dict()}
 
+    @router.post("/projects/keys/{key_id}/rotate")
+    async def rotate_key(
+        request: Request,
+        key_id: str,
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+        auth: APIKeyRecord = Depends(_authenticate("admin")),
+    ) -> Dict[str, Any]:
+        if payload is not None and not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        body = payload or {}
+        revoke_old = bool(body.get("revoke_old", True))
+        expires_in_days = _validate_positive_expiry(body, reject_explicit_null=True)
+        key_prefix = _validate_key_prefix(body, "et_live_")
+        rotated = platform_store.rotate_api_key(
+            key_id,
+            project_id=auth.project_id,
+            tenant_id=auth.tenant_id,
+            revoke_old=revoke_old,
+            expires_in_days=expires_in_days,
+            key_prefix=key_prefix,
+        )
+        if rotated is None:
+            raise HTTPException(status_code=404, detail="Active API key not found in this project")
+        raw_new, rec_new = rotated
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=auth.project_id,
+            actor_key_id=auth.key_id,
+            action="api_key.rotated",
+            resource_type="api_key",
+            resource_id=rec_new.key_id,
+            request_id=getattr(request.state, "request_id", None),
+            details={"rotated_from_key_id": key_id, "revoke_old": revoke_old},
+        )
+        return {"api_key": raw_new, "key_record": rec_new.to_public_dict()}
+
     @router.delete("/projects/keys/{key_id}")
     async def revoke_key(
+        request: Request,
         key_id: str,
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
-        revoked = platform_store.revoke_api_key(key_id, project_id=auth.project_id)
+        revoked = platform_store.revoke_api_key(
+            key_id, project_id=auth.project_id, tenant_id=auth.tenant_id
+        )
         if not revoked:
             raise HTTPException(status_code=404, detail="API key not found in this project")
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=auth.project_id,
+            actor_key_id=auth.key_id,
+            action="api_key.revoked",
+            resource_type="api_key",
+            resource_id=key_id,
+            request_id=getattr(request.state, "request_id", None),
+        )
         return {"status": "revoked", "key_id": key_id}
 
-    # --- Project-Scoped Telemetry Ingestion & Retrieval ---
+    @router.get("/audit-logs")
+    async def get_audit_logs(
+        project_id: Optional[str] = Query(None),
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+        auth: APIKeyRecord = Depends(_authenticate("admin")),
+    ) -> Dict[str, Any]:
+        if project_id is not None:
+            proj = platform_store.get_project(project_id, tenant_id=auth.tenant_id)
+            if proj is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cross-tenant project audit access denied",
+                )
+        logs = platform_store.list_audit_logs(
+            auth.tenant_id, project_id=project_id, limit=limit, offset=offset
+        )
+        return {
+            "tenant_id": auth.tenant_id,
+            "project_id": project_id,
+            "audit_logs": [l.to_dict() for l in logs],
+        }
+
+    # --- Cloud Unified Event Ingestion (SDK & Proxy) ---
+
+    @router.post("/ingest/events")
+    async def ingest_event(
+        request: Request,
+        payload: Dict[str, Any] = Body(...),
+        auth: APIKeyRecord = Depends(_authenticate("ingest")),
+    ) -> Dict[str, Any]:
+        """Validate, normalize, redact, and idempotently ingest a single UnifiedEvent."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+
+        mismatch = check_tenant_payload_mismatch(
+            payload, auth_tenant_id=auth.tenant_id, auth_project_id=auth.project_id
+        )
+        if mismatch is not None:
+            raise HTTPException(status_code=403, detail=mismatch[1])
+
+        project = _resolve_project(auth)
+
+        def _run() -> Any:
+            return eff_pipeline.process_raw_event(payload, project=project)
+
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(_run), timeout=ingestion_timeout_seconds
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=408, detail="Event ingestion timed out") from exc
+
+        return {
+            "status": "duplicate_ignored" if res.duplicate_replay else "ingested",
+            "event_id": res.event_id,
+            "duplicate_replay": res.duplicate_replay,
+            "tenant_id": res.tenant_id,
+            "project_id": res.project_id,
+            "detections_triggered": res.detections_triggered,
+            "request_id": getattr(request.state, "request_id", None),
+            "trace_id": getattr(request.state, "trace_id", None),
+        }
+
+    @router.post("/ingest/batch")
+    async def ingest_batch(
+        request: Request,
+        payload: Dict[str, Any] = Body(...),
+        auth: APIKeyRecord = Depends(_authenticate("ingest")),
+    ) -> JSONResponse:
+        """Ingest a batch of UnifiedEvents with per-item validation and idempotency."""
+        req_id = getattr(request.state, "request_id", None)
+        trace_id = getattr(request.state, "trace_id", None)
+        events_in = payload.get("events") if isinstance(payload, dict) else None
+        if not isinstance(events_in, list) or len(events_in) == 0:
+            raise HTTPException(status_code=422, detail="'events' must be a non-empty list")
+        if len(events_in) > max_batch_size:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Batch size {len(events_in)} exceeds max_batch_size of {max_batch_size}",
+            )
+
+        project = _resolve_project(auth)
+
+        def _process_batch() -> Dict[str, Any]:
+            accepted = 0
+            duplicates = 0
+            errors: List[Dict[str, Any]] = []
+            results: List[Dict[str, Any]] = []
+
+            for idx, item in enumerate(events_in):
+                if not isinstance(item, dict):
+                    errors.append({"index": idx, "code": "validation_error", "message": "Item must be an object"})
+                    continue
+                mismatch = check_tenant_payload_mismatch(
+                    item, auth_tenant_id=auth.tenant_id, auth_project_id=auth.project_id
+                )
+                if mismatch is not None:
+                    errors.append({"index": idx, "code": "forbidden", "message": mismatch[1]})
+                    continue
+                try:
+                    res = eff_pipeline.process_raw_event(item, project=project)
+                    if res.duplicate_replay:
+                        duplicates += 1
+                    else:
+                        accepted += 1
+                    results.append(
+                        {
+                            "index": idx,
+                            "event_id": res.event_id,
+                            "status": "duplicate_ignored" if res.duplicate_replay else "ingested",
+                            "duplicate_replay": res.duplicate_replay,
+                        }
+                    )
+                except ValidationError as exc:
+                    errors.append({"index": idx, "code": "validation_error", "message": str(exc)})
+
+            return {
+                "tenant_id": auth.tenant_id,
+                "project_id": auth.project_id,
+                "total_received": len(events_in),
+                "accepted_count": accepted,
+                "duplicate_count": duplicates,
+                "rejected_count": len(errors),
+                "results": results,
+                "errors": errors,
+                "request_id": req_id,
+                "trace_id": trace_id,
+            }
+
+        try:
+            summary = await asyncio.wait_for(
+                asyncio.to_thread(_process_batch), timeout=ingestion_timeout_seconds
+            )
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=408, detail="Batch ingestion timed out") from exc
+
+        if summary["accepted_count"] == 0 and summary["duplicate_count"] == 0 and summary["rejected_count"] > 0:
+            if any(e["code"] == "forbidden" for e in summary["errors"]):
+                return JSONResponse(status_code=403, content=summary)
+            return JSONResponse(
+                status_code=422,
+                content={
+                    **summary,
+                    **build_error_payload(
+                        code="batch_validation_failed",
+                        message="All events in batch failed validation",
+                        request_id=req_id,
+                        trace_id=trace_id,
+                        details=summary["errors"],
+                    ),
+                },
+            )
+        status_code = 207 if summary["rejected_count"] > 0 else 200
+        return JSONResponse(status_code=status_code, content=summary)
+
+    # --- Cloud Query, Overview, Analytics, Detections & Savings ---
+
+    @router.get("/overview")
+    async def get_cloud_overview(
+        time_range: str = Query("all"),
+        start_time: Optional[str] = Query(None),
+        end_time: Optional[str] = Query(None),
+        project_id: Optional[str] = Query(None),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+    ) -> Dict[str, Any]:
+        scoped_proj = _enforce_project_scope(auth, project_id)
+        st, et = _parse_and_validate_window(time_range, start_time, end_time)
+        return eff_analytics.get_overview(
+            tenant_id=auth.tenant_id,
+            project_id=scoped_proj,
+            time_range=time_range,
+            start_time=st,
+            end_time=et,
+        )
+
+    @router.get("/events")
+    async def list_cloud_events(
+        provider: Optional[str] = Query(None),
+        model: Optional[str] = Query(None),
+        request_status: Optional[str] = Query(None),
+        integration_source: Optional[str] = Query(None),
+        environment: Optional[str] = Query(None),
+        search: Optional[str] = Query(None),
+        time_range: str = Query("all"),
+        start_time: Optional[str] = Query(None),
+        end_time: Optional[str] = Query(None),
+        project_id: Optional[str] = Query(None),
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+    ) -> Dict[str, Any]:
+        scoped_proj = _enforce_project_scope(auth, project_id)
+        st, et = _resolve_time_window(time_range, start_time, end_time)
+
+        events, total = repo.query_events(
+            tenant_id=auth.tenant_id,
+            project_id=scoped_proj,
+            provider=provider,
+            model=model,
+            request_status=request_status,
+            integration_source=integration_source,
+            environment=environment,
+            start_time=st,
+            end_time=et,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "tenant_id": auth.tenant_id,
+            "project_id": scoped_proj,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "events": [e.to_dict(include_content=True) for e in events],
+        }
+
+    @router.get("/detections")
+    async def list_cloud_detections(
+        detection_type: Optional[str] = Query(None),
+        status: Optional[str] = Query(None),
+        time_range: str = Query("all"),
+        start_time: Optional[str] = Query(None),
+        end_time: Optional[str] = Query(None),
+        project_id: Optional[str] = Query(None),
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+    ) -> Dict[str, Any]:
+        scoped_proj = _enforce_project_scope(auth, project_id)
+        st, et = _resolve_time_window(time_range, start_time, end_time)
+        items, total = repo.list_detections(
+            tenant_id=auth.tenant_id,
+            project_id=scoped_proj,
+            detection_type=detection_type,
+            status=status,
+            start_time=st,
+            end_time=et,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "tenant_id": auth.tenant_id,
+            "project_id": scoped_proj,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "note": "Detections identify optimization opportunities; actual savings require verified before-and-after measurement.",
+            "detections": items,
+        }
+
+    @router.get("/savings")
+    async def get_cloud_savings(
+        project_id: Optional[str] = Query(None),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+    ) -> Dict[str, Any]:
+        scoped_proj = _enforce_project_scope(auth, project_id)
+        return eff_analytics.get_savings(
+            tenant_id=auth.tenant_id,
+            project_id=scoped_proj,
+        )
+
+    @router.post("/savings/measure")
+    async def measure_cloud_savings(
+        request: Request,
+        payload: Dict[str, Any] = Body(...),
+        auth: APIKeyRecord = Depends(_authenticate("admin")),
+    ) -> Dict[str, Any]:
+        scoped_proj = _enforce_project_scope(auth, payload.get("project_id"))
+        title = str(payload.get("title", "")).strip()
+        category = str(payload.get("category", "duplicate_request_caching")).strip()
+        if not title:
+            raise HTTPException(status_code=422, detail="Optimization title is required")
+        b_start = _parse_optional_dt(payload.get("baseline_start"))
+        b_end = _parse_optional_dt(payload.get("baseline_end"))
+        o_start = _parse_optional_dt(payload.get("optimized_start"))
+        o_end = _parse_optional_dt(payload.get("optimized_end"))
+        if not all([b_start, b_end, o_start, o_end]):
+            raise HTTPException(
+                status_code=422,
+                detail="baseline_start, baseline_end, optimized_start, and optimized_end are required",
+            )
+        assert b_start and b_end and o_start and o_end
+        if b_end <= b_start:
+            raise HTTPException(
+                status_code=422, detail="baseline_end must be after baseline_start"
+            )
+        if o_end <= o_start:
+            raise HTTPException(
+                status_code=422, detail="optimized_end must be after optimized_start"
+            )
+        record = eff_analytics.measure_and_record_optimization(
+            tenant_id=auth.tenant_id,
+            project_id=scoped_proj,
+            title=title,
+            category=category,
+            baseline_start=b_start,
+            baseline_end=b_end,
+            optimized_start=o_start,
+            optimized_end=o_end,
+            notes=payload.get("notes"),
+        )
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=scoped_proj,
+            actor_key_id=auth.key_id,
+            action="optimization.measured",
+            resource_type="optimization_record",
+            resource_id=record["optimization_id"],
+            request_id=getattr(request.state, "request_id", None),
+        )
+        return {"optimization_record": record}
+
+    # --- Project-Scoped Legacy Trace Telemetry Ingestion & Retrieval (Preserved for M6/M10) ---
 
     @router.post("/telemetry/traces")
     async def ingest_trace(
         payload: Dict[str, Any] = Body(...),
-        auth: APIKeyRecord = Depends(_authenticate("write")),
+        auth: APIKeyRecord = Depends(_authenticate("ingest")),
     ) -> Dict[str, Any]:
         """Ingest a Trace payload strictly bound to the authenticated project."""
         requested_proj = payload.get("project")
@@ -250,7 +1025,7 @@ def create_platform_router(
         status: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
-        auth: APIKeyRecord = Depends(_authenticate("read")),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         traces = storage.get_traces(
             project=auth.project_id, status=status, limit=limit, offset=offset
@@ -264,7 +1039,7 @@ def create_platform_router(
     @router.get("/telemetry/traces/{trace_id}")
     async def get_project_trace(
         trace_id: str,
-        auth: APIKeyRecord = Depends(_authenticate("read")),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         trace = storage.get_trace(trace_id)
         if trace is None:
@@ -279,26 +1054,57 @@ def create_platform_router(
     async def get_project_analytics(
         time_range: str = Query("all"),
         interval: str = Query("hour"),
-        auth: APIKeyRecord = Depends(_authenticate("read")),
+        start_time: Optional[str] = Query(None),
+        end_time: Optional[str] = Query(None),
+        project_id: Optional[str] = Query(None),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
-        traces = storage.get_traces(project=auth.project_id, limit=5000)
+        scoped_proj = _enforce_project_scope(auth, project_id)
+        st, et = _parse_and_validate_window(time_range, start_time, end_time)
+        trace_count = 0
+        try:
+            trace_count = storage.count_traces(project=scoped_proj)
+        except Exception:
+            trace_count = 0
+        traces = (
+            storage.get_traces(project=scoped_proj, limit=5000)
+            if trace_count > 0
+            else []
+        )
         engine = WorkloadAnalyticsEngine(cost_calculator=cost_calculator)
         report = engine.analyze(
             traces,
-            AnalyticsFilter(project=auth.project_id, time_range=time_range, interval=interval),
+            AnalyticsFilter(
+                project=scoped_proj,
+                time_range=time_range,
+                interval=interval,
+                start_time=st,
+                end_time=et,
+            ),
         )
-        return {"project_id": auth.project_id, "analytics": report.to_dict()}
+        cloud = eff_analytics.get_analytics(
+            tenant_id=auth.tenant_id,
+            project_id=scoped_proj,
+            time_range=time_range,
+            start_time=st,
+            end_time=et,
+        )
+        return {
+            "tenant_id": auth.tenant_id,
+            "project_id": scoped_proj,
+            "analytics": report.to_dict(),
+            **cloud,
+        }
 
     @router.get("/usage")
     async def get_project_usage(
         time_range: str = Query("all"),
         start_time: Optional[str] = Query(None),
         end_time: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("read")),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         if usage_ledger is not None:
-            st = _parse_iso_dt(start_time) if start_time else None
-            et = _parse_iso_dt(end_time) if end_time else None
+            st, et = _parse_and_validate_window(time_range, start_time, end_time)
             ledger_usage = usage_ledger.get_project_usage(
                 auth.project_id, start_time=st, end_time=et
             )
@@ -336,7 +1142,7 @@ def create_platform_router(
     async def get_project_usage_audit(
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
-        auth: APIKeyRecord = Depends(_authenticate("read")),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         if usage_ledger is None:
             return {"project_id": auth.project_id, "entries": []}
@@ -347,9 +1153,14 @@ def create_platform_router(
 
     @router.get("/recommendations")
     async def get_project_recommendations(
-        auth: APIKeyRecord = Depends(_authenticate("read")),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         traces = storage.get_traces(project=auth.project_id, limit=5000)
+        if not traces:
+            events, _ = repo.query_events(
+                tenant_id=auth.tenant_id, project_id=auth.project_id, limit=1000
+            )
+            traces = [e.to_trace() for e in events]
         advisor = OptimizationAdvisor(cost_calculator=cost_calculator)
         recs = advisor.recommend(traces, project=auth.project_id)
         return {
@@ -360,21 +1171,108 @@ def create_platform_router(
 
     @router.get("/export")
     async def export_project_data(
-        auth: APIKeyRecord = Depends(_authenticate("read")),
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         traces = storage.get_traces(project=auth.project_id, limit=10000)
+        events, _ = repo.query_events(
+            tenant_id=auth.tenant_id, project_id=auth.project_id, limit=10000
+        )
         return {
+            "tenant_id": auth.tenant_id,
             "project_id": auth.project_id,
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "trace_count": len(traces),
             "traces": [t.to_dict() for t in traces],
+            "event_count": len(events),
+            "events": [e.to_dict(include_content=True) for e in events],
         }
 
     @router.delete("/data")
     async def delete_project_data(
+        request: Request,
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
         deleted = storage.delete_project_data(auth.project_id)
-        return {"project_id": auth.project_id, "deleted_records": deleted}
+        deleted += repo.delete_project_telemetry(
+            tenant_id=auth.tenant_id, project_id=auth.project_id
+        )
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=auth.project_id,
+            actor_key_id=auth.key_id,
+            action="project.data_deleted",
+            resource_type="telemetry",
+            resource_id=auth.project_id,
+            request_id=getattr(request.state, "request_id", None),
+            details={"deleted_records": deleted},
+        )
+        return {
+            "tenant_id": auth.tenant_id,
+            "project_id": auth.project_id,
+            "deleted_records": deleted,
+        }
+
+    @router.post("/retention/enforce")
+    async def enforce_project_retention(
+        request: Request,
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+        auth: APIKeyRecord = Depends(_authenticate("admin")),
+    ) -> Dict[str, Any]:
+        """Enforce retention window for the authenticated project and record an audit log."""
+        project = _resolve_project(auth)
+        body = payload or {}
+        days = body.get("retention_days", project.retention_days)
+        if days is None:
+            return {
+                "tenant_id": auth.tenant_id,
+                "project_id": auth.project_id,
+                "retention_days": None,
+                "deleted_events": 0,
+                "status": "skipped_no_retention_policy",
+            }
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            raise HTTPException(status_code=422, detail="retention_days must be a positive integer")
+        deleted = repo.enforce_retention(
+            tenant_id=auth.tenant_id,
+            project_id=auth.project_id,
+            retention_days=days,
+        )
+        platform_store.record_audit_log(
+            tenant_id=auth.tenant_id,
+            project_id=auth.project_id,
+            actor_key_id=auth.key_id,
+            action="retention.enforced",
+            resource_type="telemetry",
+            resource_id=auth.project_id,
+            request_id=getattr(request.state, "request_id", None),
+            details={"retention_days": days, "deleted_events": deleted},
+        )
+        return {
+            "tenant_id": auth.tenant_id,
+            "project_id": auth.project_id,
+            "retention_days": days,
+            "deleted_events": deleted,
+            "status": "enforced",
+        }
+
+    @router.get("/settings")
+    async def get_cloud_settings(
+        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+    ) -> Dict[str, Any]:
+        """Return tenant-safe cloud project configuration and model pricing reference."""
+        project = _resolve_project(auth)
+        org = platform_store.get_organization(auth.tenant_id)
+        pricing = dict(cost_calculator._pricing) if cost_calculator is not None else {}
+        return {
+            "tenant_id": auth.tenant_id,
+            "project": project.to_dict(),
+            "organization": org.to_dict() if org else None,
+            "storage": {
+                "dialect": platform_store.db.dialect,
+                "multi_tenant": True,
+            },
+            "pricing": pricing,
+            "version": "0.1.2",
+        }
 
     return router

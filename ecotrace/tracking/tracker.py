@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from ecotrace.analysis.duplicates import DuplicateDetector
 from ecotrace.capture.request import RequestCapture
 from ecotrace.capture.response import ResponseCapture
+from ecotrace.events.schema import extract_prompt_metadata
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.models import RequestEvent, TelemetryStatus, TrackingResult, UsageSource
 from ecotrace.tracking.context import get_current_ids, get_current_trace
@@ -123,6 +124,12 @@ class Tracker:
             model=request.model,
             provider=request.provider,
         )
+        norm_req_hash = hash_request(
+            prompt=request.prompt,
+            model=request.model,
+            provider=request.provider,
+            normalize=True,
+        )
 
         self._emit_safe(
             "before_track",
@@ -131,6 +138,11 @@ class Tracker:
 
         trace_id, span_id = get_current_ids()
         clean_metadata = redact_secrets(request.metadata, config=self._redaction_config)
+        if isinstance(clean_metadata, dict):
+            clean_metadata.setdefault("normalized_prompt_hash", norm_req_hash)
+            clean_metadata.setdefault(
+                "prompt_metadata", extract_prompt_metadata(request.prompt)
+            )
 
         err_type: Optional[str] = None
         err_msg: Optional[str] = None

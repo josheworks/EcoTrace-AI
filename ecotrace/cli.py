@@ -41,6 +41,30 @@ def main() -> None:
         help="Seed realistic sample data into database if empty",
     )
 
+    serve_parser = subparsers.add_parser(
+        "serve", help="Run the production EcoTrace Cloud API & Dashboard server"
+    )
+    serve_parser.add_argument(
+        "--host",
+        "-H",
+        default=os.environ.get("ECOTRACE_HOST", "0.0.0.0"),
+        help="Host interface to bind (default: 0.0.0.0)",
+    )
+    serve_parser.add_argument(
+        "--port",
+        "-p",
+        type=int,
+        default=int(os.environ.get("ECOTRACE_PORT", "8000")),
+        help="Port to listen on (default: 8000)",
+    )
+    serve_parser.add_argument(
+        "--workers",
+        "-w",
+        type=int,
+        default=int(os.environ.get("ECOTRACE_WORKERS", "1")),
+        help="Number of Uvicorn worker processes",
+    )
+
     args = parser.parse_args()
 
     if args.command == "dashboard":
@@ -51,6 +75,17 @@ def main() -> None:
             port=args.port,
             db_path=args.db,
             auto_seed=args.seed,
+        )
+    elif args.command == "serve":
+        import uvicorn
+
+        uvicorn.run(
+            "ecotrace.dashboard.app:create_asgi_app",
+            factory=True,
+            host=args.host,
+            port=args.port,
+            workers=max(1, args.workers),
+            log_level=os.environ.get("ECOTRACE_LOG_LEVEL", "info").lower(),
         )
     elif args.command is None:
         parser.print_help()

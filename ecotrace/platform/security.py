@@ -1,0 +1,300 @@
+"""API security primitives: rate limiting, size guards, correlation IDs, and safe error handling."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+from collections import defaultdict, deque
+from typing import Any, Callable, Deque, Dict, Optional, Tuple
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from ecotrace.utils.sanitization import sanitize_error_message
+
+_logger = logging.getLogger("ecotrace.api")
+
+
+class RateLimiter:
+    """Thread-safe sliding-window rate limiter keyed by API key hash or client IP."""
+
+    def __init__(
+        self,
+        limit: int = 120,
+        window_seconds: int = 60,
+        max_buckets: int = 10_000,
+    ) -> None:
+        self.limit = max(1, limit)
+        self.window_seconds = max(1, window_seconds)
+        self._max_buckets = max(100, max_buckets)
+        self._lock = threading.Lock()
+        self._buckets: Dict[str, Deque[float]] = defaultdict(deque)
+        self._ops = 0
+
+    def _prune_stale(self, cutoff: float) -> None:
+        stale_keys = []
+        for bkey, dq in self._buckets.items():
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                stale_keys.append(bkey)
+        for bkey in stale_keys:
+            del self._buckets[bkey]
+
+    def check(self, key: str) -> Tuple[bool, int, int]:
+        """Return `(allowed, remaining, reset_after_seconds)` for `key`."""
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            self._ops += 1
+            if self._ops % 256 == 0 or len(self._buckets) > self._max_buckets:
+                self._prune_stale(cutoff)
+            dq = self._buckets[key]
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.limit:
+                reset_after = max(1, int(self.window_seconds - (now - dq[0])))
+                return False, 0, reset_after
+            dq.append(now)
+            remaining = max(0, self.limit - len(dq))
+            reset_after = max(1, int(self.window_seconds - (now - dq[0]))) if dq else self.window_seconds
+            return True, remaining, reset_after
+
+
+def build_error_payload(
+    *,
+    code: str,
+    message: str,
+    request_id: Optional[str] = None,
+    trace_id: Optional[str] = None,
+    details: Optional[Any] = None,
+) -> Dict[str, Any]:
+    err: Dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "request_id": request_id,
+        "trace_id": trace_id,
+    }
+    if details is not None:
+        err["details"] = details
+    return {
+        "detail": message,
+        "error": err,
+    }
+
+
+def _safe_client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def install_security_handlers(
+    app: FastAPI,
+    *,
+    max_request_bytes: int = 1_048_576,
+    rate_limiter: Optional[RateLimiter] = None,
+) -> None:
+    """Attach correlation IDs, request-size guards, structured logging, and safe error handlers."""
+
+    @app.middleware("http")
+    async def request_guard_middleware(
+        request: Request, call_next: Callable[[Request], Any]
+    ) -> Any:
+        req_id = (
+            request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:16]}"
+        ).strip()
+        trace_id = (
+            request.headers.get("x-trace-id") or f"tr_{uuid.uuid4().hex[:16]}"
+        ).strip()
+        request.state.request_id = req_id
+        request.state.trace_id = trace_id
+
+        started = time.perf_counter()
+
+        # Check Content-Length upfront and enforce actual body size on write endpoints
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > max_request_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content=build_error_payload(
+                            code="payload_too_large",
+                            message=f"Request body exceeds limit of {max_request_bytes} bytes",
+                            request_id=req_id,
+                            trace_id=trace_id,
+                        ),
+                        headers={"X-Request-ID": req_id, "X-Trace-ID": trace_id},
+                    )
+            except ValueError:
+                pass
+
+        protected_path = (
+            request.url.path.startswith("/api/v1")
+            or request.url.path.startswith("/v1/")
+            or request.url.path.startswith("/proxy/")
+        )
+
+        if request.method in ("POST", "PUT", "PATCH") and protected_path:
+            body = await request.body()
+            if len(body) > max_request_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content=build_error_payload(
+                        code="payload_too_large",
+                        message=f"Request body exceeds limit of {max_request_bytes} bytes",
+                        request_id=req_id,
+                        trace_id=trace_id,
+                    ),
+                    headers={"X-Request-ID": req_id, "X-Trace-ID": trace_id},
+                )
+
+        # Rate limit /api/v1 and proxy endpoints (excluding /api/v1/health)
+        rate_headers: Dict[str, str] = {}
+        if (
+            rate_limiter is not None
+            and protected_path
+            and request.url.path != "/api/v1/health"
+        ):
+            raw_key = (
+                request.headers.get("x-api-key")
+                or request.headers.get("x-ecotrace-key")
+                or request.headers.get("x-adomo-key")
+                or ""
+            )
+            if not raw_key:
+                auth_h = request.headers.get("authorization") or ""
+                if auth_h.lower().startswith("bearer "):
+                    raw_key = auth_h[7:].strip()
+            # Never store raw key in rate-limit bucket key; use short non-secret prefix or IP
+            if raw_key:
+                import hashlib
+
+                bucket_id = "key:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+            else:
+                bucket_id = "ip:" + _safe_client_ip(request)
+            allowed, remaining, reset_after = rate_limiter.check(bucket_id)
+            rate_headers = {
+                "X-RateLimit-Limit": str(rate_limiter.limit),
+                "X-RateLimit-Remaining": str(remaining),
+                "X-RateLimit-Reset": str(reset_after),
+            }
+            if not allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content=build_error_payload(
+                        code="rate_limit_exceeded",
+                        message="Rate limit exceeded; retry after cooldown",
+                        request_id=req_id,
+                        trace_id=trace_id,
+                    ),
+                    headers={
+                        "X-Request-ID": req_id,
+                        "X-Trace-ID": trace_id,
+                        "Retry-After": str(reset_after),
+                        **rate_headers,
+                    },
+                )
+
+        response = await call_next(request)
+        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        response.headers["X-Request-ID"] = req_id
+        response.headers["X-Trace-ID"] = trace_id
+        for hk, hv in rate_headers.items():
+            response.headers[hk] = hv
+
+        _logger.info(
+            json.dumps(
+                {
+                    "event": "http_request",
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": duration_ms,
+                    "request_id": req_id,
+                    "trace_id": trace_id,
+                }
+            )
+        )
+        return response
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+        req_id = getattr(request.state, "request_id", None)
+        trace_id = getattr(request.state, "trace_id", None)
+        safe_detail = sanitize_error_message(str(exc.detail))
+        code_map = {
+            400: "bad_request",
+            401: "unauthorized",
+            403: "forbidden",
+            404: "not_found",
+            408: "timeout",
+            413: "payload_too_large",
+            422: "validation_error",
+            429: "rate_limit_exceeded",
+            503: "service_unavailable",
+        }
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=build_error_payload(
+                code=code_map.get(exc.status_code, "http_error"),
+                message=safe_detail,
+                request_id=req_id,
+                trace_id=trace_id,
+            ),
+            headers=getattr(exc, "headers", None) or {},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        req_id = getattr(request.state, "request_id", None)
+        trace_id = getattr(request.state, "trace_id", None)
+        return JSONResponse(
+            status_code=422,
+            content=build_error_payload(
+                code="validation_error",
+                message="Malformed request payload",
+                request_id=req_id,
+                trace_id=trace_id,
+                details=exc.errors(),
+            ),
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        req_id = getattr(request.state, "request_id", None)
+        trace_id = getattr(request.state, "trace_id", None)
+        _logger.error(
+            json.dumps(
+                {
+                    "event": "unhandled_error",
+                    "path": request.url.path,
+                    "error_type": type(exc).__name__,
+                    "message": sanitize_error_message(exc),
+                    "request_id": req_id,
+                    "trace_id": trace_id,
+                }
+            )
+        )
+        # Never expose internal database or stack errors to customers
+        return JSONResponse(
+            status_code=500,
+            content=build_error_payload(
+                code="internal_error",
+                message="An internal error occurred while processing the request",
+                request_id=req_id,
+                trace_id=trace_id,
+            ),
+        )

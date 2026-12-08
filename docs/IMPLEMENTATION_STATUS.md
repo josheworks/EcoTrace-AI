@@ -1,8 +1,8 @@
 # EcoTrace AI — Implementation Status
 
-**Last Updated:** 2026-12-02  
+**Last Updated:** 2026-12-07  
 **Current Package Version:** `0.1.2`  
-**Latest Test Suite:** 123 passed, 3 skipped (optional gated real-provider smoke tests) (`pytest -v`)
+**Latest Test Suite:** 159 passed, 3 skipped (optional gated real-provider smoke tests) (`pytest -v`)
 
 ---
 
@@ -24,6 +24,7 @@
 | M10 | Platform Security, Usage Ledger & Reliability | Complete | 119 passed, 3 skipped | Fail-closed registration, SaaS auth/CORS, `PersistentUsageLedger`, PG CRUD, batch stress, retention delete |
 | M11 | Similarity Scalability, Dashboard Perf & Trust | Complete | 123 passed, 3 skipped | Indexed lexical similarity, SQL fast-path pagination, trace overview summary, honest estimate labels |
 | M12 | Final Production Readiness Validation | Complete | 123 passed, 3 skipped | Clean-venv wheel build verified, benchmarks run, `docs/FINAL_PRODUCTION_READINESS_REPORT.md` |
+| Cloud SaaS | Multi-Tenant Cloud Platform & Hardening | Complete | 159 passed, 3 skipped | `UnifiedEvent` v1.0, `DatabaseAdapter` (SQLite/PG), org/project/user isolation, `CloudDetectionEngine`, `CloudAnalyticsEngine`, `CloudEventExporter`, Cloud UI, Render blueprint |
 
 ---
 

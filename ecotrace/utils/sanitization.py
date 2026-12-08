@@ -14,6 +14,8 @@ _DEFAULT_SECRET_PATTERNS: List[Pattern[str]] = [
     re.compile(r"gsk_[a-zA-Z0-9_-]{20,}"),  # Groq API keys
     re.compile(r"AIzaSy[a-zA-Z0-9_-]{20,}"),  # Google/Gemini API keys
     re.compile(r"hf_[a-zA-Z0-9]{16,}"),  # HuggingFace tokens
+    re.compile(r"et_live_[a-zA-Z0-9_-]{16,}"),  # EcoTrace Cloud API keys
+    re.compile(r"eco_[a-zA-Z0-9_-]{16,}"),  # EcoTrace API keys
     re.compile(r"AKIA[0-9A-Z]{16}"),  # AWS Access Key IDs
     re.compile(r"Bearer\s+[a-zA-Z0-9._~+/-]+=*", re.IGNORECASE),  # Bearer tokens
     re.compile(r"(?im)^(authorization|x-api-key|x-goog-api-key)\s*:\s*[^\r\n]+"),  # Raw headers

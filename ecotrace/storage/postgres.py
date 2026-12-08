@@ -131,17 +131,30 @@ class PostgresStorage(BaseStorage):
     ) -> None:
         self._dsn = dsn
         self._lock = threading.RLock()
-        connector = connect_fn or _default_pg_connect
-        self._conn = connector(dsn)
+        self._connect_fn = connect_fn or _default_pg_connect
+        self._conn = self._connect_fn(dsn)
         if initialize_schema:
             self.init_schema()
 
+    def _ensure_conn(self) -> Any:
+        """Return an open PostgreSQL connection, reconnecting automatically if closed/broken."""
+        conn = self._conn
+        if conn is None or getattr(conn, "closed", False) or getattr(conn, "broken", False):
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+            self._conn = self._connect_fn(self._dsn)
+        return self._conn
+
     def init_schema(self) -> None:
         with self._lock:
-            cur = self._conn.cursor()
+            conn = self._ensure_conn()
+            cur = conn.cursor()
             for stmt in [s.strip() for s in POSTGRES_SCHEMA_SQL.split(";") if s.strip()]:
                 cur.execute(stmt)
-            self._conn.commit()
+            conn.commit()
 
     def save_event(self, event: RequestEvent) -> None:
         with self._lock:

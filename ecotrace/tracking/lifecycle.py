@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, Iterator, 
 
 from ecotrace.capture.response import ResponseCapture
 from ecotrace.capture.streaming import AsyncStreamWrapper, StreamWrapper, classify_exception
+from ecotrace.events.schema import extract_prompt_metadata
 from ecotrace.impact.cost import CostCalculator
 from ecotrace.storage.models import (
     ProviderAttempt,
@@ -76,6 +77,9 @@ class ActiveAttempt:
                 model=self.attempt.model,
                 provider=self.attempt.provider,
                 normalize=False,
+            )
+            self.attempt.metadata.setdefault(
+                "prompt_metadata", extract_prompt_metadata(prompt)
             )
             if self._capture_content:
                 self.attempt.prompt = (

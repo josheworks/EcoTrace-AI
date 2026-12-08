@@ -1,29 +1,72 @@
-# EcoTrace AI — Self-Hosted & SaaS Deployment Guide
+# EcoTrace AI — Self-Hosted & Cloud SaaS Deployment Guide
+
+## Production Cloud Deployment (Render + PostgreSQL)
+
+EcoTrace includes a ready-to-use `render.yaml` blueprint for Render:
+1. Connect the repository to Render Blueprints (or create a Web Service + Managed PostgreSQL database).
+2. Build command: `pip install ".[postgres]"` (the repository `requirements.txt` also defers to `.[postgres]` in `pyproject.toml` so `psycopg[binary]` is installed without duplicating dependencies).
+3. Set `ECOTRACE_MODE=saas`, `ECOTRACE_STORAGE_BACKEND=postgres`, `ECOTRACE_DATABASE_URL` (from Render PostgreSQL), and a strong `ECOTRACE_ADMIN_TOKEN`.
+3. Production startup command:
+   ```bash
+   uvicorn ecotrace.dashboard.app:create_asgi_app --factory --host 0.0.0.0 --port $PORT --workers ${ECOTRACE_WORKERS:-2}
+   ```
+   Or via CLI:
+   ```bash
+   ecotrace serve --host 0.0.0.0 --port 8000 --workers 2
+   ```
+4. Health check endpoint: `GET /api/v1/health` (verifies database connectivity, returns `200` or `503`).
+5. Migrations run automatically and idempotently on startup (`schema_migrations` versions `100`, `101`, `102`).
 
 ## Self-Hosted (Docker)
-1. Optionally set `ECOTRACE_ADMIN_TOKEN` to protect project registration (`/api/v1/projects`).
-2. Start EcoTrace with persistent SQLite storage:
+1. Set `ECOTRACE_ADMIN_TOKEN` to protect organization and project registration (`/api/v1/organizations`, `/api/v1/projects`).
+2. Start EcoTrace:
    ```bash
    docker compose up -d --build
    ```
 3. Dashboard UI: `http://localhost:8000/ecotrace/`
-4. Health check: `http://localhost:8000/health`
+4. Health checks: `http://localhost:8000/health` and `http://localhost:8000/api/v1/health`
 
-## Environment Variables
+## Environment Variable Reference
+
 | Variable | Default | Description |
 |---|---|---|
 | `ECOTRACE_MODE` | `self_hosted` | `self_hosted` or `saas` |
-| `ECOTRACE_HOST` | `127.0.0.1` | Bind host (`0.0.0.0` in Docker) |
+| `ECOTRACE_HOST` | `127.0.0.1` | Bind host (`0.0.0.0` in Docker/cloud) |
 | `ECOTRACE_PORT` | `8000` | HTTP server port |
+| `ECOTRACE_WORKERS` | `1` | Uvicorn worker count |
+| `ECOTRACE_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `ECOTRACE_STORAGE_BACKEND` | `sqlite` | `sqlite` or `postgres` |
 | `ECOTRACE_DB_PATH` | `ecotrace.db` | SQLite database file path |
-| `ECOTRACE_DATABASE_URL` | — | PostgreSQL DSN (when `postgres` selected) |
-| `ECOTRACE_ADMIN_TOKEN` | — | Optional admin token guarding `/api/v1/projects` |
+| `ECOTRACE_DATABASE_URL` | — | PostgreSQL DSN (required when `postgres` selected) |
+| `ECOTRACE_ADMIN_TOKEN` | — | Admin token guarding org/project registration & SaaS global API |
+| `ECOTRACE_REQUIRE_DASHBOARD_AUTH` | `false` (`true` in `saas`) | Require admin token for legacy `/api/*` endpoints |
+| `ECOTRACE_ALLOW_OPEN_REGISTRATION` | `false` | Allow unauthenticated project registration (dev only) |
+| `ECOTRACE_CORS_ORIGINS` | localhost (self-hosted) | Comma-separated allowed CORS origins |
+| `ECOTRACE_CORS_ALLOW_CREDENTIALS` | `false` | Never combine `true` with wildcard `*` |
+| `ECOTRACE_MAX_REQUEST_BYTES` | `1048576` | Max request payload size in bytes (1 MB) |
+| `ECOTRACE_MAX_BATCH_SIZE` | `100` | Maximum events per `/api/v1/ingest/batch` request |
+| `ECOTRACE_RATE_LIMIT_REQUESTS` | `120` | Sliding-window request limit per key/IP |
+| `ECOTRACE_RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate limit window in seconds |
+| `ECOTRACE_INGESTION_TIMEOUT_SECONDS` | `10.0` | Timeout per ingestion request in seconds |
+| `ECOTRACE_SIMILARITY_THRESHOLD` | `0.65` | Cosine similarity threshold for `semantic_similarity` |
+| `ECOTRACE_RETENTION_DAYS` | — | Optional retention window in days |
+| `ECOTRACE_API_KEY` | — | SDK customer API key (`et_live_...`) |
+| `ECOTRACE_ENDPOINT` | — | SDK EcoTrace Cloud base URL (`https://api.example.com`) |
+| `ECOTRACE_ENVIRONMENT` | — | SDK default environment tag (e.g. `production`) |
 | `ECOTRACE_CAPTURE_CONTENT` | `false` | Metadata-only default (`false`) |
-| `ECOTRACE_FAIL_OPEN` | `true` | Isolate internal telemetry errors |
-| `ECOTRACE_RETENTION_DAYS` | — | Retention window in days |
+| `ECOTRACE_FAIL_OPEN` | `true` | Isolate SDK telemetry errors from host apps |
+| `ECOTRACE_BATCH_SIZE` | `20` | SDK cloud export batch size |
+| `ECOTRACE_FLUSH_INTERVAL` | `1.0` | SDK cloud flush interval in seconds |
+| `ECOTRACE_MAX_BUFFER_SIZE` | `1000` | SDK bounded in-memory buffer capacity |
+| `ECOTRACE_TIMEOUT_SECONDS` | `5.0` | SDK cloud HTTP timeout |
+| `ECOTRACE_MAX_RETRIES` | `3` | SDK cloud exponential-backoff retries |
+| `ECOTRACE_PROXY_UPSTREAM_URL` | — | Optional default upstream base URL for `/v1/chat/completions` |
+| `ECOTRACE_PROXY_TIMEOUT_SECONDS` | `60.0` | Upstream timeout for HTTP proxy forwarding |
+| `ECOTRACE_PROXY_MAX_RETRIES` | `0` | Transient upstream retries before response streaming |
+| `ECOTRACE_PROXY_CAPTURE_CONTENT` | `false` | Opt-in proxy content capture (still gated by project policy) |
+| `ECOTRACE_PROXY_ALLOWED_UPSTREAMS` | — | Optional comma-separated allowlist of upstream hosts/URLs |
 
-## SaaS-Ready Deployment Notes
-- Use `PostgresStorage(dsn)` with `POSTGRES_SCHEMA_SQL` (`ecotrace/storage/postgres.py`) and `psycopg` / `psycopg2`.
-- Use `TelemetryBatchProcessor` + `UsageMeter` (`ecotrace/platform/deployment.py`) for bounded non-blocking ingestion and per-project usage metering.
-- Always set `ECOTRACE_ADMIN_TOKEN` in multi-tenant environments and enforce TLS at the reverse proxy.
+## Data Retention & Privacy Policy
+- Content capture is **disabled by default** (`capture_content=False` in SDK, `capture_content_allowed=False` on projects).
+- Provider authorization headers, cookies, API keys (`et_live_*`, `eco_*`, `sk-*`, `gsk_*`, `AIzaSy*`), and bearer tokens are stripped or redacted prior to persistence.
+- Tenant data deletion (`DELETE /api/v1/data`) and retention enforcement (`CloudTelemetryRepository.enforce_retention` / `enforce_retention`) permanently delete records strictly within `(tenant_id, project_id)`.

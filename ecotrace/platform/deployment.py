@@ -35,6 +35,19 @@ class DeploymentConfig:
     retention_days: Optional[int] = None
     batch_size: int = 50
     flush_interval_seconds: float = 1.0
+    max_request_bytes: int = 1_048_576
+    max_batch_size: int = 100
+    rate_limit_requests: int = 120
+    rate_limit_window_seconds: int = 60
+    ingestion_timeout_seconds: float = 10.0
+    workers: int = 1
+    log_level: str = "INFO"
+    similarity_threshold: float = 0.65
+    proxy_upstream_url: Optional[str] = None
+    proxy_timeout_seconds: float = 60.0
+    proxy_max_retries: int = 0
+    proxy_capture_content: bool = False
+    proxy_allowed_upstreams: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.admin_token == "":
@@ -70,6 +83,8 @@ class DeploymentConfig:
         req_dash = (
             req_dash_raw.lower() == "true" if req_dash_raw is not None else None
         )
+        raw_upstreams = os.environ.get("ECOTRACE_PROXY_ALLOWED_UPSTREAMS", "")
+        allowed_upstreams = [u.strip() for u in raw_upstreams.split(",") if u.strip()]
         return cls(
             mode=os.environ.get("ECOTRACE_MODE", "self_hosted"),
             host=os.environ.get("ECOTRACE_HOST", "127.0.0.1"),
@@ -93,6 +108,29 @@ class DeploymentConfig:
             flush_interval_seconds=float(
                 os.environ.get("ECOTRACE_FLUSH_INTERVAL", "1.0")
             ),
+            max_request_bytes=int(os.environ.get("ECOTRACE_MAX_REQUEST_BYTES", "1048576")),
+            max_batch_size=int(os.environ.get("ECOTRACE_MAX_BATCH_SIZE", "100")),
+            rate_limit_requests=int(os.environ.get("ECOTRACE_RATE_LIMIT_REQUESTS", "120")),
+            rate_limit_window_seconds=int(
+                os.environ.get("ECOTRACE_RATE_LIMIT_WINDOW_SECONDS", "60")
+            ),
+            ingestion_timeout_seconds=float(
+                os.environ.get("ECOTRACE_INGESTION_TIMEOUT_SECONDS", "10.0")
+            ),
+            workers=int(os.environ.get("ECOTRACE_WORKERS", "1")),
+            log_level=os.environ.get("ECOTRACE_LOG_LEVEL", "INFO"),
+            similarity_threshold=float(
+                os.environ.get("ECOTRACE_SIMILARITY_THRESHOLD", "0.65")
+            ),
+            proxy_upstream_url=os.environ.get("ECOTRACE_PROXY_UPSTREAM_URL") or None,
+            proxy_timeout_seconds=float(
+                os.environ.get("ECOTRACE_PROXY_TIMEOUT_SECONDS", "60.0")
+            ),
+            proxy_max_retries=max(0, int(os.environ.get("ECOTRACE_PROXY_MAX_RETRIES", "0"))),
+            proxy_capture_content=(
+                os.environ.get("ECOTRACE_PROXY_CAPTURE_CONTENT", "false").lower() == "true"
+            ),
+            proxy_allowed_upstreams=allowed_upstreams,
         )
 
 

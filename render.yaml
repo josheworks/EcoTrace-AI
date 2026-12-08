@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: ecotrace-cloud
+    env: python
+    plan: starter
+    buildCommand: pip install ".[postgres]"
+    startCommand: uvicorn ecotrace.dashboard.app:create_asgi_app --factory --host 0.0.0.0 --port $PORT --workers ${ECOTRACE_WORKERS:-1}
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: ECOTRACE_MODE
+        value: saas
+      - key: ECOTRACE_STORAGE_BACKEND
+        value: postgres
+      - key: ECOTRACE_DATABASE_URL
+        fromDatabase:
+          name: ecotrace-db
+          property: connectionString
+      - key: ECOTRACE_ADMIN_TOKEN
+        generateValue: true
+      - key: ECOTRACE_REQUIRE_DASHBOARD_AUTH
+        value: "true"
+      - key: ECOTRACE_ALLOW_OPEN_REGISTRATION
+        value: "false"
+      - key: ECOTRACE_CAPTURE_CONTENT
+        value: "false"
+      - key: ECOTRACE_WORKERS
+        value: "2"
+      - key: ECOTRACE_LOG_LEVEL
+        value: INFO
+
+databases:
+  - name: ecotrace-db
+    plan: starter

@@ -1,0 +1,785 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="EcoTrace AI — AI workload observability and optimization SDK. Detect repeated requests, uncover inefficient token usage, and measure API costs and latency.">
+  <meta name="theme-color" content="#000000">
+  <title>EcoTrace AI — Make Every AI Request Count</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/responsive.css">
+  <script src="js/main.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <!-- A. NAVIGATION (BLACK SURFACE, LIME WORDMARK & CTA) -->
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="EcoTrace AI home">
+        <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="33" height="33" stroke="currentColor" stroke-width="2"/>
+          <rect x="7" y="18" width="5" height="11" stroke="currentColor" stroke-width="1.75"/>
+          <rect x="15.5" y="7" width="5" height="22" fill="currentColor"/>
+          <rect x="24" y="13" width="5" height="16" stroke="currentColor" stroke-width="1.75"/>
+        </svg>
+        <span class="brand-wordmark">ECOTRACE</span>
+        <span class="brand-badge">AI</span>
+      </a>
+
+      <nav class="nav-links" id="primary-nav" aria-label="Primary navigation">
+        <a href="#problem">Why EcoTrace</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#how-it-works">How It Works</a>
+        <a href="#developers">Developers</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="btn btn-lime btn-sm" href="https://github.com/josheworks/EcoTrace-AI" target="_blank" rel="noreferrer">
+          Explore SDK <span aria-hidden="true">↗</span>
+        </a>
+        <button class="menu-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="primary-nav">
+          <span class="menu-lines" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- B. HERO SECTION (DOMINANT LIME SURFACE, OVERSIZED BLACK DISPLAY) -->
+    <section class="section-lime hero" aria-labelledby="hero-title">
+      <div class="grid-backdrop grid-on-lime" aria-hidden="true"></div>
+      <div class="container hero-grid">
+        <div class="hero-copy" data-reveal>
+          <div class="kicker kicker-on-lime">
+            <span class="status-square" aria-hidden="true"></span>
+            AI WORKLOAD OBSERVABILITY &amp; OPTIMIZATION
+          </div>
+          <h1 class="display-xl" id="hero-title">
+            MAKE EVERY<br>
+            AI REQUEST<br>
+            COUNT.
+          </h1>
+          <p class="hero-lede">
+            Understand your AI workloads. Detect repeated requests, uncover inefficient token usage and discover opportunities to reduce API costs and latency.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-black" href="https://github.com/josheworks/EcoTrace-AI" target="_blank" rel="noreferrer">
+              Explore SDK <span aria-hidden="true">↗</span>
+            </a>
+            <a class="btn btn-outline-black" href="#how-it-works">
+              How It Works <span aria-hidden="true">↓</span>
+            </a>
+          </div>
+          <ul class="hero-facts" aria-label="Core SDK properties">
+            <li><span class="mono-tag">PYTHON 3.10+</span></li>
+            <li><span class="mono-tag">PROVIDER-AGNOSTIC</span></li>
+            <li><span class="mono-tag">PRIVACY-FIRST DEFAULTS</span></li>
+          </ul>
+        </div>
+
+        <!-- Live AI Telemetry Instrument (Illustrative Sample Data) -->
+        <aside class="hero-instrument" aria-label="EcoTrace live telemetry instrument with illustrative sample metrics" data-reveal>
+          <header class="instrument-header">
+            <span class="instrument-title">ECOTRACE / LIVE TELEMETRY</span>
+            <span class="live-indicator" aria-label="Illustrative live signal indicator">
+              <span class="live-dot" aria-hidden="true"></span>
+              LIVE
+            </span>
+          </header>
+
+          <div class="instrument-metric-block">
+            <div class="metric-label-row">
+              <span class="metric-kicker">AI REQUESTS</span>
+              <span class="metric-sample-note">ILLUSTRATIVE SAMPLE</span>
+            </div>
+            <div class="metric-hero-value">1,284</div>
+
+            <div class="telemetry-wave" aria-hidden="true">
+              <svg viewBox="0 0 420 56" fill="none" preserveAspectRatio="none">
+                <line x1="0" y1="28" x2="420" y2="28" stroke="rgba(198, 255, 51, 0.16)" stroke-width="1" stroke-dasharray="3 4"/>
+                <polyline
+                  class="wave-trace-bg"
+                  points="0,42 28,42 44,34 62,38 82,22 100,36 122,28 144,14 164,34 186,26 208,18 228,38 250,24 274,10 296,30 320,20 342,32 366,16 390,26 420,18"
+                  stroke="rgba(198, 255, 51, 0.28)"
+                  stroke-width="1.5"
+                />
+                <polyline
+                  class="wave-trace-active"
+                  points="0,42 28,42 44,34 62,38 82,22 100,36 122,28 144,14 164,34 186,26 208,18 228,38 250,24 274,10 296,30 320,20 342,32 366,16 390,26 420,18"
+                  stroke="#C6FF33"
+                  stroke-width="2"
+                  stroke-linecap="square"
+                  stroke-linejoin="miter"
+                />
+              </svg>
+            </div>
+          </div>
+
+          <ul class="instrument-signals" aria-label="Request intelligence signals">
+            <li class="signal-row">
+              <span class="signal-key">REQUESTS OBSERVED</span>
+              <span class="signal-val">1,284</span>
+            </li>
+            <li class="signal-row">
+              <span class="signal-key">DUPLICATE PATTERNS</span>
+              <span class="signal-val signal-val-lime">
+                <span class="signal-pip" aria-hidden="true"></span>
+                Detected
+              </span>
+            </li>
+            <li class="signal-row">
+              <span class="signal-key">TOKEN EFFICIENCY</span>
+              <span class="signal-val signal-val-analyzing">
+                <span class="signal-pip signal-pip-pulse" aria-hidden="true"></span>
+                Analyzing
+              </span>
+            </li>
+          </ul>
+
+          <div class="instrument-flow" aria-label="Workload processing flow">
+            <div class="flow-step flow-step-1">
+              <span class="flow-node" aria-hidden="true"></span>
+              <span class="flow-label">REQUEST</span>
+            </div>
+            <span class="flow-line" aria-hidden="true"><i class="flow-pulse flow-pulse-1"></i></span>
+            <div class="flow-step flow-step-2">
+              <span class="flow-node" aria-hidden="true"></span>
+              <span class="flow-label">DETECT</span>
+            </div>
+            <span class="flow-line" aria-hidden="true"><i class="flow-pulse flow-pulse-2"></i></span>
+            <div class="flow-step flow-step-3">
+              <span class="flow-node" aria-hidden="true"></span>
+              <span class="flow-label">ANALYZE</span>
+            </div>
+            <span class="flow-line" aria-hidden="true"><i class="flow-pulse flow-pulse-3"></i></span>
+            <div class="flow-step flow-step-4">
+              <span class="flow-node" aria-hidden="true"></span>
+              <span class="flow-label">OPTIMIZE</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- PROVIDER STRIP (BLACK SURFACE, LIME INDICATORS) -->
+    <section class="section-black provider-strip" aria-label="Supported AI providers">
+      <div class="container provider-strip-inner">
+        <span class="mono-label text-lime">PROVIDER ADAPTERS</span>
+        <ul class="provider-list">
+          <li>OpenAI</li>
+          <li>OpenRouter</li>
+          <li>Groq</li>
+          <li>Gemini</li>
+          <li>OpenAI-Compatible</li>
+          <li>Custom Registry</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- C. PRODUCT VISUALIZATION — DASHBOARD PREVIEW (BLACK SURFACE, LIME HIGHLIGHTS) -->
+    <section class="section-black dashboard-section" id="dashboard" aria-labelledby="dashboard-title">
+      <div class="container">
+        <div class="section-head-split" data-reveal>
+          <div>
+            <div class="kicker kicker-on-black">PRODUCT VISUALIZATION // ILLUSTRATIVE PREVIEW</div>
+            <h2 class="display-lg text-lime" id="dashboard-title">WORKLOAD TELEMETRY AT A GLANCE.</h2>
+          </div>
+          <p class="section-sub text-white-dim">
+            Inspect logical AI requests, provider-reported token usage, latency percentiles, repeated prompts, and optimization candidates in one high-contrast interface. All figures below are clearly marked illustrative sample values.
+          </p>
+        </div>
+
+        <div class="dashboard-shell" data-reveal>
+          <div class="dash-topbar">
+            <div class="dash-identity">
+              <span class="dash-dot" aria-hidden="true"></span>
+              <span class="mono-label text-lime">ECOTRACE DASHBOARD</span>
+              <span class="dash-sep">/</span>
+              <span class="mono-label text-white-dim">PROJECT: SHOPEASY-ASSISTANT</span>
+            </div>
+            <div class="dash-controls">
+              <span class="sample-badge" title="Static illustrative sample data — not live production telemetry">ILLUSTRATIVE SAMPLE DATA</span>
+              <div class="segmented" role="group" aria-label="Select illustrative sample window">
+                <button class="seg-btn is-active" type="button" data-range="24h" aria-pressed="true">24H</button>
+                <button class="seg-btn" type="button" data-range="7d" aria-pressed="false">7D</button>
+                <button class="seg-btn" type="button" data-range="30d" aria-pressed="false">30D</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4 Key Illustrative Metrics -->
+          <div class="dash-kpi-grid">
+            <article class="kpi-card">
+              <div class="kpi-head">
+                <span class="mono-label">TOTAL AI REQUESTS</span>
+                <span class="kpi-tag">LOGICAL TRACES</span>
+              </div>
+              <div class="kpi-value" id="kpi-requests">12,486</div>
+              <div class="kpi-foot" id="kpi-requests-note">Retries grouped · Sample data</div>
+            </article>
+
+            <article class="kpi-card">
+              <div class="kpi-head">
+                <span class="mono-label">TOKEN CONSUMPTION</span>
+                <span class="kpi-tag">PROVIDER REPORTED</span>
+              </div>
+              <div class="kpi-value" id="kpi-tokens">2.84M</div>
+              <div class="kpi-foot" id="kpi-tokens-note">98.4% usage coverage · Sample</div>
+            </article>
+
+            <article class="kpi-card">
+              <div class="kpi-head">
+                <span class="mono-label">AVERAGE LATENCY</span>
+                <span class="kpi-tag">LOCALLY MEASURED</span>
+              </div>
+              <div class="kpi-value"><span id="kpi-latency">428</span><span class="kpi-unit">ms</span></div>
+              <div class="kpi-foot" id="kpi-latency-note">P95: 912 ms · Sample data</div>
+            </article>
+
+            <article class="kpi-card kpi-card-lime">
+              <div class="kpi-head">
+                <span class="mono-label">REPEATED REQUESTS</span>
+                <span class="kpi-tag">HASH + LEXICAL</span>
+              </div>
+              <div class="kpi-value" id="kpi-repeats">18.4%</div>
+              <div class="kpi-foot" id="kpi-repeats-note">2,297 repeat hits · Sample</div>
+            </article>
+          </div>
+
+          <!-- Workload Activity + Optimization Opportunities -->
+          <div class="dash-main-grid">
+            <section class="dash-panel" aria-label="Illustrative workload activity chart">
+              <div class="panel-header">
+                <div>
+                  <h3 class="panel-title">Workload Activity</h3>
+                  <span class="mono-label text-white-dim" id="chart-subtitle">Requests per interval · Illustrative sample series</span>
+                </div>
+                <div class="chart-readout" id="chart-readout" aria-live="polite">
+                  Hover or focus a bar to inspect interval
+                </div>
+              </div>
+
+              <div class="bar-chart" id="dash-bar-chart" role="list" aria-label="Sample workload activity bars">
+                <!-- Populated & interactive via JS -->
+              </div>
+
+              <div class="panel-footer">
+                <span>PROVENANCE: ILLUSTRATIVE SAMPLE SERIES (NOT CUSTOMER TELEMETRY)</span>
+                <span class="text-lime">HOVER BARS FOR DETAILS</span>
+              </div>
+            </section>
+
+            <section class="dash-panel" aria-label="Illustrative optimization opportunities">
+              <div class="panel-header">
+                <div>
+                  <h3 class="panel-title">Optimization Opportunities</h3>
+                  <span class="mono-label text-white-dim">Advisory findings · Developer-controlled</span>
+                </div>
+                <span class="sample-badge">SAMPLE FINDINGS</span>
+              </div>
+
+              <div class="opp-list" id="dash-opp-list">
+                <article class="opp-row">
+                  <div class="opp-top">
+                    <span class="opp-badge">EXACT DUPLICATE</span>
+                    <span class="opp-tag">ESTIMATED OPPORTUNITY</span>
+                  </div>
+                  <h4>Repeated FAQ prompt cluster</h4>
+                  <p>Hash <code>a91c…04f2</code> observed 418 times in sample window. Candidate for response caching.</p>
+                </article>
+
+                <article class="opp-row">
+                  <div class="opp-top">
+                    <span class="opp-badge">CONTEXT EFFICIENCY</span>
+                    <span class="opp-tag">ESTIMATED OPPORTUNITY</span>
+                  </div>
+                  <h4>Repeated 1,450-token system prefix</h4>
+                  <p>Static instruction block transmitted on every turn. Candidate for prefix trimming or caching.</p>
+                </article>
+
+                <article class="opp-row">
+                  <div class="opp-top">
+                    <span class="opp-badge">MODEL SELECTION</span>
+                    <span class="opp-tag">ADVISORY REVIEW</span>
+                  </div>
+                  <h4>Short classification spans on high-tier model</h4>
+                  <p>Mean output &lt; 28 tokens. Verify quality equivalence on smaller model before switching.</p>
+                </article>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- D. PROBLEM SECTION (LIME SURFACE, OVERSIZED BLACK EDITORIAL LAYOUT) -->
+    <section class="section-lime problem-section" id="problem" aria-labelledby="problem-title">
+      <div class="container">
+        <div class="editorial-header" data-reveal>
+          <div class="kicker kicker-on-lime">01 // THE PROBLEM</div>
+          <h2 class="display-lg" id="problem-title">
+            YOUR AI IS WORKING.<br>
+            BUT IS IT WORKING EFFICIENTLY?
+          </h2>
+          <p class="editorial-intro">
+            Production AI features generate continuous streams of prompts, tokens, retries, and provider calls. Without request-level visibility, waste compounds silently behind working endpoints.
+          </p>
+        </div>
+
+        <div class="problem-columns" data-reveal>
+          <article class="problem-col">
+            <div class="col-index">01</div>
+            <h3>Repeated AI requests</h3>
+            <p>
+              Identical and near-identical user queries repeatedly trigger full LLM round-trips, burning compute, latency budget, and API spend for answers your system already computed.
+            </p>
+            <div class="col-foot">SIGNAL: EXACT HASH &amp; LEXICAL OVERLAP</div>
+          </article>
+
+          <article class="problem-col">
+            <div class="col-index">02</div>
+            <h3>Unnecessary token and context consumption</h3>
+            <p>
+              Bloated system prompts, redundant retrieval chunks, and uninspected context windows inflate input tokens on every call without improving response quality.
+            </p>
+            <div class="col-foot">SIGNAL: PREFIX BLOAT &amp; INPUT/OUTPUT RATIO</div>
+          </article>
+
+          <article class="problem-col">
+            <div class="col-index">03</div>
+            <h3>Hidden API costs and latency</h3>
+            <p>
+              Telemetry fragmented across providers masks retry storms, slow fallback chains, and expensive model defaults—leaving engineering teams guessing where to optimize.
+            </p>
+            <div class="col-foot">SIGNAL: RETRY OVERHEAD &amp; P95 SPIKES</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- E. ECOTRACE SOLUTION — FIVE-STAGE PRODUCT LOOP (BLACK SURFACE, LIME ACCENTS) -->
+    <section class="section-black solution-section" id="solution" aria-labelledby="solution-title">
+      <div class="grid-backdrop grid-on-black" aria-hidden="true"></div>
+      <div class="container">
+        <div class="section-head-split" data-reveal>
+          <div>
+            <div class="kicker kicker-on-black">02 // THE ECOTRACE LOOP</div>
+            <h2 class="display-lg text-lime" id="solution-title">
+              FROM WORKLOAD VISIBILITY TO INTELLIGENT OPTIMIZATION.
+            </h2>
+          </div>
+          <p class="section-sub text-white-dim">
+            EcoTrace separates observation from decision-making: capture clean telemetry first, surface verified inefficiency evidence, and measure real before-and-after changes.
+          </p>
+        </div>
+
+        <div class="loop-stages" role="tablist" aria-label="EcoTrace five-stage product loop" data-reveal>
+          <button class="stage-card is-active" type="button" role="tab" aria-selected="true" data-stage="01">
+            <span class="stage-num">01</span>
+            <h3 class="stage-name">OBSERVE</h3>
+            <p>Capture AI request telemetry.</p>
+          </button>
+
+          <button class="stage-card" type="button" role="tab" aria-selected="false" data-stage="02">
+            <span class="stage-num">02</span>
+            <h3 class="stage-name">DETECT</h3>
+            <p>Identify repeated and semantically similar requests.</p>
+          </button>
+
+          <button class="stage-card" type="button" role="tab" aria-selected="false" data-stage="03">
+            <span class="stage-num">03</span>
+            <h3 class="stage-name">ANALYZE</h3>
+            <p>Understand token consumption, latency and workload patterns.</p>
+          </button>
+
+          <button class="stage-card" type="button" role="tab" aria-selected="false" data-stage="04">
+            <span class="stage-num">04</span>
+            <h3 class="stage-name">OPTIMIZE</h3>
+            <p>Surface opportunities for more efficient execution.</p>
+          </button>
+
+          <button class="stage-card" type="button" role="tab" aria-selected="false" data-stage="05">
+            <span class="stage-num">05</span>
+            <h3 class="stage-name">MEASURE</h3>
+            <p>Evaluate cost, performance and efficiency improvements.</p>
+          </button>
+        </div>
+
+        <div class="stage-inspector" id="stage-inspector" role="tabpanel" aria-live="polite" data-reveal>
+          <div class="inspector-left">
+            <span class="mono-label text-lime" id="inspector-code">STAGE 01 // OBSERVE</span>
+            <h4 id="inspector-heading">Hierarchical Trace → Span → ProviderAttempt telemetry</h4>
+            <p id="inspector-desc">
+              Record logical traces, nested LLM/tool spans, and individual provider retry/fallback attempts—or start quickly with <code>eco.track()</code>. Metadata-only capture is enabled by default.
+            </p>
+          </div>
+          <div class="inspector-right">
+            <span class="mono-label text-white-dim">SDK INTERFACE</span>
+            <code class="inspector-api" id="inspector-api">eco.start_trace() · eco.track() · @track</code>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- F. CAPABILITIES (LIME SURFACE WITH CONTRASTING BLACK ARCHITECTURAL BLOCKS) -->
+    <section class="section-lime capabilities-section" id="capabilities" aria-labelledby="capabilities-title">
+      <div class="container">
+        <div class="editorial-header" data-reveal>
+          <div class="kicker kicker-on-lime">03 // CAPABILITIES</div>
+          <h2 class="display-lg" id="capabilities-title">
+            BUILT FOR TECHNICAL ACCURACY.
+          </h2>
+          <p class="editorial-intro">
+            Every capability distinguishes provider-reported metrics, locally measured timings, optional extras, and planned roadmap features—no inflated claims.
+          </p>
+        </div>
+
+        <div class="cap-grid" data-reveal>
+          <article class="cap-card cap-dark">
+            <div class="cap-top">
+              <span class="cap-num">01</span>
+              <span class="status-tag status-implemented">IMPLEMENTED</span>
+            </div>
+            <h3>Unified AI request telemetry</h3>
+            <p>
+              Normalize requests, usage payloads, errors, and streaming chunks across OpenAI, OpenRouter, Groq, Gemini, OpenAI-compatible endpoints, and custom providers via a single SDK interface.
+            </p>
+            <div class="cap-meta">Trace → Span → ProviderAttempt · Privacy-first metadata default</div>
+          </article>
+
+          <article class="cap-card cap-lime-bordered">
+            <div class="cap-top">
+              <span class="cap-num">02</span>
+              <span class="status-tag status-implemented-inv">IMPLEMENTED</span>
+            </div>
+            <h3>Token and latency analysis</h3>
+            <p>
+              Aggregate logical request counts without double-counting retries, track usage coverage separately from missing payloads, and compute P50, P95, and sample-gated P99 latencies.
+            </p>
+            <div class="cap-meta">WorkloadAnalyticsEngine · eco.analyze_traces()</div>
+          </article>
+
+          <article class="cap-card cap-lime-bordered">
+            <div class="cap-top">
+              <span class="cap-num">03</span>
+              <span class="status-tag status-implemented-inv">IMPLEMENTED</span>
+            </div>
+            <h3>Duplicate request detection</h3>
+            <p>
+              Identify exact repeated prompts using privacy-preserving SHA-256 request hashes computed in memory, respecting configurable normalization rules, time windows, and project boundaries.
+            </p>
+            <div class="cap-meta">Works even when capture_content=False</div>
+          </article>
+
+          <article class="cap-card cap-dark">
+            <div class="cap-top">
+              <span class="cap-num">04</span>
+              <span class="status-tag status-optional">IMPLEMENTED · OPTIONAL EMBEDDINGS</span>
+            </div>
+            <h3>Semantic similarity detection</h3>
+            <p>
+              Cluster near-duplicate prompts using the built-in indexed TF-IDF/n-gram similarity engine by default, or install <code>ecotrace-ai[embeddings]</code> for dense sentence-transformer vectors.
+            </p>
+            <div class="cap-meta">BuiltInVectorSimilarity · Optional sentence-transformers</div>
+          </article>
+
+          <article class="cap-card cap-lime-bordered">
+            <div class="cap-top">
+              <span class="cap-num">05</span>
+              <span class="status-tag status-implemented-inv">IMPLEMENTED · ADVISORY</span>
+            </div>
+            <h3>Optimization recommendations</h3>
+            <p>
+              Generate structured, opt-in recommendations covering caching, context trimming, model selection, and retry behavior—each backed by evidence, risk notes, and verification steps.
+            </p>
+            <div class="cap-meta">Developer-controlled · Never auto-mutates live traffic</div>
+          </article>
+
+          <article class="cap-card cap-dark">
+            <div class="cap-top">
+              <span class="cap-num">06</span>
+              <span class="status-tag status-implemented">IMPLEMENTED · CONFIGURED PRICING</span>
+            </div>
+            <h3>Cost and workload insights</h3>
+            <p>
+              Calculate API spend using configured model pricing via <code>CostCalculator</code> (reporting <code>None</code> when unconfigured) and compare baseline vs. optimized traces without fabricating savings.
+            </p>
+            <div class="cap-meta">Planned: automated provider catalog sync &amp; hosted SaaS billing</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- G. HOW IT WORKS (LIME SURFACE + BLACK WORKBENCH) -->
+    <section class="section-lime workflow-section" id="how-it-works" aria-labelledby="workflow-title">
+      <div class="container">
+        <div class="editorial-header" data-reveal>
+          <div class="kicker kicker-on-lime">04 // HOW IT WORKS</div>
+          <h2 class="display-lg" id="workflow-title">
+            INTEGRATION SHOULD BE SIMPLE.
+          </h2>
+          <p class="editorial-intro">
+            Install the Python package, instrument your AI calls with minimal overhead, and inspect real workload patterns locally or through the FastAPI dashboard.
+          </p>
+        </div>
+
+        <div class="workflow-split" data-reveal>
+          <ol class="workflow-steps">
+            <li>
+              <span class="step-idx">01</span>
+              <div>
+                <h3>Install EcoTrace SDK</h3>
+                <p>Install the lightweight core package (Python 3.10+).</p>
+              </div>
+            </li>
+            <li>
+              <span class="step-idx">02</span>
+              <div>
+                <h3>Integrate it into an AI application</h3>
+                <p>Track calls via <code>eco.track()</code>, <code>eco.start_trace()</code>, <code>@track</code>, or <code>instrument(eco, client)</code>.</p>
+              </div>
+            </li>
+            <li>
+              <span class="step-idx">03</span>
+              <div>
+                <h3>Capture workload telemetry</h3>
+                <p>Persist traces and provider attempts to SQLite, memory, or PostgreSQL with fail-open safety.</p>
+              </div>
+            </li>
+            <li>
+              <span class="step-idx">04</span>
+              <div>
+                <h3>Analyze patterns through the dashboard</h3>
+                <p>Run <code>ecotrace dashboard --host 127.0.0.1 --port 8000 --db ecotrace.db</code> to inspect traces.</p>
+              </div>
+            </li>
+            <li>
+              <span class="step-idx">05</span>
+              <div>
+                <h3>Identify optimization opportunities</h3>
+                <p>Review duplicate clusters, token overhead, and latency outliers—then verify improvements with <code>measure_optimization()</code>.</p>
+              </div>
+            </li>
+          </ol>
+
+          <div class="workbench" aria-label="SDK installation and Python integration examples">
+            <div class="install-bar">
+              <div class="install-cmd">
+                <span class="prompt-glyph" aria-hidden="true">$</span>
+                <code id="install-command">pip install ecotrace-ai</code>
+              </div>
+              <button class="copy-btn" type="button" data-copy-target="install-command" aria-label="Copy pip install command">
+                COPY
+              </button>
+            </div>
+
+            <div class="code-tabs" role="tablist" aria-label="Verified Python SDK examples">
+              <button class="code-tab is-active" type="button" role="tab" aria-selected="true" data-snippet="track">eco.track()</button>
+              <button class="code-tab" type="button" role="tab" aria-selected="false" data-snippet="trace">start_trace()</button>
+              <button class="code-tab" type="button" role="tab" aria-selected="false" data-snippet="instrument">instrument()</button>
+            </div>
+
+            <div class="code-panel">
+              <div class="code-panel-bar">
+                <span class="mono-label text-lime" id="snippet-filename">quickstart_track.py</span>
+                <button class="copy-btn copy-btn-ghost" type="button" data-copy-target="sdk-code-block" aria-label="Copy Python code snippet">
+                  COPY SNIPPET
+                </button>
+              </div>
+              <pre><code id="sdk-code-block">from ecotrace import EcoTrace
+
+with EcoTrace(project="shopeasy", storage="sqlite", capture_content=True) as eco:
+    result = eco.track(
+        provider="openrouter",
+        model="openai/gpt-4o-mini",
+        prompt="Where is my order?",
+        response={
+            "choices": [{"message": {"content": "Your order is on its way."}}],
+            "usage": {"prompt_tokens": 14, "completion_tokens": 7, "total_tokens": 21},
+        },
+        latency_ms=420,
+    )
+    print(f"Tokens: {result.event.total_tokens} | Duplicate: {result.is_duplicate}")</code></pre>
+            </div>
+
+            <div class="cli-bar">
+              <span class="mono-label text-white-dim">LOCAL DASHBOARD CLI</span>
+              <div class="cli-cmd-row">
+                <code id="cli-command">ecotrace dashboard --host 127.0.0.1 --port 8000 --db ecotrace.db</code>
+                <button class="copy-btn copy-btn-ghost" type="button" data-copy-target="cli-command" aria-label="Copy dashboard launch command">COPY</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- H. DEVELOPER SECTION (BLACK BACKGROUND, LIME TYPOGRAPHY & TECHNICAL VISUALIZATION) -->
+    <section class="section-black developers-section" id="developers" aria-labelledby="developers-title">
+      <div class="container">
+        <div class="dev-grid">
+          <div class="dev-copy" data-reveal>
+            <div class="kicker kicker-on-black">05 // DEVELOPER INFRASTRUCTURE</div>
+            <h2 class="display-lg text-lime" id="developers-title">
+              BUILT FOR DEVELOPERS. DESIGNED FOR EFFICIENT AI.
+            </h2>
+            <p class="section-sub text-white-dim">
+              Provider-agnostic Python SDK engineered with fail-open guards, automatic secret redaction, and explicit metric provenance. Drop it into existing LLM pipelines without vendor lock-in.
+            </p>
+
+            <div class="dev-facts">
+              <div class="dev-fact">
+                <span class="mono-label text-lime">PYTHON SDK</span>
+                <p><code>ecotrace-ai</code> · Python 3.10+ · Zero mandatory runtime dependencies for core tracking.</p>
+              </div>
+              <div class="dev-fact">
+                <span class="mono-label text-lime">PROVIDER-AGNOSTIC</span>
+                <p>Built-in OpenAI, OpenRouter, Groq, Gemini, OpenAI-compatible adapters + <code>eco.register_provider()</code>.</p>
+              </div>
+              <div class="dev-fact">
+                <span class="mono-label text-lime">PRIVACY BY DEFAULT</span>
+                <p><code>capture_content=False</code> computes SHA-256 request hashes in memory without storing prompt text.</p>
+              </div>
+            </div>
+
+            <div class="cta-row">
+              <a class="btn btn-lime" href="https://github.com/josheworks/EcoTrace-AI" target="_blank" rel="noreferrer">
+                GitHub Repository <span aria-hidden="true">↗</span>
+              </a>
+              <a class="btn btn-outline-lime" href="https://github.com/josheworks/EcoTrace-AI/blob/main/docs/QUICKSTART.md" target="_blank" rel="noreferrer">
+                Documentation <span aria-hidden="true">↗</span>
+              </a>
+            </div>
+          </div>
+
+          <!-- Technical 5-Layer Architecture Matrix -->
+          <aside class="arch-matrix" aria-label="EcoTrace five-layer system architecture" data-reveal>
+            <div class="arch-head">
+              <span class="mono-label text-lime">SYSTEM ARCHITECTURE // 5 DECOUPLED LAYERS</span>
+              <span class="mono-label text-white-dim">v0.1.2</span>
+            </div>
+
+            <div class="arch-layers">
+              <div class="arch-layer">
+                <span class="layer-id">L5</span>
+                <div>
+                  <strong>Platform &amp; Dashboard</strong>
+                  <small>FastAPI dashboard UI, authenticated <code>/api/v1/*</code> API, project isolation</small>
+                </div>
+              </div>
+              <div class="arch-layer">
+                <span class="layer-id">L4</span>
+                <div>
+                  <strong>Optimization Engine</strong>
+                  <small><code>OptimizationAdvisor</code> &amp; <code>OptimizationMeasurer</code> (baseline vs. optimized)</small>
+                </div>
+              </div>
+              <div class="arch-layer">
+                <span class="layer-id">L3</span>
+                <div>
+                  <strong>Workload Intelligence</strong>
+                  <small><code>WorkloadAnalyticsEngine</code> &amp; 5 independent inefficiency detectors</small>
+                </div>
+              </div>
+              <div class="arch-layer">
+                <span class="layer-id">L2</span>
+                <div>
+                  <strong>Telemetry Engine</strong>
+                  <small>Provider normalization, <code>Redactor</code> secret scrubbing, SQLite / Memory / Postgres</small>
+                </div>
+              </div>
+              <div class="arch-layer arch-layer-lime">
+                <span class="layer-id">L1</span>
+                <div>
+                  <strong>Developer SDK</strong>
+                  <small><code>EcoTrace</code>, <code>start_trace()</code>, <code>start_span()</code>, <code>@track</code>, <code>instrument()</code></small>
+                </div>
+              </div>
+            </div>
+
+            <div class="arch-foot">
+              <span>LICENSE: MIT</span>
+              <span>FAIL-OPEN TELEMETRY GUARANTEED</span>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- I. FINAL CTA (BOLD LIME FINALE) -->
+    <section class="section-lime final-cta" aria-labelledby="final-cta-title">
+      <div class="container final-cta-inner" data-reveal>
+        <div class="kicker kicker-on-lime">GET STARTED</div>
+        <h2 class="display-xl" id="final-cta-title">
+          BUILD SMARTER.<br>
+          RUN LEANER.
+        </h2>
+        <p class="final-cta-sub">
+          Make your AI workloads more visible, efficient and measurable with EcoTrace.
+        </p>
+        <div class="cta-row cta-row-center">
+          <a class="btn btn-black" href="https://github.com/josheworks/EcoTrace-AI" target="_blank" rel="noreferrer">
+            Explore SDK <span aria-hidden="true">↗</span>
+          </a>
+          <a class="btn btn-outline-black" href="https://github.com/josheworks/EcoTrace-AI" target="_blank" rel="noreferrer">
+            GitHub <span aria-hidden="true">↗</span>
+          </a>
+          <a class="btn btn-outline-black" href="https://github.com/josheworks/EcoTrace-AI/blob/main/docs/GUIDE.md" target="_blank" rel="noreferrer">
+            Documentation <span aria-hidden="true">↗</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- J. FOOTER (MINIMALIST BLACK SURFACE) -->
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="EcoTrace AI back to top">
+          <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="33" height="33" stroke="currentColor" stroke-width="2"/>
+            <rect x="7" y="18" width="5" height="11" stroke="currentColor" stroke-width="1.75"/>
+            <rect x="15.5" y="7" width="5" height="22" fill="currentColor"/>
+            <rect x="24" y="13" width="5" height="16" stroke="currentColor" stroke-width="1.75"/>
+          </svg>
+          <span class="brand-wordmark">ECOTRACE</span>
+          <span class="brand-badge">AI</span>
+        </a>
+        <p>Make every AI request count.</p>
+      </div>
+
+      <div class="footer-col">
+        <span class="mono-label text-lime">PRODUCT</span>
+        <a href="#problem">Why EcoTrace</a>
+        <a href="#dashboard">Dashboard Preview</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="#how-it-works">How It Works</a>
+      </div>
+
+      <div class="footer-col">
+        <span class="mono-label text-lime">DEVELOPERS</span>
+        <a href="https://github.com/josheworks/EcoTrace-AI/blob/main/docs/QUICKSTART.md" target="_blank" rel="noreferrer">Quickstart</a>
+        <a href="https://github.com/josheworks/EcoTrace-AI/blob/main/docs/GUIDE.md" target="_blank" rel="noreferrer">Developer Guide</a>
+        <a href="https://github.com/josheworks/EcoTrace-AI/blob/main/docs/API_REFERENCE.md" target="_blank" rel="noreferrer">API Reference</a>
+        <a href="https://github.com/josheworks/EcoTrace-AI/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noreferrer">Architecture</a>
+      </div>
+
+      <div class="footer-col">
+        <span class="mono-label text-lime">OPEN SOURCE</span>
+        <a href="https://github.com/josheworks/EcoTrace-AI" target="_blank" rel="noreferrer">GitHub ↗</a>
+        <a href="https://github.com/josheworks/EcoTrace-AI/blob/main/LICENSE" target="_blank" rel="noreferrer">MIT License ↗</a>
+      </div>
+    </div>
+
+    <div class="container footer-bottom">
+      <span>© <span id="copyright-year">2026</span> EcoTrace AI. All rights reserved.</span>
+      <span>LIME #C6FF33 × BLACK #000000</span>
+    </div>
+  </footer>
+</body>
+</html>

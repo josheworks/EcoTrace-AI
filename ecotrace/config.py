@@ -48,21 +48,46 @@ class EcoTraceConfig:
     redaction: Optional[RedactionConfig] = None
     retention_days: Optional[int] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    endpoint: Optional[str] = None
+    batch_size: int = 20
+    flush_interval_seconds: float = 1.0
+    max_buffer_size: int = 1000
+    timeout_seconds: float = 5.0
+    max_retries: int = 3
+    retry_backoff_base: float = 0.25
+    environment: Optional[str] = None
 
     def __post_init__(self) -> None:
         """Validate and normalize configuration after initialization."""
         if not isinstance(self.storage, str):
             raise ConfigurationError(
                 f"Unsupported storage backend type: {type(self.storage).__name__}. "
-                f"Supported: 'memory', 'sqlite'"
+                f"Supported: 'memory', 'sqlite', 'cloud'"
             )
         normalized_storage = self.storage.strip().lower()
-        if normalized_storage not in ("memory", "sqlite"):
+        if normalized_storage not in ("memory", "sqlite", "cloud"):
             raise ConfigurationError(
                 f"Unsupported storage backend: {self.storage!r}. "
-                f"Supported: 'memory', 'sqlite'"
+                f"Supported: 'memory', 'sqlite', 'cloud'"
             )
         self.storage = normalized_storage
+
+        if self.endpoint is not None:
+            if not isinstance(self.endpoint, str) or not self.endpoint.strip():
+                raise ConfigurationError("endpoint must be a non-empty URL string when provided.")
+            cleaned_ep = self.endpoint.strip().rstrip("/")
+            if not (cleaned_ep.startswith("http://") or cleaned_ep.startswith("https://")):
+                raise ConfigurationError("endpoint must start with 'http://' or 'https://'.")
+            self.endpoint = cleaned_ep
+
+        if self.batch_size < 1:
+            raise ConfigurationError("batch_size must be >= 1.")
+        if self.max_buffer_size < 1:
+            raise ConfigurationError("max_buffer_size must be >= 1.")
+        if self.timeout_seconds <= 0:
+            raise ConfigurationError("timeout_seconds must be > 0.")
+        if self.max_retries < 0:
+            raise ConfigurationError("max_retries must be >= 0.")
 
         if self.storage == "sqlite":
             if not isinstance(self.storage_path, str) or not self.storage_path.strip():
@@ -110,6 +135,13 @@ class EcoTraceConfig:
             ),
             fail_open=os.environ.get("ECOTRACE_FAIL_OPEN", "true").lower() == "true",
             retention_days=retention_days,
+            endpoint=os.environ.get("ECOTRACE_ENDPOINT") or None,
+            batch_size=int(os.environ.get("ECOTRACE_BATCH_SIZE", "20")),
+            flush_interval_seconds=float(os.environ.get("ECOTRACE_FLUSH_INTERVAL", "1.0")),
+            max_buffer_size=int(os.environ.get("ECOTRACE_MAX_BUFFER_SIZE", "1000")),
+            timeout_seconds=float(os.environ.get("ECOTRACE_TIMEOUT_SECONDS", "5.0")),
+            max_retries=int(os.environ.get("ECOTRACE_MAX_RETRIES", "3")),
+            environment=os.environ.get("ECOTRACE_ENVIRONMENT") or None,
         )
 
     def __repr__(self) -> str:
@@ -117,6 +149,7 @@ class EcoTraceConfig:
         return (
             f"EcoTraceConfig("
             f"api_key={'***' if self.api_key else None}, "
+            f"endpoint={self.endpoint!r}, "
             f"project={self.project!r}, "
             f"storage={self.storage!r}, "
             f"capture_content={self.capture_content}, "

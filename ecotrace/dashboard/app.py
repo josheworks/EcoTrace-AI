@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import logging
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,13 +17,19 @@ from fastapi.staticfiles import StaticFiles
 
 from ecotrace.dashboard.seed import seed_database
 from ecotrace.dashboard.service import DashboardService
-from ecotrace.storage.base import BaseStorage
 from ecotrace.platform import (
     DeploymentConfig,
     PersistentUsageLedger,
     PlatformStore,
     create_platform_router,
+    create_proxy_router,
 )
+from ecotrace.platform.analytics import CloudAnalyticsEngine
+from ecotrace.platform.pipeline import CloudDetectionEngine, DetectionConfig, EventProcessingPipeline
+from ecotrace.platform.security import RateLimiter, install_security_handlers
+from ecotrace.storage.base import BaseStorage
+from ecotrace.storage.database import DatabaseAdapter
+from ecotrace.storage.postgres import PostgresStorage
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -36,9 +44,13 @@ def create_app(
     cors_allow_credentials: Optional[bool] = None,
     require_dashboard_auth: Optional[bool] = None,
     allow_open_registration: Optional[bool] = None,
+    db: Optional[DatabaseAdapter] = None,
+    pg_connect_fn: Optional[Callable[[str], Any]] = None,
+    rate_limiter: Optional[RateLimiter] = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     cfg = deployment_config or DeploymentConfig.from_env()
+    logging.basicConfig(level=getattr(logging, cfg.log_level.upper(), logging.INFO))
     effective_admin = admin_token if admin_token is not None else cfg.admin_token
     if effective_admin == "":
         effective_admin = None
@@ -62,26 +74,91 @@ def create_app(
     if "*" in effective_origins and effective_creds:
         effective_creds = False
 
-    service = DashboardService(storage=storage, db_path=db_path)
-    platform_store = PlatformStore(db_path=db_path)
-    usage_ledger = PersistentUsageLedger(db_path=db_path)
+    effective_db_path = db_path if db_path != "ecotrace.db" else cfg.sqlite_path
+    shared_db = db
+    if shared_db is None:
+        if cfg.storage_backend == "postgres":
+            shared_db = DatabaseAdapter(
+                backend="postgres",
+                dsn=cfg.database_url,
+                connect_fn=pg_connect_fn,
+            )
+        else:
+            shared_db = DatabaseAdapter(backend="sqlite", db_path=effective_db_path)
+
+    effective_storage = storage
+    if effective_storage is None and cfg.storage_backend == "postgres":
+        assert cfg.database_url is not None
+        effective_storage = PostgresStorage(
+            cfg.database_url, connect_fn=pg_connect_fn
+        )
+
+    service = DashboardService(storage=effective_storage, db_path=effective_db_path)
+    platform_store = PlatformStore(db_path=effective_db_path, db=shared_db)
+    usage_ledger = PersistentUsageLedger(db_path=effective_db_path, db=shared_db)
+    detection_engine = CloudDetectionEngine(
+        shared_db,
+        cost_calculator=service.cost_calculator,
+        config=DetectionConfig(similarity_threshold=cfg.similarity_threshold),
+    )
+    pipeline = EventProcessingPipeline(
+        shared_db,
+        cost_calculator=service.cost_calculator,
+        detection_engine=detection_engine,
+    )
+    analytics_engine = CloudAnalyticsEngine(
+        shared_db, cost_calculator=service.cost_calculator
+    )
+    effective_rate_limiter = rate_limiter or RateLimiter(
+        limit=cfg.rate_limit_requests,
+        window_seconds=cfg.rate_limit_window_seconds,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            pipeline.stop()
+            service.close()
+            usage_ledger.close()
+            platform_store.close()
+            if db is None:
+                shared_db.close()
 
     app = FastAPI(
-        title="EcoTrace AI Observability Dashboard",
-        description="Developer LLM observability and analytics platform",
+        title="EcoTrace AI Observability & Cloud Platform",
+        description="Multi-tenant LLM observability, detection, and optimization platform",
         version="0.1.2",
+        lifespan=lifespan,
     )
     app.state.service = service
     app.state.platform_store = platform_store
     app.state.usage_ledger = usage_ledger
+    app.state.db = shared_db
+    app.state.pipeline = pipeline
+    app.state.analytics_engine = analytics_engine
     app.state.deployment_config = cfg
+
+    install_security_handlers(
+        app,
+        max_request_bytes=cfg.max_request_bytes,
+        rate_limiter=effective_rate_limiter,
+    )
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=effective_origins,
         allow_credentials=effective_creds,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Admin-Token"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-API-Key",
+            "X-Admin-Token",
+            "X-Request-ID",
+            "X-Trace-ID",
+        ],
     )
 
     # Static asset mounts
@@ -322,10 +399,30 @@ def create_app(
         admin_token=effective_admin,
         allow_open_registration=effective_open_reg,
         usage_ledger=usage_ledger,
+        pipeline=pipeline,
+        analytics_engine=analytics_engine,
+        max_batch_size=cfg.max_batch_size,
+        ingestion_timeout_seconds=cfg.ingestion_timeout_seconds,
     )
     app.include_router(platform_router, prefix="/api/v1")
+    proxy_router = create_proxy_router(
+        platform_store=platform_store,
+        pipeline=pipeline,
+        default_upstream_url=cfg.proxy_upstream_url,
+        default_timeout_seconds=cfg.proxy_timeout_seconds,
+        default_max_retries=cfg.proxy_max_retries,
+        default_capture_content=cfg.proxy_capture_content,
+        allowed_upstreams=cfg.proxy_allowed_upstreams or None,
+    )
+    app.include_router(proxy_router)
 
     return app
+
+
+def create_asgi_app() -> FastAPI:
+    """ASGI factory entrypoint for production servers (`uvicorn ecotrace.dashboard.app:create_asgi_app --factory`)."""
+    cfg = DeploymentConfig.from_env()
+    return create_app(db_path=cfg.sqlite_path, deployment_config=cfg)
 
 
 def run_dashboard(
@@ -339,7 +436,13 @@ def run_dashboard(
     """Launch the dashboard web server via Uvicorn."""
     import uvicorn
 
-    if auto_seed and storage is None and not os.path.exists(db_path):
+    cfg = DeploymentConfig.from_env()
+    if (
+        auto_seed
+        and cfg.storage_backend == "sqlite"
+        and storage is None
+        and not os.path.exists(db_path)
+    ):
         print(f"[*] Seeding initial developer sample telemetry into '{db_path}'...")
         seed_database(db_path=db_path)
 
@@ -347,6 +450,7 @@ def run_dashboard(
         db_path=db_path,
         storage=storage,
         admin_token=os.environ.get("ECOTRACE_ADMIN_TOKEN") or None,
+        deployment_config=cfg,
     )
     print("============================================================")
     print(" EcoTrace AI Observability & Analytics Platform")

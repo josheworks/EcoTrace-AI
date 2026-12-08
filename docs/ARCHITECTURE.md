@@ -1,47 +1,54 @@
 # EcoTrace AI — System Architecture
 
-## Overview
+## Cloud & Self-Hosted Overview
 
-EcoTrace AI is organized into five decoupled layers following the `OBSERVE -> DETECT -> ANALYZE -> OPTIMIZE -> MEASURE` pipeline:
+EcoTrace AI follows the `OBSERVE -> DETECT -> ANALYZE -> OPTIMIZE -> MEASURE` pipeline across both local SDK mode and multi-tenant Cloud SaaS mode:
 
 ```text
-+-------------------------------------------------------------------+
-| Layer 5: Platform (Dashboard UI, FastAPI API, Projects, Auth)     |
-+-------------------------------------------------------------------+
-| Layer 4: Optimization Engine (Recommendations, Before/After Sim)  |
-+-------------------------------------------------------------------+
-| Layer 3: Workload Intelligence (Analytics & Inefficiency Detectors)|
-+-------------------------------------------------------------------+
-| Layer 2: Telemetry Engine (Normalization, Privacy, Context, Store)|
-+-------------------------------------------------------------------+
-| Layer 1: Developer SDK (EcoTrace, start_trace, start_span, @track)|
-+-------------------------------------------------------------------+
+  Python SDK (Cloud Mode) ──────┐
+                                ├──▶ POST /api/v1/ingest/{events,batch}
+  Future OpenAI Proxy ──────────┘              │
+                                               ▼
+                         Security Middleware (Size, Rate Limit, X-Request-ID)
+                                               │
+                                               ▼
+                         API Key Auth (SHA-256) + Scope Check (ingest vs dashboard)
+                                               │
+                                               ▼
+                         Tenant & Project Isolation (org_id / project_id)
+                                               │
+                                               ▼
+                         UnifiedEvent v1.0 Validation, Normalization & Redaction
+                                               │
+                                               ▼
+                         Idempotent Persistence (UNIQUE tenant_id, project_id, event_id)
+                                     ┌─────────┴─────────┐
+                                     ▼                   ▼
+                         CloudDetectionEngine    CloudAnalyticsEngine (SQL)
+                         (Exact / Semantic /     (Observed vs Estimated vs
+                          Context Efficiency)     Verified Savings)
+                                     └─────────┬─────────┘
+                                               ▼
+                         DatabaseAdapter (SQLite dev / PostgreSQL pooled prod)
+                                               │
+                                               ▼
+                         Dashboard API (/api/v1/*) & EcoTrace Cloud UI (/ecotrace/)
 ```
 
 ## Core Design Invariants
 
-1. **Logical Requests vs. Provider Attempts:**
-   - One logical AI operation = one `Trace`.
-   - Sub-operations (LLM calls, tool execution, fallback orchestrators) = `Span`s inside that `Trace`.
-   - Individual provider invocations (retries, fallbacks across providers/models) = `ProviderAttempt`s inside a `Span`.
-   - Retries and fallbacks never inflate logical user request counts.
-
-2. **Metric Provenance (Data Accuracy):**
-   Every measurement carries explicit provenance:
-   - `provider_reported`: Token counts extracted directly from provider response usage payloads.
-   - `locally_measured`: Wall-clock / monotonic latencies (`latency_ms`, `ttft_ms`, `duration_ms`).
-   - `estimated`: Optional client-side estimates (kept in dedicated `estimated_*` fields, never written into `reported_*` fields).
-   - `unavailable`: Missing provider usage (`usage_available=False`, `reported_*_tokens=None`), never silently converted to `0`.
-   - Pricing: `CostCalculator` returns `None` when pricing for a model is unconfigured.
-
+1. **Multi-Tenant Hierarchy & Isolation:**
+   - `Organization (tenant_id) -> Users / Projects (project_id) -> API Keys -> UnifiedEvents / Detections / OptimizationRecords`.
+   - `tenant_id` and `project_id` are resolved strictly from the authenticated SHA-256 hashed API key; client-supplied mismatches fail closed with `403 Forbidden`.
+   - Ingestion scopes (`ingest`/`write`) are strictly separated from dashboard/read scopes (`dashboard`/`read`) and management scopes (`admin`).
+2. **Metric Provenance & Truthfulness:**
+   - **Observed metrics**: directly recorded requests, provider-reported tokens, measured latencies, error rates. Missing token or cost fields remain `null` (`None`), never fabricated or coerced to zero.
+   - **Estimated metrics**: duplicate/similarity/context opportunities and unverified cost projections are explicitly labeled `estimated`.
+   - **Verified metrics**: `actual_tokens_saved` and `actual_cost_saved_usd` are computed solely from verified before/after `OptimizationRecord` measurements.
 3. **Privacy by Default:**
-   - New trace/span/attempt APIs default to metadata-only (`capture_content=False`): prompts, responses, and raw request/response bodies are not persisted unless explicitly opted in.
-   - Request hashes (`SHA-256`) are computed in memory before discarding content so duplicate detection still works without storing raw prompt text.
-   - Redaction protects API keys, bearer tokens, authorization headers, and secret patterns across metadata, error messages, and debug logs while preserving numeric token-usage keys (`input_tokens`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `*_token_count`).
-
-4. **Fail-Open Reliability:**
-   - Internal telemetry errors (normalization, redaction, event listeners, storage writes) are isolated, recorded in SDK diagnostics/safe logs, and never raise into host application code or alter provider responses/exceptions.
-
-5. **Storage & Migrations:**
-   - `BaseStorage` defines the persistence contract implemented by `MemoryStorage` and `SQLiteStorage` (and future PostgreSQL storage in M7).
-   - `SQLiteStorage` uses WAL mode, parameterized queries, relational tables (`traces`, `spans`, `provider_attempts`, `request_events`), appropriate indexes, and idempotent schema migrations (`schema_migrations`).
+   - `capture_content=False` by default on both SDK and Project policies.
+   - Prompts are hashed in memory (`prompt_hash` and `normalized_prompt_hash`) so exact duplicate detection works without storing raw prompt text.
+   - Provider authorization headers (`Authorization`, `X-API-Key`, cookies) and API secret patterns (`et_live_*`, `eco_*`, `sk-*`, etc.) are stripped or redacted prior to persistence and excluded from logs.
+4. **Storage & Migrations:**
+   - `DatabaseAdapter` (`ecotrace/storage/database.py`) provides ordered idempotent migrations (`schema_migrations` 100–102) across SQLite (WAL) and pooled PostgreSQL (`psycopg` / `psycopg2`).
+   - `BaseStorage` (`MemoryStorage`, `SQLiteStorage`, `PostgresStorage`) remains intact for local SDK and trace-level workflows.
