@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import threading
 import time
 import uuid
 from collections import defaultdict, deque
-from typing import Any, Callable, Deque, Dict, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -87,13 +88,78 @@ def build_error_payload(
     }
 
 
-def _safe_client_ip(request: Request) -> str:
+_IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+
+_DASHBOARD_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+
+def _parse_trusted_networks(
+    trusted_proxies: Optional[Sequence[str]],
+) -> Tuple[_IPNetwork, ...]:
+    nets: List[_IPNetwork] = []
+    for raw in trusted_proxies or ():
+        item = str(raw).strip()
+        if not item:
+            continue
+        nets.append(ipaddress.ip_network(item, strict=False))
+    return tuple(nets)
+
+
+def _safe_client_ip(
+    request: Request,
+    trusted_networks: Sequence[_IPNetwork] = (),
+) -> str:
+    """Extract client IP, trusting X-Forwarded-For only from configured trusted proxy peers."""
+    peer = (request.client.host if (request.client and request.client.host) else "").strip()
+    if not peer:
+        return "unknown"
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+
+    if not trusted_networks or not any(peer_ip in net for net in trusted_networks):
+        return peer
+
     fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+    if not fwd:
+        return peer
+
+    # Walk right-to-left and stop at the first hop not in trusted_networks
+    hops = [part.strip() for part in fwd.split(",") if part.strip()]
+    for hop in reversed(hops):
+        try:
+            hop_ip = ipaddress.ip_address(hop)
+        except ValueError:
+            return peer
+        if not any(hop_ip in net for net in trusted_networks):
+            return str(hop_ip)
+    return peer
+
+
+def _apply_security_headers(headers: Any, path: str) -> None:
+    """Attach standard HTTP security headers without overriding explicit endpoint headers."""
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("X-Frame-Options", "DENY")
+    headers.setdefault("Referrer-Policy", "no-referrer")
+    headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if (
+        path.startswith(("/api/", "/v1/", "/proxy/"))
+        or path in ("/api", "/api/v1")
+    ):
+        headers.setdefault("Cache-Control", "no-store")
+    if path in ("/ecotrace", "/ecotrace/"):
+        headers.setdefault("Content-Security-Policy", _DASHBOARD_CSP)
 
 
 def install_security_handlers(
@@ -101,8 +167,10 @@ def install_security_handlers(
     *,
     max_request_bytes: int = 1_048_576,
     rate_limiter: Optional[RateLimiter] = None,
+    trusted_proxies: Optional[Sequence[str]] = None,
 ) -> None:
-    """Attach correlation IDs, request-size guards, structured logging, and safe error handlers."""
+    """Attach correlation IDs, request-size guards, security headers, structured logging, and safe error handlers."""
+    trusted_networks = _parse_trusted_networks(trusted_proxies)
 
     @app.middleware("http")
     async def request_guard_middleware(
@@ -124,7 +192,7 @@ def install_security_handlers(
         if content_length is not None:
             try:
                 if int(content_length) > max_request_bytes:
-                    return JSONResponse(
+                    resp_413 = JSONResponse(
                         status_code=413,
                         content=build_error_payload(
                             code="payload_too_large",
@@ -134,6 +202,8 @@ def install_security_handlers(
                         ),
                         headers={"X-Request-ID": req_id, "X-Trace-ID": trace_id},
                     )
+                    _apply_security_headers(resp_413.headers, request.url.path)
+                    return resp_413
             except ValueError:
                 pass
 
@@ -146,7 +216,7 @@ def install_security_handlers(
         if request.method in ("POST", "PUT", "PATCH") and protected_path:
             body = await request.body()
             if len(body) > max_request_bytes:
-                return JSONResponse(
+                resp_413 = JSONResponse(
                     status_code=413,
                     content=build_error_payload(
                         code="payload_too_large",
@@ -156,6 +226,8 @@ def install_security_handlers(
                     ),
                     headers={"X-Request-ID": req_id, "X-Trace-ID": trace_id},
                 )
+                _apply_security_headers(resp_413.headers, request.url.path)
+                return resp_413
 
         # Rate limit /api/v1 and proxy endpoints (excluding /api/v1/health)
         rate_headers: Dict[str, str] = {}
@@ -180,7 +252,7 @@ def install_security_handlers(
 
                 bucket_id = "key:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
             else:
-                bucket_id = "ip:" + _safe_client_ip(request)
+                bucket_id = "ip:" + _safe_client_ip(request, trusted_networks)
             allowed, remaining, reset_after = rate_limiter.check(bucket_id)
             rate_headers = {
                 "X-RateLimit-Limit": str(rate_limiter.limit),
@@ -188,7 +260,7 @@ def install_security_handlers(
                 "X-RateLimit-Reset": str(reset_after),
             }
             if not allowed:
-                return JSONResponse(
+                resp_429 = JSONResponse(
                     status_code=429,
                     content=build_error_payload(
                         code="rate_limit_exceeded",
@@ -203,11 +275,14 @@ def install_security_handlers(
                         **rate_headers,
                     },
                 )
+                _apply_security_headers(resp_429.headers, request.url.path)
+                return resp_429
 
         response = await call_next(request)
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         response.headers["X-Request-ID"] = req_id
         response.headers["X-Trace-ID"] = trace_id
+        _apply_security_headers(response.headers, request.url.path)
         for hk, hv in rate_headers.items():
             response.headers[hk] = hv
 
@@ -289,7 +364,7 @@ def install_security_handlers(
             )
         )
         # Never expose internal database or stack errors to customers
-        return JSONResponse(
+        resp = JSONResponse(
             status_code=500,
             content=build_error_payload(
                 code="internal_error",
@@ -298,3 +373,5 @@ def install_security_handlers(
                 trace_id=trace_id,
             ),
         )
+        _apply_security_headers(resp.headers, request.url.path)
+        return resp

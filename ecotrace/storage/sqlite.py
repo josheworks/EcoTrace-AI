@@ -6,8 +6,9 @@ import json
 import os
 import sqlite3
 import threading
+from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ecotrace.exceptions import StorageError
 from ecotrace.storage.base import BaseStorage
@@ -380,7 +381,7 @@ class SQLiteStorage(BaseStorage):
             params.append(model)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        query = f"SELECT * FROM request_events {where} ORDER BY timestamp DESC LIMIT ? OFFSET ?"
+        query = f"SELECT * FROM request_events {where} ORDER BY timestamp DESC, request_id DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
 
         with self._lock:
@@ -712,7 +713,7 @@ class SQLiteStorage(BaseStorage):
             params.append(status)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        query = f"SELECT * FROM traces {where} ORDER BY started_at DESC LIMIT ? OFFSET ?"
+        query = f"SELECT * FROM traces {where} ORDER BY started_at DESC, trace_id DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
 
         with self._lock:
@@ -896,6 +897,93 @@ class SQLiteStorage(BaseStorage):
                 return [str(r[0]) for r in rows if r[0]]
             except sqlite3.Error as exc:
                 raise StorageError(f"Failed to list projects: {exc}") from exc
+
+    def get_request_filter_options(self, project: Optional[str] = None) -> Dict[str, List[str]]:
+        """Return distinct sorted provider and model values across request_events."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if project is not None:
+            clauses.append("project = ?")
+            params.append(project)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            try:
+                prov_rows = self._conn.execute(
+                    f"SELECT DISTINCT provider FROM request_events {where} ORDER BY provider ASC",
+                    params,
+                ).fetchall()
+                model_rows = self._conn.execute(
+                    f"SELECT DISTINCT model FROM request_events {where} ORDER BY model ASC",
+                    params,
+                ).fetchall()
+                return {
+                    "providers": sorted({str(r[0]) for r in prov_rows if r[0]}),
+                    "models": sorted({str(r[0]) for r in model_rows if r[0]}),
+                }
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to load request filter options: {exc}") from exc
+
+    def get_request_hash_occurrences(
+        self,
+        request_hashes: Sequence[Optional[str]],
+        project: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Compute chronological duplicate occurrence metadata for `request_hashes` via indexed SQL."""
+        non_empty = sorted({str(h) for h in request_hashes if h})
+        include_unhashed = any(not h for h in request_hashes)
+        groups: Dict[str, List[Tuple[str, Optional[str]]]] = defaultdict(list)
+
+        with self._lock:
+            try:
+                if non_empty:
+                    placeholders = ", ".join("?" for _ in non_empty)
+                    clauses = [f"request_hash IN ({placeholders})"]
+                    params: List[Any] = list(non_empty)
+                    if project is not None:
+                        clauses.append("project = ?")
+                        params.append(project)
+                    where = " AND ".join(clauses)
+                    rows = self._conn.execute(
+                        f"SELECT request_id, request_hash, timestamp FROM request_events "
+                        f"WHERE {where} ORDER BY timestamp ASC, request_id ASC",
+                        params,
+                    ).fetchall()
+                    for r in rows:
+                        groups[str(r["request_hash"])].append(
+                            (str(r["request_id"]), r["timestamp"])
+                        )
+
+                if include_unhashed:
+                    clauses_u = ["(request_hash IS NULL OR request_hash = '')"]
+                    params_u: List[Any] = []
+                    if project is not None:
+                        clauses_u.append("project = ?")
+                        params_u.append(project)
+                    where_u = " AND ".join(clauses_u)
+                    rows_u = self._conn.execute(
+                        f"SELECT request_id, timestamp FROM request_events "
+                        f"WHERE {where_u} ORDER BY timestamp ASC, request_id ASC",
+                        params_u,
+                    ).fetchall()
+                    for r in rows_u:
+                        groups["unhashed"].append((str(r["request_id"]), r["timestamp"]))
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to compute request duplicate occurrences: {exc}") from exc
+
+        info: Dict[str, Dict[str, Any]] = {}
+        for group in groups.values():
+            first_ts = group[0][1] if group else None
+            last_ts = group[-1][1] if group else None
+            tot = len(group)
+            for idx, (req_id, _) in enumerate(group):
+                info[req_id] = {
+                    "is_duplicate": idx > 0,
+                    "occurrence_number": idx + 1,
+                    "total_occurrences": tot,
+                    "first_seen": first_ts,
+                    "last_seen": last_ts,
+                }
+        return info
 
     def get_live_signature(self, project: Optional[str] = None) -> Dict[str, Any]:
         """Return lightweight counts and latest timestamps for polling change detection."""

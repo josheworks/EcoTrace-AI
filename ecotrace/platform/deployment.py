@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import queue
 import threading
@@ -48,6 +49,8 @@ class DeploymentConfig:
     proxy_max_retries: int = 0
     proxy_capture_content: bool = False
     proxy_allowed_upstreams: List[str] = field(default_factory=list)
+    proxy_require_https: bool = True
+    trusted_proxies: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.admin_token == "":
@@ -73,6 +76,23 @@ class DeploymentConfig:
             raise ConfigurationError(
                 "Insecure CORS configuration: allow_credentials=True cannot be combined with wildcard '*' origin."
             )
+        if self.mode == "saas" and not self.proxy_require_https:
+            raise ConfigurationError(
+                "Insecure proxy configuration: proxy_require_https must be True in 'saas' mode."
+            )
+        cleaned_proxies: List[str] = []
+        for raw_proxy in self.trusted_proxies:
+            item = str(raw_proxy).strip()
+            if not item:
+                continue
+            try:
+                ipaddress.ip_network(item, strict=False)
+            except ValueError as exc:
+                raise ConfigurationError(
+                    f"Invalid trusted_proxies entry {raw_proxy!r}: must be a valid IP or CIDR range"
+                ) from exc
+            cleaned_proxies.append(item)
+        self.trusted_proxies = cleaned_proxies
 
     @classmethod
     def from_env(cls) -> "DeploymentConfig":
@@ -85,6 +105,8 @@ class DeploymentConfig:
         )
         raw_upstreams = os.environ.get("ECOTRACE_PROXY_ALLOWED_UPSTREAMS", "")
         allowed_upstreams = [u.strip() for u in raw_upstreams.split(",") if u.strip()]
+        raw_trusted_proxies = os.environ.get("ECOTRACE_TRUSTED_PROXIES", "")
+        trusted_proxies = [p.strip() for p in raw_trusted_proxies.split(",") if p.strip()]
         return cls(
             mode=os.environ.get("ECOTRACE_MODE", "self_hosted"),
             host=os.environ.get("ECOTRACE_HOST", "127.0.0.1"),
@@ -131,6 +153,10 @@ class DeploymentConfig:
                 os.environ.get("ECOTRACE_PROXY_CAPTURE_CONTENT", "false").lower() == "true"
             ),
             proxy_allowed_upstreams=allowed_upstreams,
+            proxy_require_https=(
+                os.environ.get("ECOTRACE_PROXY_REQUIRE_HTTPS", "true").lower() == "true"
+            ),
+            trusted_proxies=trusted_proxies,
         )
 
 

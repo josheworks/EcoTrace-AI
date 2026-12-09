@@ -10,13 +10,16 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
 import httpx
 import uvicorn
 
 from ecotrace.dashboard.app import create_app
+from ecotrace.platform import proxy as proxy_mod
 from ecotrace.platform.deployment import DeploymentConfig
 
 
@@ -169,12 +172,54 @@ def _start_mock_upstream(state: _MockUpstreamState) -> tuple[ThreadingHTTPServer
     return srv, port
 
 
+class _LoopbackMockTransport(httpx.AsyncBaseTransport):
+    """Test-only transport routing pinned mock IP 93.184.216.34 to local ThreadingHTTPServer."""
+
+    def __init__(self, upstream_port: int) -> None:
+        self._upstream_port = upstream_port
+        self._inner = httpx.AsyncHTTPTransport(trust_env=False)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "93.184.216.34":
+            request.url = request.url.copy_with(
+                scheme="http", host="127.0.0.1", port=self._upstream_port
+            )
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def _patch_mock_upstream_network(upstream_port: int) -> ExitStack:
+    """Bind mock-upstream.ecotrace.test -> 93.184.216.34 -> local mock port without bypassing SSRF checks."""
+    orig_resolve = proxy_mod._resolve_hostname_ips
+
+    def _resolve(host: str, port: int) -> List[str]:
+        if host == "mock-upstream.ecotrace.test":
+            return ["93.184.216.34"]
+        return orig_resolve(host, port)
+
+    def _client_factory(timeout_s: float) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=timeout_s,
+            follow_redirects=False,
+            trust_env=False,
+            transport=_LoopbackMockTransport(upstream_port),
+        )
+
+    stack = ExitStack()
+    stack.enter_context(mock.patch.object(proxy_mod, "_resolve_hostname_ips", side_effect=_resolve))
+    stack.enter_context(mock.patch.object(proxy_mod, "_create_async_client", side_effect=_client_factory))
+    return stack
+
+
 class TestPhase7LiveProxyIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.upstream_state = _MockUpstreamState()
         cls.upstream_srv, cls.upstream_port = _start_mock_upstream(cls.upstream_state)
-        cls.upstream_base = f"http://127.0.0.1:{cls.upstream_port}/v1"
+        cls.upstream_base = "https://mock-upstream.ecotrace.test/v1"
+        cls._net_patch = _patch_mock_upstream_network(cls.upstream_port)
 
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         cls.db_path = tmp.name
@@ -189,6 +234,7 @@ class TestPhase7LiveProxyIntegration(unittest.TestCase):
             admin_token="p7-proxy-admin",
             rate_limit_requests=500,
             max_request_bytes=262_144,
+            proxy_allowed_upstreams=["https://mock-upstream.ecotrace.test"],
         )
         cls.app = create_app(db_path=cls.db_path, deployment_config=cfg)
         cls.uv_config = uvicorn.Config(cls.app, host="127.0.0.1", port=cls.app_port, log_level="error")
@@ -233,6 +279,7 @@ class TestPhase7LiveProxyIntegration(unittest.TestCase):
         cls.uv_thread.join(timeout=5.0)
         cls.upstream_srv.shutdown()
         cls.upstream_srv.server_close()
+        cls._net_patch.close()
         for suffix in ("", "-wal", "-shm"):
             p = cls.db_path + suffix
             if os.path.exists(p):

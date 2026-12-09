@@ -213,6 +213,15 @@ class PersistentUsageLedger:
             "sdk_events_recorded": int(sdk_row["event_count"]) if sdk_row else 0,
         }
 
+    def count_audit_trail(self, project_id: str) -> int:
+        """Return total number of usage ledger audit records for `project_id`."""
+        with self._lock:
+            row = self._db.fetchone(
+                "SELECT COUNT(*) AS cnt FROM usage_ledger WHERE project_id = ?",
+                (project_id,),
+            )
+        return int(row["cnt"]) if row else 0
+
     def get_audit_trail(
         self, project_id: str, limit: int = 100, offset: int = 0
     ) -> List[Dict[str, Any]]:
@@ -226,7 +235,7 @@ class PersistentUsageLedger:
                        usage_available, status, metadata
                 FROM usage_ledger
                 WHERE project_id = ?
-                ORDER BY trace_started_at DESC
+                ORDER BY trace_started_at DESC, entry_id DESC
                 LIMIT ? OFFSET ?
                 """,
                 (project_id, limit, offset),

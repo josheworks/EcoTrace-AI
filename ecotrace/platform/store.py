@@ -584,6 +584,24 @@ class PlatformStore:
         )
         return entry
 
+    def count_audit_logs(
+        self,
+        tenant_id: str,
+        *,
+        project_id: Optional[str] = None,
+    ) -> int:
+        if project_id is not None:
+            row = self._db.fetchone(
+                "SELECT COUNT(*) AS cnt FROM audit_logs WHERE tenant_id = ? AND project_id = ?",
+                (tenant_id, project_id),
+            )
+        else:
+            row = self._db.fetchone(
+                "SELECT COUNT(*) AS cnt FROM audit_logs WHERE tenant_id = ?",
+                (tenant_id,),
+            )
+        return int(row["cnt"]) if row else 0
+
     def list_audit_logs(
         self,
         tenant_id: str,
@@ -595,13 +613,13 @@ class PlatformStore:
         if project_id is not None:
             rows = self._db.fetchall(
                 "SELECT * FROM audit_logs WHERE tenant_id = ? AND project_id = ? "
-                "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "ORDER BY created_at DESC, audit_id DESC LIMIT ? OFFSET ?",
                 (tenant_id, project_id, limit, offset),
             )
         else:
             rows = self._db.fetchall(
                 "SELECT * FROM audit_logs WHERE tenant_id = ? "
-                "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "ORDER BY created_at DESC, audit_id DESC LIMIT ? OFFSET ?",
                 (tenant_id, limit, offset),
             )
         out: List[AuditLogEntry] = []

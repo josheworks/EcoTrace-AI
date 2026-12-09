@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ecotrace.exceptions import StorageError
 from ecotrace.storage.base import BaseStorage
+from ecotrace.storage.database import _default_pg_connect, normalize_postgres_dsn
 from ecotrace.storage.models import ProviderAttempt, RequestEvent, Span, Trace
 
 POSTGRES_SCHEMA_SQL = """
@@ -107,18 +108,6 @@ CREATE INDEX IF NOT EXISTS idx_pg_events_project ON request_events(project);
 """
 
 
-def _default_pg_connect(dsn: str) -> Any:
-    for mod_name in ("psycopg", "psycopg2"):
-        try:
-            mod = __import__(mod_name)
-            return mod.connect(dsn)
-        except ImportError:
-            continue
-    raise StorageError(
-        "PostgreSQL backend requires 'psycopg' or 'psycopg2' installed."
-    )
-
-
 class PostgresStorage(BaseStorage):
     """SaaS-ready PostgreSQL storage adapter using standard DBAPI connections."""
 
@@ -129,10 +118,10 @@ class PostgresStorage(BaseStorage):
         connect_fn: Optional[Callable[[str], Any]] = None,
         initialize_schema: bool = True,
     ) -> None:
-        self._dsn = dsn
+        self._dsn = normalize_postgres_dsn(dsn)
         self._lock = threading.RLock()
         self._connect_fn = connect_fn or _default_pg_connect
-        self._conn = self._connect_fn(dsn)
+        self._conn = self._connect_fn(self._dsn)
         if initialize_schema:
             self.init_schema()
 
@@ -264,7 +253,7 @@ class PostgresStorage(BaseStorage):
                 f"SELECT request_id, session_id, project, timestamp, provider, model, "
                 f"prompt, response, input_tokens, output_tokens, total_tokens, latency_ms, "
                 f"request_hash, metadata, trace_id, span_id, attempt_id "
-                f"FROM request_events {where} ORDER BY timestamp DESC LIMIT %s OFFSET %s",
+                f"FROM request_events {where} ORDER BY timestamp DESC, request_id DESC LIMIT %s OFFSET %s",
                 tuple(params),
             )
             return [self._tuple_to_event(r) for r in cur.fetchall()]
@@ -629,7 +618,7 @@ class PostgresStorage(BaseStorage):
             cur.execute(
                 "SELECT trace_id, session_id, project, name, started_at, ended_at, "
                 f"duration_ms, status, error_type, error_message, metadata, request_event_ids "
-                f"FROM traces {where} ORDER BY started_at DESC LIMIT %s OFFSET %s",
+                f"FROM traces {where} ORDER BY started_at DESC, trace_id DESC LIMIT %s OFFSET %s",
                 tuple(params),
             )
             rows = cur.fetchall()

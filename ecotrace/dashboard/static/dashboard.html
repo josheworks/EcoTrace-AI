@@ -838,6 +838,16 @@
 
       <div class="content-area">
 
+        <div id="cloudAuthErrorBanner" class="card hidden" style="margin-bottom: 16px; border-color: #fecaca; background: #fef2f2; color: #991b1b;">
+          <div class="card-body" style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <div>
+              <div id="cloudAuthErrorTitle" style="font-weight: 700; margin-bottom: 2px;">Authentication Required</div>
+              <div id="cloudAuthErrorMessage" style="font-size: 13px;"></div>
+            </div>
+            <button class="btn btn-sm" onclick="clearCloudAuthError()">Dismiss</button>
+          </div>
+        </div>
+
         <!-- ==================== 1. OVERVIEW PAGE ==================== -->
         <section id="view-overview">
           <div id="cloudEmptyBanner" class="card hidden" style="margin-bottom: 16px; border-color: var(--accent-blue-border, #bfdbfe); background: #eff6ff;">
@@ -1019,7 +1029,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect><rect x="9" y="9" width="6" height="6"></rect></svg>
                 Model Distribution Summary
               </div>
-              <button class="btn btn-sm" onclick="navigate('models')">View Full Models Comparison &rarr;</button>
+              <button id="overviewModelsBtn" class="btn btn-sm" onclick="navigate('models')">View Full Models Comparison &rarr;</button>
             </div>
             <div class="table-container" style="border: none;">
               <table id="overviewModelsTable">
@@ -1590,9 +1600,9 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               </table>
             </div>
             <div class="card-body" style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border);">
-              <button class="btn btn-sm" onclick="if(state.cloudEventPage>0){state.cloudEventPage--; fetchCloudEvents();}">Previous</button>
+              <button id="cloudEventsPrevBtn" class="btn btn-sm" onclick="prevCloudEventPage()" disabled>Previous</button>
               <span id="cloudEventPageInfo" style="font-size: 12px; color: var(--text-muted);">Page 1</span>
-              <button class="btn btn-sm" onclick="state.cloudEventPage++; fetchCloudEvents();">Next</button>
+              <button id="cloudEventsNextBtn" class="btn btn-sm" onclick="nextCloudEventPage()" disabled>Next</button>
             </div>
           </div>
         </section>
@@ -1882,6 +1892,16 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
   <script>
     // State management
     const AUTO_REFRESH_INTERVAL_MS = 5000;
+    const RUNTIME_CONFIG = /*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "self_hosted", "require_dashboard_auth": false};
+    const LOCAL_ONLY_PAGES = new Set([
+      'traces',
+      'providers',
+      'intelligence',
+      'requests',
+      'fingerprints',
+      'models',
+      'recommendations'
+    ]);
     const state = {
       currentPage: 'overview',
       timeRange: 'all',
@@ -1892,6 +1912,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       traceLimit: 50,
       cloudEventPage: 0,
       cloudEventLimit: 25,
+      cloudEventTotal: 0,
       cloudApiKey: (typeof localStorage !== 'undefined' ? (localStorage.getItem('ecotrace_cloud_api_key') || '') : ''),
       searchTimer: null,
       traceSearchTimer: null,
@@ -1899,6 +1920,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       pollTimer: null,
       isRefreshing: false,
       isPolling: false,
+      cloudAuthErrorActive: false,
       lastLiveSignature: null,
       charts: {}
     };
@@ -1922,6 +1944,18 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       return paramsOrUrl;
     }
 
+    function appendCloudProjectParam(paramsOrUrl) {
+      if (state.project && state.project !== 'all') {
+        if (paramsOrUrl instanceof URLSearchParams) {
+          paramsOrUrl.set('project_id', state.project);
+          return paramsOrUrl;
+        }
+        const sep = paramsOrUrl.includes('?') ? '&' : '?';
+        return `${paramsOrUrl}${sep}project_id=${encodeURIComponent(state.project)}`;
+      }
+      return paramsOrUrl;
+    }
+
     function setLiveStatus(text, badgeClass) {
       const el = document.getElementById('liveStatusIndicator');
       if (!el) return;
@@ -1936,18 +1970,201 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       el.textContent = `Last updated: ${now.toTimeString().slice(0, 8)}`;
     }
 
+    function isAuthRequiredMode() {
+      return Boolean(RUNTIME_CONFIG.require_dashboard_auth || RUNTIME_CONFIG.mode === 'saas');
+    }
+
+    function isCloudOrSaasMode() {
+      return Boolean(state.cloudApiKey || isAuthRequiredMode());
+    }
+
+    function clearCloudTenantData() {
+      const chartKeys = [
+        'overviewActivity', 'overviewToken', 'overviewCost',
+        'analyticsVolume', 'analyticsCost', 'analyticsTokens',
+        'analyticsLatency', 'analyticsProvider', 'analyticsModelShare'
+      ];
+      chartKeys.forEach(destroyChart);
+      state.lastLiveSignature = null;
+
+      const emptyBanner = document.getElementById('cloudEmptyBanner');
+      if (emptyBanner) emptyBanner.classList.add('hidden');
+      const footerCount = document.getElementById('footerEventCount');
+      if (footerCount) footerCount.textContent = '0 cloud events';
+
+      const resetMap = {
+        kpiTotalRequests: '0',
+        kpiTotalTokens: '-',
+        kpiTokenSplit: '- in / - out',
+        kpiInputTokens: '-',
+        kpiOutputTokens: '-',
+        kpiAvgLatency: '-',
+        kpiLatencyP50: 'Authentication required',
+        kpiEstimatedCost: '-',
+        kpiDuplicateRequests: '0',
+        kpiDuplicateRate: '-',
+        kpiEcoScore: '-',
+        overviewLatP50: '-',
+        overviewLatP95: '-',
+        overviewLatP99: '-',
+        overviewLatMin: '-',
+        overviewLatAvg: '-',
+        overviewLatMax: '-',
+        ecoEnergyWh: '-',
+        ecoCarbonG: '-',
+        ecoWastedTokens: '-',
+        ecoWastedCost: '-',
+        analyticsEffScore: '-',
+        analyticsUniqueRatio: '-',
+        analyticsDupCount: '-',
+        analyticsWastedTokens: '-',
+        settingsStorageType: '-',
+        settingsDbPath: '-',
+        settingsDbSize: '-',
+        settingsTotalEvents: '-',
+        cloudEventsCountLabel: '0 events'
+      };
+      Object.entries(resetMap).forEach(([id, txt]) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = txt;
+      });
+      const gradeBadge = document.getElementById('kpiEcoScoreGrade');
+      if (gradeBadge) {
+        gradeBadge.textContent = 'Auth required';
+        gradeBadge.className = 'kpi-badge badge-gray';
+      }
+
+      const ovModelsTbody = document.querySelector('#overviewModelsTable tbody');
+      if (ovModelsTbody) ovModelsTbody.innerHTML = '<tr><td colspan="9" class="empty-state">Authenticate with an active Cloud API Key to view telemetry.</td></tr>';
+      const projSelect = document.getElementById('projectFilterSelect');
+      if (projSelect) projSelect.innerHTML = '<option value="all">Authenticated Project</option>';
+      const projBox = document.getElementById('cloudProjectsContainer');
+      if (projBox) projBox.innerHTML = '<div class="empty-state">Authentication required to view project details.</div>';
+      const projListCard = document.getElementById('cloudTenantProjectsCard');
+      if (projListCard) projListCard.classList.add('hidden');
+      const projListBox = document.getElementById('cloudTenantProjectsList');
+      if (projListBox) projListBox.innerHTML = '';
+      const evBody = document.getElementById('cloudEventsBody');
+      if (evBody) evBody.innerHTML = '<tr><td colspan="8" class="empty-state">No cloud events loaded.</td></tr>';
+      const detBox = document.getElementById('cloudDetectionsContainer');
+      if (detBox) detBox.innerHTML = '<div class="empty-state">Authentication required to view detections.</div>';
+      const keysBody = document.getElementById('cloudKeysBody');
+      if (keysBody) keysBody.innerHTML = '<tr><td colspan="7" class="empty-state">Admin Cloud API Key required to manage keys.</td></tr>';
+      const auditBody = document.getElementById('cloudAuditBody');
+      if (auditBody) auditBody.innerHTML = '<tr><td colspan="5" class="empty-state">No audit logs loaded.</td></tr>';
+      const newKeyBanner = document.getElementById('newApiKeyBanner');
+      if (newKeyBanner) newKeyBanner.classList.add('hidden');
+      const newKeyVal = document.getElementById('newApiKeyValue');
+      if (newKeyVal) newKeyVal.textContent = '';
+      const savPanel = document.getElementById('cloudSavingsPanel');
+      if (savPanel) savPanel.classList.add('hidden');
+      const savSummary = document.getElementById('cloudSavingsSummary');
+      if (savSummary) savSummary.innerHTML = '';
+      const savRecords = document.getElementById('cloudOptimizationRecords');
+      if (savRecords) savRecords.innerHTML = '';
+      const optGuidance = document.getElementById('optimizationGuidanceBody');
+      if (optGuidance) optGuidance.textContent = 'Connect an authenticated Cloud API Key to analyze tenant optimization opportunities.';
+      const optBox = document.getElementById('optimizationCenterContainer');
+      if (optBox) optBox.innerHTML = '<div class="empty-state">Authentication required to view optimization recommendations.</div>';
+      const pricingBody = document.getElementById('settingsPricingBody');
+      if (pricingBody) pricingBody.innerHTML = '<tr><td colspan="3" class="empty-state">Authentication required to view pricing config.</td></tr>';
+      state.cloudEventPage = 0;
+      state.cloudEventTotal = 0;
+      const evPrev = document.getElementById('cloudEventsPrevBtn');
+      if (evPrev) evPrev.disabled = true;
+      const evNext = document.getElementById('cloudEventsNextBtn');
+      if (evNext) evNext.disabled = true;
+      const evInfo = document.getElementById('cloudEventPageInfo');
+      if (evInfo) evInfo.textContent = 'Page 1';
+    }
+
+    function showCloudAuthError(title, message) {
+      state.cloudAuthErrorActive = true;
+      const banner = document.getElementById('cloudAuthErrorBanner');
+      const titleEl = document.getElementById('cloudAuthErrorTitle');
+      const msgEl = document.getElementById('cloudAuthErrorMessage');
+      if (!banner || !titleEl || !msgEl) return;
+      titleEl.textContent = title;
+      msgEl.textContent = message;
+      banner.classList.remove('hidden');
+    }
+
+    function clearCloudAuthError() {
+      state.cloudAuthErrorActive = false;
+      const banner = document.getElementById('cloudAuthErrorBanner');
+      if (banner) banner.classList.add('hidden');
+    }
+
+    async function handleCloudApiFailure(res, fallbackAction = 'access Cloud API') {
+      let detail = '';
+      try {
+        const errJson = await res.json();
+        detail = (errJson && (errJson.detail || (errJson.error && errJson.error.message))) || '';
+      } catch (_) {}
+
+      if (res.status === 401) {
+        clearCloudTenantData();
+        showCloudAuthError(
+          'Cloud API Key Rejected (HTTP 401)',
+          detail || 'Your API key is missing, invalid, expired, or revoked. Enter an active et_live_... Cloud API key in the sidebar.'
+        );
+        setLiveStatus('Auth required (401)', 'badge-amber');
+        return;
+      }
+      if (res.status === 403) {
+        clearCloudTenantData();
+        showCloudAuthError(
+          'Insufficient API Key Scope (HTTP 403)',
+          detail || `Your API key lacks permission to ${fallbackAction}. Provide a key with dashboard/read (or admin) scope.`
+        );
+        setLiveStatus('Forbidden (403)', 'badge-amber');
+        return;
+      }
+      showCloudAuthError(
+        `Cloud Request Failed (HTTP ${res.status})`,
+        detail || `Unable to ${fallbackAction}.`
+      );
+    }
+
+    async function handleCloudMutationFailure(res, actionLabel = 'perform Cloud action') {
+      if (res.status === 401 || res.status === 403) {
+        await handleCloudApiFailure(res, actionLabel);
+        return;
+      }
+      let detail = '';
+      try {
+        const errJson = await res.json();
+        detail = (errJson && (errJson.detail || (errJson.error && errJson.error.message))) || '';
+      } catch (_) {}
+      showCloudAuthError(
+        `Cloud Action Failed (HTTP ${res.status})`,
+        detail || `Unable to ${actionLabel}.`
+      );
+    }
+
     async function fetchProjectsList() {
       try {
         const select = document.getElementById('projectFilterSelect');
         if (!select) return;
-        if (state.cloudApiKey) {
+        if (isCloudOrSaasMode()) {
+          if (!state.cloudApiKey) {
+            select.innerHTML = '<option value="all">Sign in with Cloud Key</option>';
+            return;
+          }
           const res = await fetch('/api/v1/projects', { headers: cloudHeaders() });
-          if (!res.ok) return;
+          if (!res.ok) {
+            await handleCloudApiFailure(res, 'list projects');
+            return;
+          }
           const data = await res.json();
           const projects = (data.projects || []).map(p => p.project_id);
           const current = state.project;
           select.innerHTML = '<option value="all">Authenticated Project</option>' +
             projects.map(p => `<option value="${escapeHtml(p)}" ${p === current ? 'selected' : ''}>${escapeHtml(p)}</option>`).join('');
+          if (current !== 'all' && !projects.includes(current)) {
+            state.project = 'all';
+            select.value = 'all';
+          }
           return;
         }
         const res = await fetch('/api/projects');
@@ -1968,6 +2185,9 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     // Navigation
     function navigate(pageId) {
+      if (isCloudOrSaasMode() && LOCAL_ONLY_PAGES.has(pageId)) {
+        pageId = 'overview';
+      }
       state.currentPage = pageId;
 
       document.querySelectorAll('.nav-link').forEach(link => {
@@ -2015,6 +2235,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       state.project = sel ? sel.value : 'all';
       state.reqPage = 0;
       state.tracePage = 0;
+      state.cloudEventPage = 0;
       state.lastLiveSignature = null;
       refreshCurrentPage(true);
     }
@@ -2023,28 +2244,36 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       state.timeRange = document.getElementById('timeRangeSelect').value;
       state.reqPage = 0;
       state.tracePage = 0;
+      state.cloudEventPage = 0;
       refreshCurrentPage(true);
     }
 
     async function refreshCurrentPage(isManual = false) {
       if (state.isRefreshing) return;
+      if (isCloudOrSaasMode() && state.cloudAuthErrorActive) return;
       state.isRefreshing = true;
       try {
         await fetchProjectsList();
         await loadPageData(state.currentPage);
         updateLastUpdatedTimestamp();
-        if (state.autoRefreshEnabled) {
-          setLiveStatus(document.hidden ? 'Paused (tab hidden)' : 'Live: 5s', document.hidden ? 'badge-gray' : 'badge-green');
-        } else {
-          setLiveStatus('Manual mode', 'badge-gray');
+        if (!state.cloudAuthErrorActive) {
+          if (state.autoRefreshEnabled) {
+            setLiveStatus(document.hidden ? 'Paused (tab hidden)' : 'Live: 5s', document.hidden ? 'badge-gray' : 'badge-green');
+          } else {
+            setLiveStatus('Manual mode', 'badge-gray');
+          }
         }
-        if (isManual) {
+        if (isManual && !state.cloudAuthErrorActive) {
           try {
-            if (state.cloudApiKey) {
-              const stRes = await fetch(`/api/v1/overview?time_range=${state.timeRange}`, { headers: cloudHeaders() });
-              if (stRes.ok) {
-                const ov = await stRes.json();
-                state.lastLiveSignature = `${ov.observed?.total_requests ?? 0}:${ov.observed?.total_tokens ?? 0}`;
+            if (isCloudOrSaasMode()) {
+              if (state.cloudApiKey) {
+                const stRes = await fetch(appendCloudProjectParam(`/api/v1/overview?time_range=${state.timeRange}`), { headers: cloudHeaders() });
+                if (stRes.status === 401 || stRes.status === 403) {
+                  await handleCloudApiFailure(stRes, 'refresh overview telemetry');
+                } else if (stRes.ok) {
+                  const ov = await stRes.json();
+                  state.lastLiveSignature = `${ov.observed?.total_requests ?? 0}:${ov.observed?.total_tokens ?? 0}`;
+                }
               }
             } else {
               const stRes = await fetch(appendProjectParam('/api/live-status'));
@@ -2067,11 +2296,22 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       if (!state.autoRefreshEnabled || document.hidden || state.isPolling || state.isRefreshing) {
         return;
       }
+      if (isCloudOrSaasMode() && state.cloudAuthErrorActive) {
+        return;
+      }
       state.isPolling = true;
       try {
         let sig = null;
-        if (state.cloudApiKey) {
-          const res = await fetch(`/api/v1/overview?time_range=${state.timeRange}`, { headers: cloudHeaders() });
+        if (isCloudOrSaasMode()) {
+          if (!state.cloudApiKey) {
+            setLiveStatus('Auth required', 'badge-amber');
+            return;
+          }
+          const res = await fetch(appendCloudProjectParam(`/api/v1/overview?time_range=${state.timeRange}`), { headers: cloudHeaders() });
+          if (res.status === 401 || res.status === 403) {
+            await handleCloudApiFailure(res, 'poll Cloud telemetry');
+            return;
+          }
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const ov = await res.json();
           sig = `${ov.observed?.total_requests ?? 0}:${ov.observed?.total_tokens ?? 0}`;
@@ -2138,6 +2378,9 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     });
 
     async function loadPageData(pageId) {
+      if (isCloudOrSaasMode() && LOCAL_ONLY_PAGES.has(pageId)) {
+        return fetchOverview();
+      }
       if (pageId === 'overview') return fetchOverview();
       if (pageId === 'projects') return fetchCloudProjects();
       if (pageId === 'events') return fetchCloudEvents();
@@ -2158,60 +2401,73 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     // ==================== 1. OVERVIEW ====================
     async function fetchOverview() {
       try {
-        if (state.cloudApiKey) {
-          const res = await fetch(`/api/v1/overview?time_range=${state.timeRange}`, { headers: cloudHeaders() });
-          if (res.ok) {
-            const c = await res.json();
-            const obs = c.observed || {};
-            const dup = c.duplicates || {};
-            const est = c.estimated || {};
-            const ver = c.verified || {};
-            const emptyBanner = document.getElementById('cloudEmptyBanner');
-            if (emptyBanner) {
-              emptyBanner.classList.toggle('hidden', (obs.total_requests ?? 0) > 0);
-            }
-            document.getElementById('footerEventCount').textContent = `${obs.total_requests ?? 0} cloud events`;
-            document.getElementById('kpiTotalRequests').textContent = (obs.total_requests ?? 0).toLocaleString();
-            document.getElementById('kpiTotalTokens').textContent = obs.total_tokens !== null && obs.total_tokens !== undefined ? obs.total_tokens.toLocaleString() : 'Unavailable';
-            document.getElementById('kpiTokenSplit').textContent = `${obs.total_input_tokens ?? '-'} in / ${obs.total_output_tokens ?? '-'} out`;
-            document.getElementById('kpiInputTokens').textContent = obs.total_input_tokens !== null && obs.total_input_tokens !== undefined ? obs.total_input_tokens.toLocaleString() : '-';
-            document.getElementById('kpiOutputTokens').textContent = obs.total_output_tokens !== null && obs.total_output_tokens !== undefined ? obs.total_output_tokens.toLocaleString() : '-';
-            document.getElementById('kpiAvgLatency').textContent = obs.avg_latency_ms !== null && obs.avg_latency_ms !== undefined ? `${obs.avg_latency_ms} ms` : '-';
-            document.getElementById('kpiLatencyP50').textContent = `Error rate: ${obs.error_rate_pct ?? 0}%`;
-            const expCost = obs.reported_cost_usd ?? est.estimated_total_cost_usd;
-            document.getElementById('kpiEstimatedCost').textContent = expCost !== null && expCost !== undefined ? `$${Number(expCost).toFixed(4)}` : 'Unconfigured';
-            document.getElementById('kpiDuplicateRequests').textContent = (dup.duplicate_requests ?? 0).toLocaleString();
-            document.getElementById('kpiDuplicateRate').textContent = `${dup.duplicate_rate_pct ?? 0}% duplicate rate`;
-            document.getElementById('kpiEcoScore').textContent = `${est.identified_optimization_opportunities ?? 0}`;
-            const gradeBadge = document.getElementById('kpiEcoScoreGrade');
-            gradeBadge.textContent = `Verified saved: ${ver.actual_tokens_saved ?? 0} tok`;
-            gradeBadge.className = 'kpi-badge badge-blue';
-            document.getElementById('overviewLatP50').textContent = '-';
-            document.getElementById('overviewLatP95').textContent = '-';
-            document.getElementById('overviewLatP99').textContent = '-';
-            document.getElementById('overviewLatMin').textContent = '-';
-            document.getElementById('overviewLatAvg').textContent = obs.avg_latency_ms !== null && obs.avg_latency_ms !== undefined ? `${obs.avg_latency_ms} ms` : '-';
-            document.getElementById('overviewLatMax').textContent = '-';
-            document.getElementById('ecoEnergyWh').textContent = 'Optional';
-            document.getElementById('ecoCarbonG').textContent = 'Optional';
-            document.getElementById('ecoWastedTokens').textContent = (dup.repeated_token_consumption ?? 0).toLocaleString();
-            document.getElementById('ecoWastedCost').textContent = est.estimated_potential_savings_usd !== null && est.estimated_potential_savings_usd !== undefined ? `$${Number(est.estimated_potential_savings_usd).toFixed(4)}` : 'Unconfigured';
-            const daily = c.daily_trends || [];
-            const mapped = {
-              activity_chart: { labels: daily.map(d => d.date), requests: daily.map(d => d.requests) },
-              token_chart: { labels: daily.map(d => d.date), input_tokens: daily.map(d => d.input_tokens ?? d.total_tokens ?? 0), output_tokens: daily.map(d => d.output_tokens ?? 0) },
-              cost_chart: { labels: daily.map(d => d.date), cost: daily.map(d => d.reported_cost_usd) },
-              models_summary: (c.model_usage || []).map(m => ({
-                model: m.model, provider: m.provider, requests: m.requests,
-                input_tokens: m.input_tokens, output_tokens: m.output_tokens,
-                tokens: m.total_tokens, cost: m.reported_cost_usd ?? m.estimated_cost_usd,
-                avg_latency: m.avg_latency_ms ?? '-', duplicates: 0
-              })),
-            };
-            renderOverviewCharts(mapped);
-            renderOverviewModelsTable(mapped.models_summary);
+        if (isCloudOrSaasMode()) {
+          const emptyBanner = document.getElementById('cloudEmptyBanner');
+          if (!state.cloudApiKey) {
+            clearCloudTenantData();
+            showCloudAuthError(
+              'Cloud API Key Required',
+              'Authenticated SaaS mode is enabled. Enter an active et_live_... Cloud API key with dashboard scope in the sidebar to view telemetry.'
+            );
+            setLiveStatus('Auth required', 'badge-amber');
             return;
           }
+          const res = await fetch(appendCloudProjectParam(`/api/v1/overview?time_range=${state.timeRange}`), { headers: cloudHeaders() });
+          if (!res.ok) {
+            if (emptyBanner) emptyBanner.classList.add('hidden');
+            await handleCloudApiFailure(res, 'load overview telemetry');
+            return;
+          }
+          clearCloudAuthError();
+          const c = await res.json();
+          const obs = c.observed || {};
+          const dup = c.duplicates || {};
+          const est = c.estimated || {};
+          const ver = c.verified || {};
+          if (emptyBanner) {
+            emptyBanner.classList.toggle('hidden', (obs.total_requests ?? 0) > 0);
+          }
+          document.getElementById('footerEventCount').textContent = `${obs.total_requests ?? 0} cloud events`;
+          document.getElementById('kpiTotalRequests').textContent = (obs.total_requests ?? 0).toLocaleString();
+          document.getElementById('kpiTotalTokens').textContent = obs.total_tokens !== null && obs.total_tokens !== undefined ? obs.total_tokens.toLocaleString() : 'Unavailable';
+          document.getElementById('kpiTokenSplit').textContent = `${obs.total_input_tokens ?? '-'} in / ${obs.total_output_tokens ?? '-'} out`;
+          document.getElementById('kpiInputTokens').textContent = obs.total_input_tokens !== null && obs.total_input_tokens !== undefined ? obs.total_input_tokens.toLocaleString() : '-';
+          document.getElementById('kpiOutputTokens').textContent = obs.total_output_tokens !== null && obs.total_output_tokens !== undefined ? obs.total_output_tokens.toLocaleString() : '-';
+          document.getElementById('kpiAvgLatency').textContent = obs.avg_latency_ms !== null && obs.avg_latency_ms !== undefined ? `${obs.avg_latency_ms} ms` : '-';
+          document.getElementById('kpiLatencyP50').textContent = `Error rate: ${obs.error_rate_pct ?? 0}%`;
+          const expCost = obs.reported_cost_usd ?? est.estimated_total_cost_usd;
+          document.getElementById('kpiEstimatedCost').textContent = expCost !== null && expCost !== undefined ? `$${Number(expCost).toFixed(4)}` : 'Unconfigured';
+          document.getElementById('kpiDuplicateRequests').textContent = (dup.duplicate_requests ?? 0).toLocaleString();
+          document.getElementById('kpiDuplicateRate').textContent = `${dup.duplicate_rate_pct ?? 0}% duplicate rate`;
+          document.getElementById('kpiEcoScore').textContent = `${est.identified_optimization_opportunities ?? 0}`;
+          const gradeBadge = document.getElementById('kpiEcoScoreGrade');
+          gradeBadge.textContent = `Verified saved: ${ver.actual_tokens_saved ?? 0} tok`;
+          gradeBadge.className = 'kpi-badge badge-blue';
+          document.getElementById('overviewLatP50').textContent = '-';
+          document.getElementById('overviewLatP95').textContent = '-';
+          document.getElementById('overviewLatP99').textContent = '-';
+          document.getElementById('overviewLatMin').textContent = '-';
+          document.getElementById('overviewLatAvg').textContent = obs.avg_latency_ms !== null && obs.avg_latency_ms !== undefined ? `${obs.avg_latency_ms} ms` : '-';
+          document.getElementById('overviewLatMax').textContent = '-';
+          document.getElementById('ecoEnergyWh').textContent = 'Optional';
+          document.getElementById('ecoCarbonG').textContent = 'Optional';
+          document.getElementById('ecoWastedTokens').textContent = (dup.repeated_token_consumption ?? 0).toLocaleString();
+          document.getElementById('ecoWastedCost').textContent = est.estimated_potential_savings_usd !== null && est.estimated_potential_savings_usd !== undefined ? `$${Number(est.estimated_potential_savings_usd).toFixed(4)}` : 'Unconfigured';
+          const daily = c.daily_trends || [];
+          const mapped = {
+            activity_chart: { labels: daily.map(d => d.date), requests: daily.map(d => d.requests) },
+            token_chart: { labels: daily.map(d => d.date), input_tokens: daily.map(d => d.input_tokens ?? d.total_tokens ?? 0), output_tokens: daily.map(d => d.output_tokens ?? 0) },
+            cost_chart: { labels: daily.map(d => d.date), cost: daily.map(d => d.reported_cost_usd) },
+            models_summary: (c.model_usage || []).map(m => ({
+              model: m.model, provider: m.provider, requests: m.requests,
+              input_tokens: m.input_tokens, output_tokens: m.output_tokens,
+              tokens: m.total_tokens, cost: m.reported_cost_usd ?? m.estimated_cost_usd,
+              avg_latency: m.avg_latency_ms ?? '-', duplicates: 0
+            })),
+          };
+          renderOverviewCharts(mapped);
+          renderOverviewModelsTable(mapped.models_summary);
+          return;
         }
         const emptyBanner = document.getElementById('cloudEmptyBanner');
         if (emptyBanner) emptyBanner.classList.add('hidden');
@@ -2402,6 +2658,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     // ==================== 2. REQUESTS ====================
     async function fetchRequests() {
+      if (isCloudOrSaasMode()) return;
       const search = document.getElementById('reqSearchInput').value;
       const provider = document.getElementById('reqProviderFilter').value;
       const model = document.getElementById('reqModelFilter').value;
@@ -2498,6 +2755,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     // ==================== REQUEST DETAILS DRAWER ====================
     async function openRequestDetails(requestId) {
+      if (isCloudOrSaasMode()) return;
       try {
         const res = await fetch(`/api/requests/${requestId}`);
         if (!res.ok) return;
@@ -2548,6 +2806,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     // ==================== 3. FINGERPRINTS ====================
     async function fetchFingerprints() {
+      if (isCloudOrSaasMode()) return;
       const search = document.getElementById('fpSearchInput').value;
       const provider = document.getElementById('fpProviderFilter').value;
       const model = document.getElementById('fpModelFilter').value;
@@ -2622,6 +2881,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     // ==================== 4. MODELS ====================
     async function fetchModels() {
+      if (isCloudOrSaasMode()) return;
       try {
         const res = await fetch(appendProjectParam('/api/models'));
         const data = await res.json();
@@ -2715,9 +2975,20 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     async function fetchAnalytics() {
       try {
         let data;
-        if (state.cloudApiKey) {
-          const cRes = await fetch(`/api/v1/analytics?time_range=${state.timeRange}`, { headers: cloudHeaders() });
-          if (!cRes.ok) return;
+        if (isCloudOrSaasMode()) {
+          if (!state.cloudApiKey) {
+            showCloudAuthError(
+              'Cloud API Key Required',
+              'Enter an active et_live_... Cloud API key with dashboard scope in the sidebar to view Cloud analytics.'
+            );
+            return;
+          }
+          const cRes = await fetch(appendCloudProjectParam(`/api/v1/analytics?time_range=${state.timeRange}`), { headers: cloudHeaders() });
+          if (!cRes.ok) {
+            await handleCloudApiFailure(cRes, 'load Cloud analytics');
+            return;
+          }
+          clearCloudAuthError();
           const c = await cRes.json();
           const obs = c.observed || {};
           const dup = c.duplicates || {};
@@ -2936,6 +3207,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     // ==================== 6. RECOMMENDATIONS ====================
     async function fetchRecommendations() {
+      if (isCloudOrSaasMode()) return;
       try {
         const res = await fetch(appendProjectParam('/api/recommendations'));
         const data = await res.json();
@@ -3013,6 +3285,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function fetchTraces() {
+      if (isCloudOrSaasMode()) return;
       const status = document.getElementById('traceStatusFilter')?.value || 'all';
       const provider = document.getElementById('traceProviderFilter')?.value || 'all';
       const model = document.getElementById('traceModelFilter')?.value || 'all';
@@ -3084,6 +3357,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function inspectTrace(traceId) {
+      if (isCloudOrSaasMode()) return;
       const card = document.getElementById('traceDetailCard');
       const title = document.getElementById('traceDetailTitle');
       const body = document.getElementById('traceDetailBody');
@@ -3126,6 +3400,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function fetchProviderAnalytics() {
+      if (isCloudOrSaasMode()) return;
       const tbody = document.getElementById('providersTableBody');
       const modelBody = document.getElementById('providerModelsTableBody');
       const bannerBody = document.getElementById('providerSufficiencyBody');
@@ -3215,6 +3490,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function fetchIntelligence() {
+      if (isCloudOrSaasMode()) return;
       const sumEl = document.getElementById('intelligenceSummaryContainer');
       const el = document.getElementById('intelligenceFindingsContainer');
       const sufEl = document.getElementById('intelligenceSufficiencyContainer');
@@ -3311,42 +3587,67 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       const savSummary = document.getElementById('cloudSavingsSummary');
       const recordsBox = document.getElementById('cloudOptimizationRecords');
       if (!el) return;
-      if (state.cloudApiKey && savPanel && savSummary) {
-        try {
-          const sRes = await fetch('/api/v1/savings', { headers: cloudHeaders() });
-          if (sRes.ok) {
-            const sData = await sRes.json();
-            const est = sData.estimated || {};
-            const ver = sData.verified || {};
-            savPanel.classList.remove('hidden');
-            savSummary.innerHTML = `
-              <div><div style="font-size:11px;color:var(--text-muted);">ESTIMATED OPPORTUNITIES</div><div style="font-size:20px;font-weight:700;">${est.identified_opportunities ?? 0}</div><div style="font-size:12px;color:var(--text-secondary);">Est. ${est.estimated_tokens_avoidable ?? 0} tokens avoidable</div></div>
-              <div><div style="font-size:11px;color:var(--text-muted);">VERIFIED OPTIMIZATIONS</div><div style="font-size:20px;font-weight:700;color:var(--emerald);">${ver.verified_optimizations ?? 0}</div><div style="font-size:12px;color:var(--text-secondary);">Success rate: ${ver.optimization_success_rate_pct !== null && ver.optimization_success_rate_pct !== undefined ? ver.optimization_success_rate_pct + '%' : 'N/A'}</div></div>
-              <div><div style="font-size:11px;color:var(--text-muted);">ACTUAL MEASURED SAVINGS</div><div style="font-size:20px;font-weight:700;color:var(--emerald);">${ver.actual_tokens_saved !== null && ver.actual_tokens_saved !== undefined ? ver.actual_tokens_saved + ' tok' : '0 tok'}</div><div style="font-size:12px;color:var(--text-secondary);">${ver.actual_cost_saved_usd !== null && ver.actual_cost_saved_usd !== undefined ? '$' + Number(ver.actual_cost_saved_usd).toFixed(4) + ' saved' : 'No verified cost delta yet'}</div></div>`;
-            if (recordsBox) {
-              const recs = sData.records || [];
-              recordsBox.innerHTML = recs.length ? `
-                <table>
-                  <thead><tr><th>Title</th><th>Status</th><th>Baseline Req</th><th>Optimized Req</th><th>Tokens Saved</th><th>Cost Saved</th></tr></thead>
-                  <tbody>${recs.map(rec => `
-                    <tr>
-                      <td>${escapeHtml(rec.title)}</td>
-                      <td><span class="kpi-badge ${rec.verified ? 'badge-green' : 'badge-gray'}">${escapeHtml(rec.status)}</span></td>
-                      <td>${rec.baseline_requests}</td>
-                      <td>${rec.optimized_requests}</td>
-                      <td>${rec.tokens_saved !== null && rec.tokens_saved !== undefined ? rec.tokens_saved : '-'}</td>
-                      <td>${rec.cost_saved_usd !== null && rec.cost_saved_usd !== undefined ? '$' + Number(rec.cost_saved_usd).toFixed(4) : '-'}</td>
-                    </tr>`).join('')}
-                  </tbody>
-                </table>` : '<div style="font-size:12px;color:var(--text-muted);">No verified optimization measurements recorded yet.</div>';
+      if (isCloudOrSaasMode()) {
+        if (!state.cloudApiKey) {
+          if (savPanel) savPanel.classList.add('hidden');
+          showCloudAuthError(
+            'Cloud API Key Required',
+            'Enter an active et_live_... Cloud API key with dashboard scope in the sidebar to view Optimization Center.'
+          );
+          if (guidanceEl) guidanceEl.textContent = 'Connect an authenticated Cloud API Key to analyze tenant optimization opportunities.';
+          el.innerHTML = '<div class="empty-state">Enter a Cloud API Key in the sidebar to view optimization recommendations.</div>';
+          return;
+        }
+        if (savPanel && savSummary) {
+          try {
+            const sRes = await fetch(appendCloudProjectParam('/api/v1/savings'), { headers: cloudHeaders() });
+            if (sRes.ok) {
+              const sData = await sRes.json();
+              const est = sData.estimated || {};
+              const ver = sData.verified || {};
+              savPanel.classList.remove('hidden');
+              savSummary.innerHTML = `
+                <div><div style="font-size:11px;color:var(--text-muted);">ESTIMATED OPPORTUNITIES</div><div style="font-size:20px;font-weight:700;">${est.identified_opportunities ?? 0}</div><div style="font-size:12px;color:var(--text-secondary);">Est. ${est.estimated_tokens_avoidable ?? 0} tokens avoidable</div></div>
+                <div><div style="font-size:11px;color:var(--text-muted);">VERIFIED OPTIMIZATIONS</div><div style="font-size:20px;font-weight:700;color:var(--emerald);">${ver.verified_optimizations ?? 0}</div><div style="font-size:12px;color:var(--text-secondary);">Success rate: ${ver.optimization_success_rate_pct !== null && ver.optimization_success_rate_pct !== undefined ? ver.optimization_success_rate_pct + '%' : 'N/A'}</div></div>
+                <div><div style="font-size:11px;color:var(--text-muted);">ACTUAL MEASURED SAVINGS</div><div style="font-size:20px;font-weight:700;color:var(--emerald);">${ver.actual_tokens_saved !== null && ver.actual_tokens_saved !== undefined ? ver.actual_tokens_saved + ' tok' : '0 tok'}</div><div style="font-size:12px;color:var(--text-secondary);">${ver.actual_cost_saved_usd !== null && ver.actual_cost_saved_usd !== undefined ? '$' + Number(ver.actual_cost_saved_usd).toFixed(4) + ' saved' : 'No verified cost delta yet'}</div></div>`;
+              if (recordsBox) {
+                const recs = sData.records || [];
+                recordsBox.innerHTML = recs.length ? `
+                  <table>
+                    <thead><tr><th>Title</th><th>Status</th><th>Baseline Req</th><th>Optimized Req</th><th>Tokens Saved</th><th>Cost Saved</th></tr></thead>
+                    <tbody>${recs.map(rec => `
+                      <tr>
+                        <td>${escapeHtml(rec.title)}</td>
+                        <td><span class="kpi-badge ${rec.verified ? 'badge-green' : 'badge-gray'}">${escapeHtml(rec.status)}</span></td>
+                        <td>${rec.baseline_requests}</td>
+                        <td>${rec.optimized_requests}</td>
+                        <td>${rec.tokens_saved !== null && rec.tokens_saved !== undefined ? rec.tokens_saved : '-'}</td>
+                        <td>${rec.cost_saved_usd !== null && rec.cost_saved_usd !== undefined ? '$' + Number(rec.cost_saved_usd).toFixed(4) : '-'}</td>
+                      </tr>`).join('')}
+                    </tbody>
+                  </table>` : '<div style="font-size:12px;color:var(--text-muted);">No verified optimization measurements recorded yet.</div>';
+              }
+            } else if (sRes.status === 401 || sRes.status === 403) {
+              savPanel.classList.add('hidden');
+              await handleCloudApiFailure(sRes, 'load optimization savings');
             }
-          }
-        } catch (_) {}
-      } else if (savPanel) {
-        savPanel.classList.add('hidden');
+          } catch (_) {}
+        }
+        const res = await fetch(appendCloudProjectParam('/api/v1/recommendations'), { headers: cloudHeaders() });
+        if (!res.ok) {
+          await handleCloudApiFailure(res, 'load optimization recommendations');
+          if (guidanceEl) guidanceEl.textContent = `Unable to load recommendations (HTTP ${res.status}).`;
+          el.innerHTML = `<div class="empty-state">Error ${res.status} loading recommendations. Check your API key and dashboard scope.</div>`;
+          return;
+        }
+        clearCloudAuthError();
+        var data = await res.json();
+      } else {
+        if (savPanel) savPanel.classList.add('hidden');
+        const res = await fetch(appendProjectParam('/api/optimizations'));
+        if (!res.ok) return;
+        var data = await res.json();
       }
-      const res = await fetch(state.cloudApiKey ? '/api/v1/recommendations' : appendProjectParam('/api/optimizations'), state.cloudApiKey ? { headers: cloudHeaders() } : undefined);
-      const data = await res.json();
       const obs = data.observation_summary || {};
       const status = data.analysis_status || 'empty';
 
@@ -3416,7 +3717,10 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function measureCloudOptimization() {
-      if (!state.cloudApiKey) return alert('Connect an Admin Cloud API Key first.');
+      if (!state.cloudApiKey) {
+        showCloudAuthError('Admin API Key Required', 'Connect an Admin Cloud API Key first to measure optimization savings.');
+        return;
+      }
       const title = (document.getElementById('optMeasureTitle')?.value || '').trim();
       if (!title) return alert('Enter an optimization title.');
       const baseHrs = Math.max(1, Number(document.getElementById('optBaseHours')?.value || 24));
@@ -3424,30 +3728,50 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       const nowMs = Date.now();
       const splitMs = nowMs - afterHrs * 3600 * 1000;
       const baseStartMs = splitMs - baseHrs * 3600 * 1000;
-      const res = await fetch('/api/v1/savings/measure', {
-        method: 'POST',
-        headers: cloudHeaders(),
-        body: JSON.stringify({
-          title,
-          category: 'duplicate_request_caching',
-          baseline_start: new Date(baseStartMs).toISOString(),
-          baseline_end: new Date(splitMs).toISOString(),
-          optimized_start: new Date(splitMs).toISOString(),
-          optimized_end: new Date(nowMs).toISOString(),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) return alert(data.detail || 'Measurement failed');
-      fetchOptimizationCenter();
+      try {
+        const res = await fetch(appendCloudProjectParam('/api/v1/savings/measure'), {
+          method: 'POST',
+          headers: cloudHeaders(),
+          body: JSON.stringify({
+            title,
+            category: 'duplicate_request_caching',
+            baseline_start: new Date(baseStartMs).toISOString(),
+            baseline_end: new Date(splitMs).toISOString(),
+            optimized_start: new Date(splitMs).toISOString(),
+            optimized_end: new Date(nowMs).toISOString(),
+          }),
+        });
+        if (!res.ok) {
+          await handleCloudMutationFailure(res, 'measure optimization savings');
+          return;
+        }
+        clearCloudAuthError();
+        fetchOptimizationCenter();
+      } catch (err) {
+        showCloudAuthError('Cloud Action Failed', 'Network error while measuring optimization savings.');
+      }
     }
 
     // ==================== 7. SETTINGS ====================
     async function fetchSettings() {
       try {
         let data;
-        if (state.cloudApiKey) {
-          const res = await fetch('/api/v1/settings', { headers: cloudHeaders() });
-          if (!res.ok) return;
+        if (isCloudOrSaasMode()) {
+          if (!state.cloudApiKey) {
+            showCloudAuthError(
+              'Cloud API Key Required',
+              'Enter an active et_live_... Cloud API key with dashboard scope in the sidebar to view project settings.'
+            );
+            document.getElementById('settingsStorageType').textContent = 'Multi-Tenant Cloud (Sign in required)';
+            document.getElementById('settingsDbPath').textContent = 'Not authenticated';
+            return;
+          }
+          const res = await fetch(appendCloudProjectParam('/api/v1/settings'), { headers: cloudHeaders() });
+          if (!res.ok) {
+            await handleCloudApiFailure(res, 'load Cloud settings');
+            return;
+          }
+          clearCloudAuthError();
           const c = await res.json();
           const proj = c.project || {};
           document.getElementById('settingsStorageType').textContent = `${(c.storage?.dialect || 'cloud').toUpperCase()} (Multi-Tenant Cloud)`;
@@ -3488,6 +3812,10 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     // Actions
     async function seedSampleData() {
+      if (isCloudOrSaasMode()) {
+        alert('Local demo data seeding is disabled in Cloud/SaaS mode.');
+        return;
+      }
       if (!confirm('Populate database with realistic developer sample observability events?')) return;
       try {
         const res = await fetch('/api/seed', { method: 'POST' });
@@ -3500,6 +3828,10 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function clearDatabase() {
+      if (isCloudOrSaasMode()) {
+        alert('Local database clearing is disabled in Cloud/SaaS mode.');
+        return;
+      }
       if (!confirm('Are you sure you want to permanently clear all stored telemetry? This action cannot be undone.')) return;
       try {
         await fetch('/api/clear', { method: 'POST' });
@@ -3552,13 +3884,28 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     function syncCloudModeUI() {
-      const isCloud = Boolean(state.cloudApiKey);
+      const isCloudKey = Boolean(state.cloudApiKey);
+      const restrictLocal = isCloudOrSaasMode();
       const modeEl = document.getElementById('cloudModeLabel');
-      if (modeEl) modeEl.textContent = isCloud ? 'Cloud Tenant Mode' : 'Local Mode';
+      if (modeEl) {
+        modeEl.textContent = isCloudKey
+          ? 'Cloud Tenant Mode'
+          : (isAuthRequiredMode() ? 'Cloud SaaS (Sign In)' : 'Local Mode');
+      }
       const seedBtn = document.getElementById('seedBtn');
-      if (seedBtn) seedBtn.classList.toggle('hidden', isCloud);
+      if (seedBtn) seedBtn.classList.toggle('hidden', restrictLocal);
       const localActions = document.getElementById('localStorageActions');
-      if (localActions) localActions.classList.toggle('hidden', isCloud);
+      if (localActions) localActions.classList.toggle('hidden', restrictLocal);
+      const overviewModelsBtn = document.getElementById('overviewModelsBtn');
+      if (overviewModelsBtn) overviewModelsBtn.classList.toggle('hidden', restrictLocal);
+      document.querySelectorAll('.nav-item').forEach(item => {
+        const link = item.querySelector('.nav-link[data-page]');
+        if (!link) return;
+        const page = link.getAttribute('data-page');
+        if (LOCAL_ONLY_PAGES.has(page)) {
+          item.classList.toggle('hidden', restrictLocal);
+        }
+      });
     }
 
     function saveCloudApiKey() {
@@ -3570,7 +3917,15 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         if (val) localStorage.setItem('ecotrace_cloud_api_key', val);
         else localStorage.removeItem('ecotrace_cloud_api_key');
       }
+      clearCloudAuthError();
+      if (isCloudOrSaasMode()) {
+        clearCloudTenantData();
+      }
       syncCloudModeUI();
+      if (isCloudOrSaasMode() && LOCAL_ONLY_PAGES.has(state.currentPage)) {
+        navigate('overview');
+        return;
+      }
       refreshCurrentPage(true);
     }
 
@@ -3585,11 +3940,13 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         return;
       }
       try {
-        const res = await fetch('/api/v1/projects/me', { headers: cloudHeaders() });
+        const res = await fetch(appendCloudProjectParam('/api/v1/projects/me'), { headers: cloudHeaders() });
         if (!res.ok) {
+          await handleCloudApiFailure(res, 'load project details');
           box.innerHTML = `<div class="empty-state">Unable to load project (${res.status}). Check your API key scopes.</div>`;
           return;
         }
+        clearCloudAuthError();
         const data = await res.json();
         const p = data.project || {};
         const org = data.organization || {};
@@ -3634,22 +3991,60 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function updateCloudProjectPolicy() {
+      if (!state.cloudApiKey) {
+        showCloudAuthError('Admin API Key Required', 'Connect an Admin Cloud API Key first to update project policy.');
+        return;
+      }
       const rawDays = document.getElementById('projPolicyRetDays')?.value;
       const cap = Boolean(document.getElementById('projPolicyCapture')?.checked);
       const body = { capture_content_allowed: cap };
       body.retention_days = rawDays !== '' && rawDays !== undefined ? Number(rawDays) : null;
-      const res = await fetch('/api/v1/projects/me', { method: 'PATCH', headers: cloudHeaders(), body: JSON.stringify(body) });
-      const data = await res.json();
-      if (!res.ok) return alert(data.detail || 'Failed to update policy');
-      fetchCloudProjects();
+      try {
+        const res = await fetch(appendCloudProjectParam('/api/v1/projects/me'), { method: 'PATCH', headers: cloudHeaders(), body: JSON.stringify(body) });
+        if (!res.ok) {
+          await handleCloudMutationFailure(res, 'update project policy');
+          return;
+        }
+        clearCloudAuthError();
+        fetchCloudProjects();
+      } catch (err) {
+        showCloudAuthError('Cloud Action Failed', 'Network error while updating project policy.');
+      }
     }
 
     async function enforceCloudRetention() {
-      const res = await fetch('/api/v1/retention/enforce', { method: 'POST', headers: cloudHeaders(), body: '{}' });
-      const data = await res.json();
-      if (!res.ok) return alert(data.detail || 'Retention enforcement failed');
-      alert(`Retention status: ${data.status} (${data.deleted_events} events removed)`);
-      refreshCurrentPage(true);
+      if (!state.cloudApiKey) {
+        showCloudAuthError('Admin API Key Required', 'Connect an Admin Cloud API Key first to enforce retention.');
+        return;
+      }
+      try {
+        const res = await fetch(appendCloudProjectParam('/api/v1/retention/enforce'), { method: 'POST', headers: cloudHeaders(), body: '{}' });
+        if (!res.ok) {
+          await handleCloudMutationFailure(res, 'enforce retention policy');
+          return;
+        }
+        clearCloudAuthError();
+        const data = await res.json();
+        alert(`Retention status: ${data.status} (${data.deleted_events} events removed)`);
+        refreshCurrentPage(true);
+      } catch (err) {
+        showCloudAuthError('Cloud Action Failed', 'Network error while enforcing retention policy.');
+      }
+    }
+
+    function prevCloudEventPage() {
+      if (state.cloudEventPage > 0) {
+        state.cloudEventPage--;
+        fetchCloudEvents();
+      }
+    }
+
+    function nextCloudEventPage() {
+      const end = (state.cloudEventPage + 1) * state.cloudEventLimit;
+      if (end < state.cloudEventTotal) {
+        state.cloudEventPage++;
+        fetchCloudEvents();
+      }
     }
 
     async function fetchCloudEvents() {
@@ -3670,15 +4065,26 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       if (q) params.set('search', q);
       if (src) params.set('integration_source', src);
       if (st) params.set('request_status', st);
+      appendCloudProjectParam(params);
       try {
         const res = await fetch(`/api/v1/events?${params.toString()}`, { headers: cloudHeaders() });
         if (!res.ok) {
+          await handleCloudApiFailure(res, 'load cloud events');
           tbody.innerHTML = `<tr><td colspan="8" class="empty-state">Error ${res.status} loading cloud events.</td></tr>`;
           return;
         }
+        clearCloudAuthError();
         const data = await res.json();
-        document.getElementById('cloudEventsCountLabel').textContent = `${data.total} total events`;
+        const total = data.total || 0;
+        state.cloudEventTotal = total;
+        const start = total === 0 ? 0 : state.cloudEventPage * state.cloudEventLimit + 1;
+        const end = Math.min((state.cloudEventPage + 1) * state.cloudEventLimit, total);
+        document.getElementById('cloudEventsCountLabel').textContent = `${total} total events (${start}-${end})`;
         document.getElementById('cloudEventPageInfo').textContent = `Page ${state.cloudEventPage + 1}`;
+        const prevBtn = document.getElementById('cloudEventsPrevBtn');
+        const nextBtn = document.getElementById('cloudEventsNextBtn');
+        if (prevBtn) prevBtn.disabled = state.cloudEventPage <= 0;
+        if (nextBtn) nextBtn.disabled = end >= total;
         const rows = data.events || [];
         if (!rows.length) {
           tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No events recorded for this tenant yet. Send events via SDK or Proxy to begin observing workloads.</td></tr>';
@@ -3711,13 +4117,16 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       const dtype = document.getElementById('cloudDetectionTypeFilter')?.value || '';
       const params = new URLSearchParams({ time_range: state.timeRange });
       if (dtype) params.set('detection_type', dtype);
+      appendCloudProjectParam(params);
       const url = `/api/v1/detections?${params.toString()}`;
       try {
         const res = await fetch(url, { headers: cloudHeaders() });
         if (!res.ok) {
+          await handleCloudApiFailure(res, 'load detections');
           box.innerHTML = `<div class="empty-state">Error ${res.status} loading detections.</div>`;
           return;
         }
+        clearCloudAuthError();
         const data = await res.json();
         const items = data.detections || [];
         if (!items.length) {
@@ -3758,11 +4167,13 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         return;
       }
       try {
-        const res = await fetch('/api/v1/projects/keys', { headers: cloudHeaders() });
+        const res = await fetch(appendCloudProjectParam('/api/v1/projects/keys'), { headers: cloudHeaders() });
         if (!res.ok) {
+          await handleCloudApiFailure(res, 'manage project API keys');
           tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Access denied or error (${res.status}). Admin scope required to manage keys.</td></tr>`;
           return;
         }
+        clearCloudAuthError();
         const data = await res.json();
         const keys = data.keys || [];
         tbody.innerHTML = keys.length ? keys.map(k => `
@@ -3779,7 +4190,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
           </tr>
         `).join('') : '<tr><td colspan="7" class="empty-state">No keys found.</td></tr>';
 
-        const aRes = await fetch('/api/v1/audit-logs?limit=20', { headers: cloudHeaders() });
+        const aRes = await fetch(appendCloudProjectParam('/api/v1/audit-logs?limit=20'), { headers: cloudHeaders() });
         if (aRes.ok && abody) {
           const aData = await aRes.json();
           const logs = aData.audit_logs || [];
@@ -3799,7 +4210,10 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function createCloudApiKey() {
-      if (!state.cloudApiKey) return alert('Connect an Admin Cloud API Key first.');
+      if (!state.cloudApiKey) {
+        showCloudAuthError('Admin API Key Required', 'Connect an Admin Cloud API Key first to create keys.');
+        return;
+      }
       const name = (document.getElementById('newKeyNameInput')?.value || '').trim() || 'sdk-key';
       const scopes = [];
       if (document.getElementById('scopeIngest')?.checked) scopes.push('ingest');
@@ -3809,29 +4223,61 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       const expRaw = document.getElementById('newKeyExpiryInput')?.value;
       const body = { name, scopes };
       if (expRaw && Number(expRaw) > 0) body.expires_in_days = Number(expRaw);
-      const res = await fetch('/api/v1/projects/keys', { method: 'POST', headers: cloudHeaders(), body: JSON.stringify(body) });
-      const data = await res.json();
-      if (!res.ok) return alert(data.detail || 'Failed to create key');
-      document.getElementById('newApiKeyValue').textContent = data.api_key;
-      document.getElementById('newApiKeyBanner').classList.remove('hidden');
-      fetchCloudApiKeys();
+      try {
+        const res = await fetch(appendCloudProjectParam('/api/v1/projects/keys'), { method: 'POST', headers: cloudHeaders(), body: JSON.stringify(body) });
+        if (!res.ok) {
+          await handleCloudMutationFailure(res, 'create project API key');
+          return;
+        }
+        clearCloudAuthError();
+        const data = await res.json();
+        document.getElementById('newApiKeyValue').textContent = data.api_key;
+        document.getElementById('newApiKeyBanner').classList.remove('hidden');
+        fetchCloudApiKeys();
+      } catch (err) {
+        showCloudAuthError('Cloud Action Failed', 'Network error while creating API key.');
+      }
     }
 
     async function rotateCloudKey(keyId) {
+      if (!state.cloudApiKey) {
+        showCloudAuthError('Admin API Key Required', 'Connect an Admin Cloud API Key first to rotate keys.');
+        return;
+      }
       if (!confirm('Rotate this API key? The previous key will be revoked immediately.')) return;
-      const res = await fetch(`/api/v1/projects/keys/${encodeURIComponent(keyId)}/rotate`, { method: 'POST', headers: cloudHeaders(), body: '{}' });
-      const data = await res.json();
-      if (!res.ok) return alert(data.detail || 'Rotation failed');
-      document.getElementById('newApiKeyValue').textContent = data.api_key;
-      document.getElementById('newApiKeyBanner').classList.remove('hidden');
-      fetchCloudApiKeys();
+      try {
+        const res = await fetch(appendCloudProjectParam(`/api/v1/projects/keys/${encodeURIComponent(keyId)}/rotate`), { method: 'POST', headers: cloudHeaders(), body: '{}' });
+        if (!res.ok) {
+          await handleCloudMutationFailure(res, 'rotate project API key');
+          return;
+        }
+        clearCloudAuthError();
+        const data = await res.json();
+        document.getElementById('newApiKeyValue').textContent = data.api_key;
+        document.getElementById('newApiKeyBanner').classList.remove('hidden');
+        fetchCloudApiKeys();
+      } catch (err) {
+        showCloudAuthError('Cloud Action Failed', 'Network error while rotating API key.');
+      }
     }
 
     async function revokeCloudKey(keyId) {
+      if (!state.cloudApiKey) {
+        showCloudAuthError('Admin API Key Required', 'Connect an Admin Cloud API Key first to revoke keys.');
+        return;
+      }
       if (!confirm('Revoke this API key permanently?')) return;
-      const res = await fetch(`/api/v1/projects/keys/${encodeURIComponent(keyId)}`, { method: 'DELETE', headers: cloudHeaders() });
-      if (!res.ok) return alert('Revocation failed');
-      fetchCloudApiKeys();
+      try {
+        const res = await fetch(appendCloudProjectParam(`/api/v1/projects/keys/${encodeURIComponent(keyId)}`), { method: 'DELETE', headers: cloudHeaders() });
+        if (!res.ok) {
+          await handleCloudMutationFailure(res, 'revoke project API key');
+          return;
+        }
+        clearCloudAuthError();
+        fetchCloudApiKeys();
+      } catch (err) {
+        showCloudAuthError('Cloud Action Failed', 'Network error while revoking API key.');
+      }
     }
 
     // Initialize application on load

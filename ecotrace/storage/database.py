@@ -39,11 +39,54 @@ def _translate_placeholders(sql: str, dialect: str) -> str:
     return "".join(out)
 
 
+def normalize_postgres_dsn(dsn: str) -> str:
+    """Normalize PostgreSQL URI DSNs by percent-encoding literal `@` in userinfo.
+
+    Python's ``urllib.parse.urlsplit`` splits URI authority at the last ``@``,
+    whereas libpq (used by psycopg) splits at the first ``@``. A literal ``@``
+    in a URI password causes libpq to treat ``@host`` as an abstract Unix socket
+    on Linux. Key=value libpq DSNs and already percent-encoded URIs are returned
+    unchanged.
+    """
+    cleaned = dsn.strip()
+    if not cleaned:
+        return cleaned
+
+    lowered = cleaned.lower()
+    if not (lowered.startswith("postgresql://") or lowered.startswith("postgres://")):
+        return cleaned
+
+    scheme_end = cleaned.find("://") + 3
+    scheme_prefix = cleaned[:scheme_end]
+    rest = cleaned[scheme_end:]
+
+    split_idx = len(rest)
+    for delim in ("/", "?", "#"):
+        idx = rest.find(delim)
+        if idx != -1 and idx < split_idx:
+            split_idx = idx
+
+    authority = rest[:split_idx]
+    suffix = rest[split_idx:]
+
+    if "@" not in authority:
+        return cleaned
+
+    userinfo, hostport = authority.rsplit("@", 1)
+    if "@" not in userinfo:
+        return cleaned
+
+    # Encode only literal '@' in userinfo so existing %XX escapes are never double-encoded.
+    normalized_userinfo = userinfo.replace("@", "%40")
+    return f"{scheme_prefix}{normalized_userinfo}@{hostport}{suffix}"
+
+
 def _default_pg_connect(dsn: str) -> Any:
+    normalized_dsn = normalize_postgres_dsn(dsn)
     for mod_name in ("psycopg", "psycopg2"):
         try:
             mod = __import__(mod_name)
-            return mod.connect(dsn)
+            return mod.connect(normalized_dsn)
         except ImportError:
             continue
     raise StorageError(
@@ -96,7 +139,7 @@ class DatabaseAdapter:
             raise StorageError(f"Unsupported database backend: {backend!r}")
 
         self._db_path = db_path
-        self._dsn = dsn
+        self._dsn = normalize_postgres_dsn(dsn) if (self.dialect == "postgres" and dsn) else dsn
         self._connect_fn = connect_fn or _default_pg_connect
         self._pool_size = max(1, pool_size)
         self._lock = threading.RLock()
@@ -118,12 +161,12 @@ class DatabaseAdapter:
             except sqlite3.Error as exc:
                 raise StorageError(f"Failed to initialize SQLite database: {exc}") from exc
         else:
-            if not dsn:
+            if not self._dsn:
                 raise StorageError("PostgreSQL DSN is required when backend='postgres'")
             self._pg_pool = queue.LifoQueue(maxsize=self._pool_size)
             try:
                 # Warm at least one connection immediately to fail fast on bad DSN
-                conn = self._connect_fn(dsn)
+                conn = self._connect_fn(self._dsn)
                 self._pg_pool.put(conn)
             except Exception as exc:
                 raise StorageError(f"Failed to connect to PostgreSQL: {exc}") from exc

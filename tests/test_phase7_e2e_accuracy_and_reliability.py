@@ -24,7 +24,11 @@ from ecotrace import EcoTrace
 from ecotrace.dashboard.app import create_app
 from ecotrace.platform.deployment import DeploymentConfig
 from ecotrace.storage.database import DatabaseAdapter
-from tests.test_phase7_proxy_live import _MockUpstreamState, _start_mock_upstream
+from tests.test_phase7_proxy_live import (
+    _MockUpstreamState,
+    _patch_mock_upstream_network,
+    _start_mock_upstream,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,7 +43,8 @@ class TestPhase7AccuracyAndDeployment(unittest.TestCase):
     def test_p7_05_end_to_end_data_accuracy_sdk_proxy_and_db_ground_truth(self) -> None:
         upstream_state = _MockUpstreamState()
         upstream_srv, upstream_port = _start_mock_upstream(upstream_state)
-        upstream_base = f"http://127.0.0.1:{upstream_port}/v1"
+        upstream_base = "https://mock-upstream.ecotrace.test/v1"
+        net_patch = _patch_mock_upstream_network(upstream_port)
 
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         db_path = tmp.name
@@ -53,6 +58,7 @@ class TestPhase7AccuracyAndDeployment(unittest.TestCase):
             sqlite_path=db_path,
             admin_token="p7-acc-admin",
             rate_limit_requests=500,
+            proxy_allowed_upstreams=["https://mock-upstream.ecotrace.test"],
         )
         app = create_app(db_path=db_path, deployment_config=cfg)
         srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
@@ -276,6 +282,7 @@ class TestPhase7AccuracyAndDeployment(unittest.TestCase):
             t.join(timeout=5.0)
             upstream_srv.shutdown()
             upstream_srv.server_close()
+            net_patch.close()
             for sfx in ("", "-wal", "-shm"):
                 p = db_path + sfx
                 if os.path.exists(p):

@@ -227,19 +227,64 @@ def create_platform_router(
         ):
             raise HTTPException(status_code=403, detail="Invalid admin token")
 
-    def _resolve_project(auth: APIKeyRecord) -> Project:
-        proj = platform_store.get_project(auth.project_id, tenant_id=auth.tenant_id)
-        if proj is None:
-            raise HTTPException(status_code=404, detail="Authenticated project not found")
-        return proj
-
     def _enforce_project_scope(auth: APIKeyRecord, requested_project_id: Optional[str]) -> str:
-        if requested_project_id and requested_project_id != auth.project_id:
+        if requested_project_id is None:
+            return auth.project_id
+        if not isinstance(requested_project_id, str):
+            raise HTTPException(status_code=422, detail="project_id must be a string")
+        req_proj = requested_project_id.strip()
+        if not req_proj:
+            return auth.project_id
+        if req_proj == auth.project_id:
+            return auth.project_id
+        if not auth.has_scope("admin"):
             raise HTTPException(
                 status_code=403,
                 detail="Cross-project access denied for project-scoped API key",
             )
-        return auth.project_id
+        proj = platform_store.get_project(req_proj, tenant_id=auth.tenant_id)
+        if proj is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Cross-tenant project access denied",
+            )
+        return proj.project_id
+
+    def _resolve_project(
+        auth: APIKeyRecord, requested_project_id: Optional[str] = None
+    ) -> Project:
+        scoped_proj = _enforce_project_scope(auth, requested_project_id)
+        proj = platform_store.get_project(scoped_proj, tenant_id=auth.tenant_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Authenticated project not found")
+        return proj
+
+    def _resolve_mutation_project(
+        auth: APIKeyRecord,
+        query_project_id: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Project:
+        q_proj: Optional[str] = None
+        if query_project_id is not None:
+            q_proj = query_project_id.strip() or None
+
+        b_proj: Optional[str] = None
+        if payload is not None and "project_id" in payload and payload["project_id"] is not None:
+            raw_b = payload["project_id"]
+            if not isinstance(raw_b, str):
+                raise HTTPException(status_code=422, detail="project_id must be a string")
+            b_proj = raw_b.strip() or None
+
+        if q_proj is not None:
+            _enforce_project_scope(auth, q_proj)
+        if b_proj is not None:
+            _enforce_project_scope(auth, b_proj)
+        if q_proj is not None and b_proj is not None and q_proj != b_proj:
+            raise HTTPException(
+                status_code=422,
+                detail="Conflicting project_id in query parameter and request body",
+            )
+        return _resolve_project(auth, q_proj or b_proj)
 
     # --- Health ---
 
@@ -374,9 +419,10 @@ def create_platform_router(
 
     @router.get("/projects/me")
     async def get_my_project(
+        project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
-        project = _resolve_project(auth)
+        project = _resolve_project(auth, project_id)
         org = platform_store.get_organization(auth.tenant_id)
         return {
             "project": project.to_dict(),
@@ -386,12 +432,14 @@ def create_platform_router(
     @router.patch("/projects/me")
     async def update_my_project_policy(
         request: Request,
+        project_id: Optional[str] = Query(None),
         payload: Dict[str, Any] = Body(...),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
-        """Update current project's retention, content-capture, or environment policy."""
+        """Update selected project's retention, content-capture, or environment policy."""
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        target_project = _resolve_mutation_project(auth, project_id, payload)
 
         kwargs: Dict[str, Any] = {}
         if "retention_days" in payload:
@@ -410,18 +458,18 @@ def create_platform_router(
             kwargs["environment"] = env_val.strip()
 
         updated = platform_store.update_project_policy(
-            auth.project_id, tenant_id=auth.tenant_id, **kwargs
+            target_project.project_id, tenant_id=auth.tenant_id, **kwargs
         )
         if updated is None:
             raise HTTPException(status_code=404, detail="Authenticated project not found")
 
         platform_store.record_audit_log(
             tenant_id=auth.tenant_id,
-            project_id=auth.project_id,
+            project_id=target_project.project_id,
             actor_key_id=auth.key_id,
             action="project.policy_updated",
             resource_type="project",
-            resource_id=auth.project_id,
+            resource_id=target_project.project_id,
             request_id=getattr(request.state, "request_id", None),
             details={k: v for k, v in kwargs.items()},
         )
@@ -530,23 +578,29 @@ def create_platform_router(
 
     @router.get("/projects/keys")
     async def list_keys(
+        project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
-        records = platform_store.list_api_keys(auth.project_id, tenant_id=auth.tenant_id)
-        return {"keys": [k.to_public_dict() for k in records]}
+        scoped_proj = _enforce_project_scope(auth, project_id)
+        records = platform_store.list_api_keys(scoped_proj, tenant_id=auth.tenant_id)
+        return {"project_id": scoped_proj, "keys": [k.to_public_dict() for k in records]}
 
     @router.post("/projects/keys")
     async def create_key(
         request: Request,
+        project_id: Optional[str] = Query(None),
         payload: Dict[str, Any] = Body(...),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        target_project = _resolve_mutation_project(auth, project_id, payload)
         name = str(payload.get("name", "token")).strip() or "token"
         scopes = _validate_scopes(payload, ("ingest", "dashboard"))
         expires_in_days = _validate_positive_expiry(payload, reject_explicit_null=False)
         key_prefix = _validate_key_prefix(payload, "et_live_")
         raw_key, rec = platform_store.issue_api_key(
-            auth.project_id,
+            target_project.project_id,
             name=name,
             scopes=scopes,
             key_prefix=key_prefix,
@@ -554,7 +608,7 @@ def create_platform_router(
         )
         platform_store.record_audit_log(
             tenant_id=auth.tenant_id,
-            project_id=auth.project_id,
+            project_id=target_project.project_id,
             actor_key_id=auth.key_id,
             action="api_key.created",
             resource_type="api_key",
@@ -568,18 +622,20 @@ def create_platform_router(
     async def rotate_key(
         request: Request,
         key_id: str,
+        project_id: Optional[str] = Query(None),
         payload: Optional[Dict[str, Any]] = Body(default=None),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
         if payload is not None and not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
         body = payload or {}
+        target_project = _resolve_mutation_project(auth, project_id, body)
         revoke_old = bool(body.get("revoke_old", True))
         expires_in_days = _validate_positive_expiry(body, reject_explicit_null=True)
         key_prefix = _validate_key_prefix(body, "et_live_")
         rotated = platform_store.rotate_api_key(
             key_id,
-            project_id=auth.project_id,
+            project_id=target_project.project_id,
             tenant_id=auth.tenant_id,
             revoke_old=revoke_old,
             expires_in_days=expires_in_days,
@@ -590,7 +646,7 @@ def create_platform_router(
         raw_new, rec_new = rotated
         platform_store.record_audit_log(
             tenant_id=auth.tenant_id,
-            project_id=auth.project_id,
+            project_id=target_project.project_id,
             actor_key_id=auth.key_id,
             action="api_key.rotated",
             resource_type="api_key",
@@ -604,16 +660,18 @@ def create_platform_router(
     async def revoke_key(
         request: Request,
         key_id: str,
+        project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
+        target_project = _resolve_project(auth, project_id)
         revoked = platform_store.revoke_api_key(
-            key_id, project_id=auth.project_id, tenant_id=auth.tenant_id
+            key_id, project_id=target_project.project_id, tenant_id=auth.tenant_id
         )
         if not revoked:
             raise HTTPException(status_code=404, detail="API key not found in this project")
         platform_store.record_audit_log(
             tenant_id=auth.tenant_id,
-            project_id=auth.project_id,
+            project_id=target_project.project_id,
             actor_key_id=auth.key_id,
             action="api_key.revoked",
             resource_type="api_key",
@@ -636,12 +694,18 @@ def create_platform_router(
                     status_code=403,
                     detail="Cross-tenant project audit access denied",
                 )
+        total_logs = platform_store.count_audit_logs(
+            auth.tenant_id, project_id=project_id
+        )
         logs = platform_store.list_audit_logs(
             auth.tenant_id, project_id=project_id, limit=limit, offset=offset
         )
         return {
             "tenant_id": auth.tenant_id,
             "project_id": project_id,
+            "total": total_logs,
+            "limit": limit,
+            "offset": offset,
             "audit_logs": [l.to_dict() for l in logs],
         }
 
@@ -890,10 +954,14 @@ def create_platform_router(
     @router.post("/savings/measure")
     async def measure_cloud_savings(
         request: Request,
+        project_id: Optional[str] = Query(None),
         payload: Dict[str, Any] = Body(...),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, payload.get("project_id"))
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        target_project = _resolve_mutation_project(auth, project_id, payload)
+        scoped_proj = target_project.project_id
         title = str(payload.get("title", "")).strip()
         category = str(payload.get("category", "duplicate_request_caching")).strip()
         if not title:
@@ -1023,16 +1091,20 @@ def create_platform_router(
     @router.get("/telemetry/traces")
     async def list_project_traces(
         status: Optional[str] = Query(None),
+        project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
+        scoped_proj = _enforce_project_scope(auth, project_id)
         traces = storage.get_traces(
-            project=auth.project_id, status=status, limit=limit, offset=offset
+            project=scoped_proj, status=status, limit=limit, offset=offset
         )
         return {
-            "project_id": auth.project_id,
-            "total": storage.count_traces(project=auth.project_id, status=status),
+            "project_id": scoped_proj,
+            "total": storage.count_traces(project=scoped_proj, status=status),
+            "limit": limit,
+            "offset": offset,
             "traces": [t.to_dict() for t in traces],
         }
 
@@ -1045,7 +1117,12 @@ def create_platform_router(
         if trace is None:
             raise HTTPException(status_code=404, detail="Trace not found")
         if trace.project != auth.project_id:
-            raise HTTPException(status_code=403, detail="Access denied to cross-project trace")
+            if not (
+                auth.has_scope("admin")
+                and trace.project
+                and platform_store.get_project(trace.project, tenant_id=auth.tenant_id) is not None
+            ):
+                raise HTTPException(status_code=403, detail="Access denied to cross-project trace")
         return trace.to_dict()
 
     # --- Usage, Analytics, Recommendations, Export & Deletion ---
@@ -1101,15 +1178,17 @@ def create_platform_router(
         time_range: str = Query("all"),
         start_time: Optional[str] = Query(None),
         end_time: Optional[str] = Query(None),
+        project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
+        scoped_proj = _enforce_project_scope(auth, project_id)
         if usage_ledger is not None:
             st, et = _parse_and_validate_window(time_range, start_time, end_time)
             ledger_usage = usage_ledger.get_project_usage(
-                auth.project_id, start_time=st, end_time=et
+                scoped_proj, start_time=st, end_time=et
             )
             return {
-                "project_id": auth.project_id,
+                "project_id": scoped_proj,
                 "source": "persistent_usage_ledger",
                 "logical_requests": ledger_usage["logical_requests"],
                 "total_attempts": ledger_usage["provider_attempts"],
@@ -1124,13 +1203,13 @@ def create_platform_router(
                 },
                 "total_cost_usd": None,
             }
-        traces = storage.get_traces(project=auth.project_id, limit=5000)
+        traces = storage.get_traces(project=scoped_proj, limit=5000)
         engine = WorkloadAnalyticsEngine(cost_calculator=cost_calculator)
         report = engine.analyze(
-            traces, AnalyticsFilter(project=auth.project_id, time_range=time_range)
+            traces, AnalyticsFilter(project=scoped_proj, time_range=time_range)
         )
         return {
-            "project_id": auth.project_id,
+            "project_id": scoped_proj,
             "source": "trace_analytics",
             "logical_requests": report.total_requests,
             "total_attempts": report.total_attempts,
@@ -1140,46 +1219,142 @@ def create_platform_router(
 
     @router.get("/usage/audit")
     async def get_project_usage_audit(
+        project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
+        scoped_proj = _enforce_project_scope(auth, project_id)
         if usage_ledger is None:
-            return {"project_id": auth.project_id, "entries": []}
+            return {
+                "project_id": scoped_proj,
+                "total": 0,
+                "limit": limit,
+                "offset": offset,
+                "entries": [],
+            }
+        total = usage_ledger.count_audit_trail(scoped_proj)
         entries = usage_ledger.get_audit_trail(
-            auth.project_id, limit=limit, offset=offset
+            scoped_proj, limit=limit, offset=offset
         )
-        return {"project_id": auth.project_id, "entries": entries}
+        return {
+            "project_id": scoped_proj,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "entries": entries,
+        }
 
     @router.get("/recommendations")
     async def get_project_recommendations(
+        project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
-        traces = storage.get_traces(project=auth.project_id, limit=5000)
-        if not traces:
-            events, _ = repo.query_events(
-                tenant_id=auth.tenant_id, project_id=auth.project_id, limit=1000
-            )
-            traces = [e.to_trace() for e in events]
+        scoped_proj = _enforce_project_scope(auth, project_id)
+        traces = storage.get_traces(project=scoped_proj, limit=5000)
+        seen_ids = {t.trace_id for t in traces}
+        events, _ = repo.query_events(
+            tenant_id=auth.tenant_id, project_id=scoped_proj, limit=1000
+        )
+        for ev in events:
+            projected = ev.to_trace()
+            if projected.trace_id not in seen_ids:
+                traces.append(projected)
+                seen_ids.add(projected.trace_id)
+
         advisor = OptimizationAdvisor(cost_calculator=cost_calculator)
-        recs = advisor.recommend(traces, project=auth.project_id)
+        recs = advisor.recommend(traces, project=scoped_proj)
+
+        total = len(traces)
+        fps: set[str] = set()
+        dup_count = 0
+        content_captured_count = 0
+        usage_avail_count = 0
+        in_tokens = 0
+        out_tokens = 0
+        tot_tokens = 0
+        latencies: List[float] = []
+        for t in traces:
+            if t.duration_ms is not None and t.duration_ms >= 0:
+                latencies.append(float(t.duration_ms))
+            att = t.final_attempt
+            if att and att.content_captured:
+                content_captured_count += 1
+            fp = (att.request_hash if att else None) or None
+            if fp:
+                if fp in fps:
+                    dup_count += 1
+                else:
+                    fps.add(fp)
+            u = t.usage_summary
+            if u.get("usage_available"):
+                usage_avail_count += 1
+                ri = u.get("reported_input_tokens") or 0
+                ro = u.get("reported_output_tokens") or 0
+                rt = u.get("reported_total_tokens") or (ri + ro)
+                in_tokens += ri
+                out_tokens += ro
+                tot_tokens += rt
+
+        observation_summary = {
+            "total_requests": total,
+            "unique_fingerprints": len(fps),
+            "duplicate_requests": dup_count,
+            "content_captured_requests": content_captured_count,
+            "usage_available_requests": usage_avail_count,
+            "total_input_tokens": in_tokens if usage_avail_count > 0 else None,
+            "total_output_tokens": out_tokens if usage_avail_count > 0 else None,
+            "total_tokens": tot_tokens if usage_avail_count > 0 else None,
+            "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
+            "similarity_method": (
+                "lexical_tfidf_ngram (non-embedding fallback)"
+                if content_captured_count >= 2
+                else "unavailable (requires >= 2 prompts with capture_content=True)"
+            ),
+        }
+        if total == 0:
+            analysis_status = "empty"
+            guidance = (
+                "No telemetry recorded yet. Send requests through EcoTrace to unlock caching, "
+                "context reduction, model selection, and latency recommendations."
+            )
+        elif not recs:
+            analysis_status = "low_data" if total < 5 else "active"
+            guidance = (
+                f"Analyzed {total} request(s) ({observation_summary['unique_fingerprints']} unique fingerprint(s), "
+                f"{dup_count} duplicate(s)). No optimization triggers met evidence thresholds yet; "
+                "record more varied or repeated workload traffic (5+ requests) to surface actionable opportunities."
+            )
+        else:
+            analysis_status = "active"
+            guidance = (
+                f"Generated {len(recs)} evidence-backed recommendation(s) across {total} observed request(s). "
+                "All projected savings are estimated opportunities until verified with before-and-after measurements."
+            )
+
         return {
-            "project_id": auth.project_id,
+            "tenant_id": auth.tenant_id,
+            "project_id": scoped_proj,
             "total": len(recs),
             "recommendations": [r.to_dict() for r in recs],
+            "analysis_status": analysis_status,
+            "observation_summary": observation_summary,
+            "guidance": guidance,
         }
 
     @router.get("/export")
     async def export_project_data(
+        project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
-        traces = storage.get_traces(project=auth.project_id, limit=10000)
+        scoped_proj = _enforce_project_scope(auth, project_id)
+        traces = storage.get_traces(project=scoped_proj, limit=10000)
         events, _ = repo.query_events(
-            tenant_id=auth.tenant_id, project_id=auth.project_id, limit=10000
+            tenant_id=auth.tenant_id, project_id=scoped_proj, limit=10000
         )
         return {
             "tenant_id": auth.tenant_id,
-            "project_id": auth.project_id,
+            "project_id": scoped_proj,
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "trace_count": len(traces),
             "traces": [t.to_dict() for t in traces],
@@ -1215,17 +1390,20 @@ def create_platform_router(
     @router.post("/retention/enforce")
     async def enforce_project_retention(
         request: Request,
+        project_id: Optional[str] = Query(None),
         payload: Optional[Dict[str, Any]] = Body(default=None),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
-        """Enforce retention window for the authenticated project and record an audit log."""
-        project = _resolve_project(auth)
+        """Enforce retention window for the selected project and record an audit log."""
+        if payload is not None and not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
         body = payload or {}
+        project = _resolve_mutation_project(auth, project_id, body)
         days = body.get("retention_days", project.retention_days)
         if days is None:
             return {
                 "tenant_id": auth.tenant_id,
-                "project_id": auth.project_id,
+                "project_id": project.project_id,
                 "retention_days": None,
                 "deleted_events": 0,
                 "status": "skipped_no_retention_policy",
@@ -1234,22 +1412,22 @@ def create_platform_router(
             raise HTTPException(status_code=422, detail="retention_days must be a positive integer")
         deleted = repo.enforce_retention(
             tenant_id=auth.tenant_id,
-            project_id=auth.project_id,
+            project_id=project.project_id,
             retention_days=days,
         )
         platform_store.record_audit_log(
             tenant_id=auth.tenant_id,
-            project_id=auth.project_id,
+            project_id=project.project_id,
             actor_key_id=auth.key_id,
             action="retention.enforced",
             resource_type="telemetry",
-            resource_id=auth.project_id,
+            resource_id=project.project_id,
             request_id=getattr(request.state, "request_id", None),
             details={"retention_days": days, "deleted_events": deleted},
         )
         return {
             "tenant_id": auth.tenant_id,
-            "project_id": auth.project_id,
+            "project_id": project.project_id,
             "retention_days": days,
             "deleted_events": deleted,
             "status": "enforced",
@@ -1257,10 +1435,11 @@ def create_platform_router(
 
     @router.get("/settings")
     async def get_cloud_settings(
+        project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         """Return tenant-safe cloud project configuration and model pricing reference."""
-        project = _resolve_project(auth)
+        project = _resolve_project(auth, project_id)
         org = platform_store.get_organization(auth.tenant_id)
         pricing = dict(cost_calculator._pricing) if cost_calculator is not None else {}
         return {

@@ -412,9 +412,30 @@ class DashboardService:
                 )
                 if proj_arg is not None:
                     paginated = [e for e in paginated if e.project == proj_arg]
+
+            if hasattr(self.storage, "get_request_hash_occurrences"):
+                event_fp_info = self.storage.get_request_hash_occurrences(  # type: ignore[attr-defined]
+                    [e.request_hash for e in paginated], project=proj_arg
+                )
+            else:
+                fp_groups = self._index_fingerprints(self._get_all_events(project=proj_arg))
+                event_fp_info = {
+                    ev.request_id: {
+                        "is_duplicate": idx > 0,
+                        "occurrence_number": idx + 1,
+                        "total_occurrences": len(group),
+                    }
+                    for group in fp_groups.values()
+                    for idx, ev in enumerate(group)
+                }
+
             rows = []
             for e in paginated:
                 cost = self._calculate_event_cost(e)
+                fp = event_fp_info.get(
+                    e.request_id,
+                    {"is_duplicate": False, "occurrence_number": 1, "total_occurrences": 1},
+                )
                 rows.append(
                     {
                         "request_id": e.request_id,
@@ -429,13 +450,19 @@ class DashboardService:
                         "total_tokens": e.total_tokens,
                         "latency_ms": round(e.latency_ms, 1),
                         "estimated_cost_usd": round(cost, 5) if cost is not None else None,
-                        "is_duplicate": False,
-                        "occurrence_number": 1,
-                        "total_occurrences": 1,
+                        "is_duplicate": fp["is_duplicate"],
+                        "occurrence_number": fp["occurrence_number"],
+                        "total_occurrences": fp["total_occurrences"],
                     }
                 )
-            distinct_providers = sorted(list({e.provider for e in paginated}))
-            distinct_models = sorted(list({e.model for e in paginated}))
+            if hasattr(self.storage, "get_request_filter_options"):
+                filter_opts = self.storage.get_request_filter_options(project=proj_arg)  # type: ignore[attr-defined]
+                distinct_providers = list(filter_opts.get("providers", []))
+                distinct_models = list(filter_opts.get("models", []))
+            else:
+                all_ev_for_opts = self._get_all_events(project=proj_arg)
+                distinct_providers = sorted(list({e.provider for e in all_ev_for_opts if e.provider}))
+                distinct_models = sorted(list({e.model for e in all_ev_for_opts if e.model}))
             return {
                 "total": total_filtered,
                 "limit": limit,

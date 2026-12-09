@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
+import socket
 import time
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ecotrace.events.proxy import build_proxy_unified_event
+from ecotrace.exceptions import ConfigurationError
 from ecotrace.platform.models import APIKeyRecord, Project
 from ecotrace.platform.pipeline import EventProcessingPipeline
 from ecotrace.platform.security import build_error_payload
@@ -71,6 +75,315 @@ _HOP_BY_HOP_RESPONSE_HEADERS = frozenset(
 )
 
 _RETRYABLE_UPSTREAM_STATUSES = frozenset({502, 503, 504})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_DEFAULT_PORTS: Dict[str, int] = {"http": 80, "https": 443}
+
+
+@dataclass(frozen=True)
+class _AllowedUpstreamRule:
+    scheme: Optional[str]
+    host: str
+    port: Optional[int]
+    path_prefix: str
+
+
+@dataclass(frozen=True)
+class _ParsedTargetURL:
+    canonical_url: str
+    scheme: str
+    host: str
+    port: int
+    path: str
+    query: str
+    host_header: str
+
+
+@dataclass(frozen=True)
+class _ValidatedUpstreamTarget:
+    canonical_url: str
+    pinned_url: str
+    host: str
+    host_header: str
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if IP is loopback, private, link-local, multicast, reserved, unspecified, or non-global."""
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_blocked_ip(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_blocked_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            for inner in ip_obj.teredo:
+                if _is_blocked_ip(inner):
+                    return True
+    return False
+
+
+def _validate_raw_url_chars(raw_url: str) -> str:
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="Upstream URL must not be empty")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise HTTPException(
+            status_code=422, detail="Upstream URL must not contain whitespace or control characters"
+        )
+    if "\\" in cleaned:
+        raise HTTPException(status_code=422, detail="Upstream URL must not contain backslashes")
+    return cleaned
+
+
+def _validate_safe_url_path(raw_path: str, *, for_allowlist: bool = False) -> None:
+    """Reject literal or encoded dot-segments, encoded path separators, and backslashes."""
+    def _reject(msg: str) -> None:
+        if for_allowlist:
+            raise ConfigurationError(msg)
+        raise HTTPException(status_code=403, detail=msg)
+
+    if "\\" in raw_path or "\x00" in raw_path:
+        _reject("Upstream URL path must not contain backslashes or null bytes")
+
+    current = raw_path
+    for _ in range(4):
+        lower = current.lower()
+        if "%2f" in lower or "%5c" in lower or "%00" in lower:
+            _reject("Upstream URL path must not contain encoded path separators or null bytes")
+        if "\\" in current or "\x00" in current:
+            _reject("Upstream URL path must not contain backslashes or null bytes")
+        for seg in current.split("/"):
+            if seg in (".", ".."):
+                _reject("Upstream URL path must not contain dot traversal segments")
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+
+    # Final pass after iterative decoding in case double/triple encoding revealed dot-segments
+    for seg in current.replace("\\", "/").split("/"):
+        if seg in (".", ".."):
+            _reject("Upstream URL path must not contain dot traversal segments")
+
+
+def _parse_allowlist_entry(
+    raw_entry: str, *, require_https: bool
+) -> _AllowedUpstreamRule:
+    entry = raw_entry.strip()
+    if not entry:
+        raise ConfigurationError("Empty entry in proxy_allowed_upstreams")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in entry) or "\\" in entry:
+        raise ConfigurationError(f"Invalid characters in proxy_allowed_upstreams entry: {raw_entry!r}")
+    if "*" in entry:
+        raise ConfigurationError(f"Wildcard hosts are not permitted in proxy_allowed_upstreams: {raw_entry!r}")
+
+    has_scheme = "://" in entry
+    to_parse = entry if has_scheme else f"https://{entry}"
+    try:
+        parsed = urlsplit(to_parse)
+    except ValueError as exc:
+        raise ConfigurationError(f"Malformed proxy_allowed_upstreams entry {raw_entry!r}: {exc}") from exc
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ConfigurationError(f"Embedded credentials are not permitted in proxy_allowed_upstreams: {raw_entry!r}")
+
+    scheme = parsed.scheme.lower() if has_scheme else None
+    if scheme is not None and scheme not in _DEFAULT_PORTS:
+        raise ConfigurationError(f"Unsupported scheme in proxy_allowed_upstreams entry: {raw_entry!r}")
+    if require_https and scheme == "http":
+        raise ConfigurationError(
+            f"HTTP allowlist entry {raw_entry!r} is incompatible with proxy_require_https=True"
+        )
+
+    raw_host = parsed.hostname
+    if not raw_host:
+        raise ConfigurationError(f"Missing host in proxy_allowed_upstreams entry: {raw_entry!r}")
+    host = raw_host.rstrip(".").lower()
+    if not host:
+        raise ConfigurationError(f"Invalid host in proxy_allowed_upstreams entry: {raw_entry!r}")
+
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ConfigurationError(f"Invalid port in proxy_allowed_upstreams entry: {raw_entry!r}") from exc
+
+    if parsed.query or parsed.fragment:
+        raise ConfigurationError(f"Query/fragment not permitted in proxy_allowed_upstreams entry: {raw_entry!r}")
+
+    path_prefix = parsed.path.rstrip("/") if has_scheme else ""
+    if not has_scheme and parsed.path not in ("", "/"):
+        raise ConfigurationError(f"Unexpected path in host-only allowlist entry: {raw_entry!r}")
+    if path_prefix:
+        _validate_safe_url_path(path_prefix, for_allowlist=True)
+
+    eff_port = explicit_port
+    if has_scheme and eff_port is None and scheme is not None:
+        eff_port = _DEFAULT_PORTS[scheme]
+
+    return _AllowedUpstreamRule(
+        scheme=scheme,
+        host=host,
+        port=eff_port,
+        path_prefix=path_prefix,
+    )
+
+
+def _parse_and_validate_target_url(
+    raw_url: str, *, require_https: bool
+) -> _ParsedTargetURL:
+    cleaned = _validate_raw_url_chars(raw_url)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Malformed upstream URL: {exc}") from exc
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise HTTPException(
+            status_code=422, detail="Upstream URL must not contain embedded credentials"
+        )
+    if parsed.fragment:
+        raise HTTPException(status_code=422, detail="Upstream URL must not contain fragments")
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _DEFAULT_PORTS:
+        raise HTTPException(
+            status_code=422, detail="Upstream URL must use http:// or https://"
+        )
+    if require_https and scheme != "https":
+        raise HTTPException(
+            status_code=403, detail="HTTPS is required for upstream proxy destinations"
+        )
+
+    raw_host = parsed.hostname
+    if not raw_host:
+        raise HTTPException(status_code=422, detail="Upstream URL must include a valid hostname")
+    host = raw_host.rstrip(".").lower()
+    if not host:
+        raise HTTPException(status_code=422, detail="Upstream URL must include a valid hostname")
+
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Upstream URL contains an invalid port") from exc
+
+    default_port = _DEFAULT_PORTS[scheme]
+    port = explicit_port if explicit_port is not None else default_port
+
+    raw_path = parsed.path or ""
+    _validate_safe_url_path(raw_path, for_allowlist=False)
+    clean_path = raw_path.rstrip("/")
+    if not clean_path.endswith("/chat/completions"):
+        clean_path = f"{clean_path}/chat/completions" if clean_path else "/chat/completions"
+    if not clean_path.startswith("/"):
+        clean_path = f"/{clean_path}"
+
+    host_fmt = f"[{host}]" if ":" in host else host
+    host_header = host_fmt if port == default_port else f"{host_fmt}:{port}"
+    query = parsed.query or ""
+    canonical_url = f"{scheme}://{host_header}{clean_path}"
+    if query:
+        canonical_url = f"{canonical_url}?{query}"
+
+    return _ParsedTargetURL(
+        canonical_url=canonical_url,
+        scheme=scheme,
+        host=host,
+        port=port,
+        path=clean_path,
+        query=query,
+        host_header=host_header,
+    )
+
+
+def _matches_allowlist_rule(
+    target: _ParsedTargetURL, rule: _AllowedUpstreamRule
+) -> bool:
+    if rule.scheme is not None and target.scheme != rule.scheme:
+        return False
+    if target.host != rule.host:
+        return False
+    expected_port = (
+        rule.port if rule.port is not None else _DEFAULT_PORTS[target.scheme]
+    )
+    if target.port != expected_port:
+        return False
+    if rule.path_prefix:
+        if any(seg in (".", "..") for seg in target.path.split("/")):
+            return False
+        if not (
+            target.path == rule.path_prefix
+            or target.path.startswith(f"{rule.path_prefix}/")
+        ):
+            return False
+    return True
+
+
+def _resolve_hostname_ips(host: str, port: int) -> List[str]:
+    """Resolve host to IP strings (or return literal IP directly)."""
+    try:
+        ip_lit = ipaddress.ip_address(host)
+        return [str(ip_lit)]
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Failed to resolve upstream host {host!r}"
+        ) from exc
+    ips: List[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        if ip_str not in ips:
+            ips.append(ip_str)
+    if not ips:
+        raise HTTPException(
+            status_code=502, detail=f"No IP addresses resolved for upstream host {host!r}"
+        )
+    return ips
+
+
+def _resolve_and_validate_ips(host: str, port: int) -> str:
+    """Validate every resolved IP against SSRF ranges and return pinned IP for dialing."""
+    ips = _resolve_hostname_ips(host, port)
+    validated: List[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for ip_str in ips:
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=403, detail="Upstream resolved to an invalid IP address"
+            ) from exc
+        if _is_blocked_ip(ip_obj):
+            raise HTTPException(
+                status_code=403,
+                detail="Upstream destination resolves to a blocked internal/reserved IP address",
+            )
+        validated.append(ip_obj)
+    for ip_obj in validated:
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            return str(ip_obj)
+    return str(validated[0])
+
+
+def _create_async_client(timeout_s: float) -> httpx.AsyncClient:
+    """Create a hardened AsyncClient with redirects disabled and env proxy bypass disabled."""
+    return httpx.AsyncClient(
+        timeout=timeout_s,
+        follow_redirects=False,
+        trust_env=False,
+    )
 
 
 def _extract_proxy_auth_and_upstream_auth(
@@ -106,50 +419,69 @@ def _resolve_upstream_target(
     provider: str,
     headers: Dict[str, str],
     default_upstream_url: Optional[str],
-    allowed_upstreams: Optional[List[str]],
-) -> str:
+    allowlist_rules: Tuple[_AllowedUpstreamRule, ...],
+    require_https: bool,
+) -> _ParsedTargetURL:
     override = (
         headers.get("x-ecotrace-upstream-url")
         or headers.get("x-upstream-base-url")
-        or default_upstream_url
     )
-    base_url = (override or DEFAULT_PROVIDER_UPSTREAMS.get(provider) or "").strip()
+    is_override = override is not None and override.strip() != ""
+    if is_override and not allowlist_rules:
+        raise HTTPException(
+            status_code=403,
+            detail="Upstream URL overrides are disabled unless ECOTRACE_PROXY_ALLOWED_UPSTREAMS is configured",
+        )
+
+    base_url = (
+        override.strip()
+        if is_override
+        else (default_upstream_url or DEFAULT_PROVIDER_UPSTREAMS.get(provider) or "").strip()
+    )
     if not base_url:
         raise HTTPException(
             status_code=422,
             detail=f"Unsupported proxy provider {provider!r} and no upstream base URL configured",
         )
 
-    parsed = urlparse(base_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(
-            status_code=422,
-            detail="Upstream URL must be a valid http:// or https:// URL",
-        )
+    target = _parse_and_validate_target_url(base_url, require_https=require_https)
 
-    if allowed_upstreams:
-        host = (parsed.hostname or "").lower()
-        netloc = parsed.netloc.lower()
-        permitted = any(
-            base_url.lower().startswith(a.lower())
-            or host == a.lower()
-            or netloc == a.lower()
-            for a in allowed_upstreams
-        )
-        if not permitted:
+    if allowlist_rules:
+        if not any(_matches_allowlist_rule(target, rule) for rule in allowlist_rules):
             raise HTTPException(
                 status_code=403,
-                detail="Requested upstream base URL is not in ECOTRACE_PROXY_ALLOWED_UPSTREAMS",
+                detail="Requested upstream URL is not permitted by ECOTRACE_PROXY_ALLOWED_UPSTREAMS",
             )
+    elif target.port != _DEFAULT_PORTS[target.scheme]:
+        raise HTTPException(
+            status_code=403,
+            detail="Non-standard upstream ports are not permitted",
+        )
 
-    clean = base_url.rstrip("/")
-    if clean.endswith("/chat/completions"):
-        return clean
-    return f"{clean}/chat/completions"
+    return target
+
+
+async def _validate_and_pin_upstream(target: _ParsedTargetURL) -> _ValidatedUpstreamTarget:
+    pinned_ip = await asyncio.to_thread(_resolve_and_validate_ips, target.host, target.port)
+    ip_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    default_port = _DEFAULT_PORTS[target.scheme]
+    pinned_authority = ip_netloc if target.port == default_port else f"{ip_netloc}:{target.port}"
+    pinned_url = f"{target.scheme}://{pinned_authority}{target.path}"
+    if target.query:
+        pinned_url = f"{pinned_url}?{target.query}"
+    return _ValidatedUpstreamTarget(
+        canonical_url=target.canonical_url,
+        pinned_url=pinned_url,
+        host=target.host,
+        host_header=target.host_header,
+    )
 
 
 def _build_upstream_headers(
-    raw_headers: Any, upstream_auth: Optional[str]
+    raw_headers: Any,
+    upstream_auth: Optional[str],
+    *,
+    target_host_header: Optional[str] = None,
 ) -> Dict[str, str]:
     fwd: Dict[str, str] = {}
     for k, v in raw_headers.items():
@@ -163,6 +495,8 @@ def _build_upstream_headers(
         ):
             continue
         fwd[k] = v
+    if target_host_header:
+        fwd["Host"] = target_host_header
     if upstream_auth:
         fwd["Authorization"] = upstream_auth
     return fwd
@@ -288,9 +622,15 @@ def create_proxy_router(
     default_max_retries: int = 0,
     default_capture_content: bool = False,
     allowed_upstreams: Optional[List[str]] = None,
+    require_https: bool = True,
 ) -> APIRouter:
     """Create the OpenAI-compatible HTTP proxy router."""
     router = APIRouter()
+    allowlist_rules = tuple(
+        _parse_allowlist_entry(str(entry), require_https=require_https)
+        for entry in (allowed_upstreams or [])
+        if str(entry).strip()
+    )
 
     def _authenticate_proxy(headers: Dict[str, str]) -> Tuple[APIKeyRecord, Project, Optional[str]]:
         adomo_key, upstream_auth = _extract_proxy_auth_and_upstream_auth(headers)
@@ -392,12 +732,15 @@ def create_proxy_router(
             or "openai"
         ).strip().lower() or "openai"
 
-        target_url = _resolve_upstream_target(
+        parsed_target = _resolve_upstream_target(
             provider=provider,
             headers=headers_lower,
             default_upstream_url=default_upstream_url,
-            allowed_upstreams=allowed_upstreams,
+            allowlist_rules=allowlist_rules,
+            require_https=require_https,
         )
+        validated = await _validate_and_pin_upstream(parsed_target)
+        target_url = validated.canonical_url
 
         timeout_s = default_timeout_seconds
         if "x-ecotrace-timeout" in headers_lower:
@@ -425,21 +768,29 @@ def create_proxy_router(
         tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
         req_id = getattr(request.state, "request_id", None)
         trace_id = getattr(request.state, "trace_id", None)
-        fwd_headers = _build_upstream_headers(request.headers, upstream_auth)
+        fwd_headers = _build_upstream_headers(
+            request.headers,
+            upstream_auth,
+            target_host_header=validated.host_header,
+        )
+        req_extensions = {"sni_hostname": validated.host}
 
         started = time.perf_counter()
 
         if not is_stream:
             upstream_resp: Optional[httpx.Response] = None
             last_exc: Optional[Exception] = None
-            async with httpx.AsyncClient(timeout=timeout_s) as client:
+            async with _create_async_client(timeout_s) as client:
                 for attempt in range(max_retries + 1):
                     try:
-                        upstream_resp = await client.post(
-                            target_url,
+                        req = client.build_request(
+                            "POST",
+                            validated.pinned_url,
                             headers=fwd_headers,
                             content=raw_body,
+                            extensions=req_extensions,
                         )
+                        upstream_resp = await client.send(req)
                         if (
                             upstream_resp.status_code in _RETRYABLE_UPSTREAM_STATUSES
                             and attempt < max_retries
@@ -489,6 +840,37 @@ def create_proxy_router(
                     ),
                 )
 
+            if upstream_resp.status_code in _REDIRECT_STATUSES:
+                await _record_proxy_event_safe(
+                    project=project,
+                    provider=provider,
+                    model=model,
+                    endpoint=request.url.path,
+                    http_method=request.method,
+                    response_status=502,
+                    latency_ms=latency_ms,
+                    prompt=prompt,
+                    response_text=None,
+                    usage=None,
+                    finish_reason=None,
+                    error_type="UpstreamRedirectBlocked",
+                    trace_id=trace_id,
+                    request_id=req_id,
+                    environment=env,
+                    tags=tags,
+                    metadata={"streaming": False, "upstream_url": target_url},
+                    capture_content=capture_req,
+                )
+                return JSONResponse(
+                    status_code=502,
+                    content=build_error_payload(
+                        code="upstream_redirect_blocked",
+                        message="Upstream redirects are not permitted by proxy SSRF policy",
+                        request_id=req_id,
+                        trace_id=trace_id,
+                    ),
+                )
+
             resp_model, usage, finish_reason, resp_text, err_type = _extract_non_stream_telemetry(
                 upstream_resp.content, upstream_resp.status_code, model
             )
@@ -520,16 +902,17 @@ def create_proxy_router(
             )
 
         # Streaming request path
-        client = httpx.AsyncClient(timeout=timeout_s)
+        client = _create_async_client(timeout_s)
         upstream_stream: Optional[httpx.Response] = None
         last_exc = None
         for attempt in range(max_retries + 1):
             try:
                 req = client.build_request(
                     "POST",
-                    target_url,
+                    validated.pinned_url,
                     headers=fwd_headers,
                     content=raw_body,
+                    extensions=req_extensions,
                 )
                 upstream_stream = await client.send(req, stream=True)
                 if (
@@ -579,6 +962,40 @@ def create_proxy_router(
                 content=build_error_payload(
                     code="upstream_timeout" if is_timeout else "upstream_unavailable",
                     message=f"Upstream streaming request failed: {sanitize_error_message(last_exc) if last_exc else 'unavailable'}",
+                    request_id=req_id,
+                    trace_id=trace_id,
+                ),
+            )
+
+        if upstream_stream.status_code in _REDIRECT_STATUSES:
+            await upstream_stream.aclose()
+            await client.aclose()
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            await _record_proxy_event_safe(
+                project=project,
+                provider=provider,
+                model=model,
+                endpoint=request.url.path,
+                http_method=request.method,
+                response_status=502,
+                latency_ms=latency_ms,
+                prompt=prompt,
+                response_text=None,
+                usage=None,
+                finish_reason=None,
+                error_type="UpstreamRedirectBlocked",
+                trace_id=trace_id,
+                request_id=req_id,
+                environment=env,
+                tags=tags,
+                metadata={"streaming": True, "upstream_url": target_url},
+                capture_content=capture_req,
+            )
+            return JSONResponse(
+                status_code=502,
+                content=build_error_payload(
+                    code="upstream_redirect_blocked",
+                    message="Upstream redirects are not permitted by proxy SSRF policy",
                     request_id=req_id,
                     trace_id=trace_id,
                 ),

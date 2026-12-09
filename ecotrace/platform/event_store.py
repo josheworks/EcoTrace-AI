@@ -255,7 +255,7 @@ class CloudTelemetryRepository:
         total = int(count_row["cnt"]) if count_row else 0
 
         rows = self._db.fetchall(
-            f"SELECT * FROM unified_events WHERE {where} ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM unified_events WHERE {where} ORDER BY timestamp DESC, event_id DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         )
         return [self._row_to_event(r) for r in rows], total
@@ -273,7 +273,7 @@ class CloudTelemetryRepository:
                 "SELECT * FROM unified_events "
                 "WHERE tenant_id = ? AND project_id = ? AND content_captured = 1 "
                 "AND prompt_json IS NOT NULL AND event_id != ? "
-                "ORDER BY timestamp DESC LIMIT ?",
+                "ORDER BY timestamp DESC, event_id DESC LIMIT ?",
                 (tenant_id, project_id, exclude_event_id, limit),
             )
         else:
@@ -281,7 +281,7 @@ class CloudTelemetryRepository:
                 "SELECT * FROM unified_events "
                 "WHERE tenant_id = ? AND project_id = ? AND content_captured = 1 "
                 "AND prompt_json IS NOT NULL "
-                "ORDER BY timestamp DESC LIMIT ?",
+                "ORDER BY timestamp DESC, event_id DESC LIMIT ?",
                 (tenant_id, project_id, limit),
             )
         return [self._row_to_event(r) for r in rows]
@@ -312,7 +312,7 @@ class CloudTelemetryRepository:
             SELECT event_id, model, provider, input_tokens, output_tokens, total_tokens, total_cost
             FROM unified_events
             WHERE tenant_id = ? AND project_id = ? AND normalized_prompt_hash = ?
-            ORDER BY timestamp ASC
+            ORDER BY timestamp ASC, event_id ASC
             LIMIT 25
             """,
             (tenant_id, project_id, normalized_prompt_hash),
@@ -466,7 +466,7 @@ class CloudTelemetryRepository:
         )
         total = int(cnt_row["cnt"]) if cnt_row else 0
         rows = self._db.fetchall(
-            f"SELECT * FROM detections WHERE {where} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM detections WHERE {where} ORDER BY updated_at DESC, detection_id DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         )
         return [self._row_to_detection(r) for r in rows], total
@@ -553,13 +553,13 @@ class CloudTelemetryRepository:
         if project_id:
             rows = self._db.fetchall(
                 "SELECT * FROM optimization_records WHERE tenant_id = ? AND project_id = ? "
-                "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "ORDER BY created_at DESC, optimization_id DESC LIMIT ? OFFSET ?",
                 (tenant_id, project_id, limit, offset),
             )
         else:
             rows = self._db.fetchall(
                 "SELECT * FROM optimization_records WHERE tenant_id = ? "
-                "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                "ORDER BY created_at DESC, optimization_id DESC LIMIT ? OFFSET ?",
                 (tenant_id, limit, offset),
             )
         return [

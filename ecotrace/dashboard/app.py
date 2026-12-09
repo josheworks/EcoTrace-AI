@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -144,13 +145,14 @@ def create_app(
         app,
         max_request_bytes=cfg.max_request_bytes,
         rate_limiter=effective_rate_limiter,
+        trusted_proxies=cfg.trusted_proxies,
     )
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=effective_origins,
         allow_credentials=effective_creds,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
             "Authorization",
             "Content-Type",
@@ -188,11 +190,22 @@ def create_app(
     @app.get("/ecotrace", response_class=HTMLResponse)
     @app.get("/ecotrace/", response_class=HTMLResponse)
     async def dashboard() -> HTMLResponse:
-        """Serve the dashboard single-page interface."""
+        """Serve the dashboard single-page interface with non-secret auth mode metadata."""
         html_file = STATIC_DIR / "dashboard.html"
         if not html_file.exists():
             raise HTTPException(status_code=404, detail="Dashboard UI file not found")
-        return HTMLResponse(content=html_file.read_text(encoding="utf-8"))
+        runtime_auth_json = json.dumps(
+            {
+                "mode": cfg.mode,
+                "require_dashboard_auth": bool(effective_require_dash_auth),
+            }
+        )
+        content = html_file.read_text(encoding="utf-8").replace(
+            '/*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "self_hosted", "require_dashboard_auth": false}',
+            runtime_auth_json,
+            1,
+        )
+        return HTMLResponse(content=content)
 
     # Optional admin guard for global /api/* dashboard routes in multi-tenant/SaaS mode
     def _require_dashboard_access(
@@ -412,7 +425,8 @@ def create_app(
         default_timeout_seconds=cfg.proxy_timeout_seconds,
         default_max_retries=cfg.proxy_max_retries,
         default_capture_content=cfg.proxy_capture_content,
-        allowed_upstreams=cfg.proxy_allowed_upstreams or None,
+        allowed_upstreams=list(cfg.proxy_allowed_upstreams),
+        require_https=cfg.proxy_require_https,
     )
     app.include_router(proxy_router)
 
