@@ -491,6 +491,18 @@ class DatabaseAdapter:
                     (103, "quotas_and_shared_rate_limit_buckets", now_iso),
                 )
 
+            # Migration 104: Analytics & Usage Query Indexes
+            if 104 not in applied:
+                for idx_stmt in _ANALYTICS_INDEX_STMTS:
+                    cur.execute(idx_stmt)
+                cur.execute(
+                    _translate_placeholders(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
+                        self.dialect,
+                    ),
+                    (104, "analytics_and_usage_indexes", now_iso),
+                )
+
     def get_applied_versions(self) -> List[int]:
         rows = self.fetchall("SELECT version FROM schema_migrations ORDER BY version ASC")
         return [int(r[0]) for r in rows]
@@ -816,4 +828,10 @@ _QUOTA_AND_RATE_LIMIT_STMTS: List[str] = [
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_rl_buckets_updated ON rate_limit_buckets(updated_at);",
+]
+
+_ANALYTICS_INDEX_STMTS: List[str] = [
+    "CREATE INDEX IF NOT EXISTS idx_ue_tenant_ts ON unified_events(tenant_id, timestamp DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_ue_tenant_proj_model_ts ON unified_events(tenant_id, project_id, provider, model, timestamp DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_usage_ledger_proj_status_time ON usage_ledger(project_id, status, trace_started_at);",
 ]

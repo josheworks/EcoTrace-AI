@@ -691,6 +691,31 @@ class SQLiteStorage(BaseStorage):
             except sqlite3.Error as exc:
                 raise StorageError(f"Failed to get trace: {exc}") from exc
 
+    def _fetch_spans_map(self, trace_ids: List[str]) -> Dict[str, List[Span]]:
+        """Bulk-fetch spans and attempts for `trace_ids` in bounded chunks to avoid N+1 queries."""
+        if not trace_ids:
+            return {}
+        spans_by_trace: Dict[str, List[Span]] = {tid: [] for tid in trace_ids}
+        for idx in range(0, len(trace_ids), 400):
+            chunk = trace_ids[idx : idx + 400]
+            ph = ", ".join(["?"] * len(chunk))
+            span_rows = self._conn.execute(
+                f"SELECT * FROM spans WHERE trace_id IN ({ph}) ORDER BY started_at ASC",
+                tuple(chunk),
+            ).fetchall()
+            attempt_rows = self._conn.execute(
+                f"SELECT * FROM provider_attempts WHERE trace_id IN ({ph}) ORDER BY attempt_number ASC, started_at ASC",
+                tuple(chunk),
+            ).fetchall()
+            attempts_by_span: Dict[str, List[ProviderAttempt]] = {}
+            for ar in attempt_rows:
+                att = self._row_to_attempt(ar)
+                attempts_by_span.setdefault(att.span_id, []).append(att)
+            for sr in span_rows:
+                sp = self._row_to_span(sr, attempts_by_span.get(sr["span_id"], []))
+                spans_by_trace.setdefault(sp.trace_id, []).append(sp)
+        return spans_by_trace
+
     def get_traces(
         self,
         session_id: Optional[str] = None,
@@ -719,7 +744,10 @@ class SQLiteStorage(BaseStorage):
         with self._lock:
             try:
                 rows = self._conn.execute(query, params).fetchall()
-                return [self._row_to_trace(r, self.get_spans(r["trace_id"])) for r in rows]
+                if not rows:
+                    return []
+                spans_map = self._fetch_spans_map([str(r["trace_id"]) for r in rows])
+                return [self._row_to_trace(r, spans_map.get(str(r["trace_id"]), [])) for r in rows]
             except sqlite3.Error as exc:
                 raise StorageError(f"Failed to query traces: {exc}") from exc
 
@@ -930,43 +958,29 @@ class SQLiteStorage(BaseStorage):
     ) -> Dict[str, Dict[str, Any]]:
         """Compute chronological duplicate occurrence metadata for `request_hashes` via indexed SQL."""
         non_empty = sorted({str(h) for h in request_hashes if h})
-        include_unhashed = any(not h for h in request_hashes)
         groups: Dict[str, List[Tuple[str, Optional[str]]]] = defaultdict(list)
+
+        if not non_empty:
+            return {}
 
         with self._lock:
             try:
-                if non_empty:
-                    placeholders = ", ".join("?" for _ in non_empty)
-                    clauses = [f"request_hash IN ({placeholders})"]
-                    params: List[Any] = list(non_empty)
-                    if project is not None:
-                        clauses.append("project = ?")
-                        params.append(project)
-                    where = " AND ".join(clauses)
-                    rows = self._conn.execute(
-                        f"SELECT request_id, request_hash, timestamp FROM request_events "
-                        f"WHERE {where} ORDER BY timestamp ASC, request_id ASC",
-                        params,
-                    ).fetchall()
-                    for r in rows:
-                        groups[str(r["request_hash"])].append(
-                            (str(r["request_id"]), r["timestamp"])
-                        )
-
-                if include_unhashed:
-                    clauses_u = ["(request_hash IS NULL OR request_hash = '')"]
-                    params_u: List[Any] = []
-                    if project is not None:
-                        clauses_u.append("project = ?")
-                        params_u.append(project)
-                    where_u = " AND ".join(clauses_u)
-                    rows_u = self._conn.execute(
-                        f"SELECT request_id, timestamp FROM request_events "
-                        f"WHERE {where_u} ORDER BY timestamp ASC, request_id ASC",
-                        params_u,
-                    ).fetchall()
-                    for r in rows_u:
-                        groups["unhashed"].append((str(r["request_id"]), r["timestamp"]))
+                placeholders = ", ".join("?" for _ in non_empty)
+                clauses = [f"request_hash IN ({placeholders})"]
+                params: List[Any] = list(non_empty)
+                if project is not None:
+                    clauses.append("project = ?")
+                    params.append(project)
+                where = " AND ".join(clauses)
+                rows = self._conn.execute(
+                    f"SELECT request_id, request_hash, timestamp FROM request_events "
+                    f"WHERE {where} ORDER BY timestamp ASC, request_id ASC",
+                    params,
+                ).fetchall()
+                for r in rows:
+                    groups[str(r["request_hash"])].append(
+                        (str(r["request_id"]), r["timestamp"])
+                    )
             except sqlite3.Error as exc:
                 raise StorageError(f"Failed to compute request duplicate occurrences: {exc}") from exc
 

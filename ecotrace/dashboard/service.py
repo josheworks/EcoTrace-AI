@@ -152,11 +152,12 @@ class DashboardService:
         )
 
     def _index_fingerprints(self, events: List[RequestEvent]) -> Dict[str, List[RequestEvent]]:
-        """Group events by their deterministic request_hash, sorted chronologically."""
+        """Group events by their deterministic non-empty request_hash, sorted chronologically."""
         groups: Dict[str, List[RequestEvent]] = defaultdict(list)
         for e in events:
-            h = e.request_hash or "unhashed"
-            groups[h].append(e)
+            if not e.request_hash:
+                continue
+            groups[e.request_hash].append(e)
 
         # Sort each group chronologically (oldest first)
         for h in groups:
@@ -600,7 +601,7 @@ class DashboardService:
 
         all_events = self._get_all_events()
         fp_groups = self._index_fingerprints(all_events)
-        group = fp_groups.get(event.request_hash or "", [])
+        group = fp_groups.get(event.request_hash, []) if event.request_hash else []
 
         occurrence_idx = 1
         original_request_id = None
@@ -632,7 +633,7 @@ class DashboardService:
             },
             "fingerprint": {
                 "hash": event.request_hash,
-                "occurrences": len(group),
+                "occurrences": len(group) if group else 1,
                 "occurrence_number": occurrence_idx,
                 "first_seen": group[0].timestamp.isoformat() if group and group[0].timestamp else None,
                 "last_seen": group[-1].timestamp.isoformat() if group and group[-1].timestamp else None,
@@ -652,7 +653,11 @@ class DashboardService:
             "duplicate_status": {
                 "is_duplicate": occurrence_idx > 1,
                 "status_label": "Repeated Request" if occurrence_idx > 1 else "Unique Request",
-                "occurrence_text": f"Occurrence #{occurrence_idx} of {len(group)} with this fingerprint",
+                "occurrence_text": (
+                    f"Occurrence #{occurrence_idx} of {len(group)} with this fingerprint"
+                    if group
+                    else "Unhashed request (not grouped as duplicate)"
+                ),
             },
             "metadata": event.metadata or {},
         }

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>EcoTrace AI | LLM Observability & Efficiency</title>
+  <title>ADOMO Cloud | EcoTrace AI — LLM Observability & Efficiency</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -12,19 +12,27 @@
 
   <style>
     :root {
-      --bg-page: #f8fafc;
+      --navy-deep: #0f1633;
+      --navy: #161f42;
+      --navy-soft: #222d5c;
+      --lavender: #7c6ae6;
+      --lavender-bright: #9f8fef;
+      --lavender-hover: #6754d6;
+      --lavender-light: #f3f1fe;
+      --lavender-border: #d9d2fc;
+      --bg-page: #f7f6fc;
       --bg-card: #ffffff;
-      --bg-subtle: #f1f5f9;
-      --bg-sidebar: #ffffff;
-      --border: #e2e8f0;
-      --border-subtle: #f1f5f9;
-      --text-main: #0f172a;
-      --text-muted: #64748b;
-      --text-secondary: #334155;
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
-      --primary-light: #eff6ff;
-      --primary-border: #bfdbfe;
+      --bg-subtle: #efedf8;
+      --bg-sidebar: #141c3a;
+      --border: #e2dff0;
+      --border-subtle: #efedf8;
+      --text-main: #141c3a;
+      --text-muted: #646a87;
+      --text-secondary: #343c5e;
+      --primary: #7c6ae6;
+      --primary-hover: #6754d6;
+      --primary-light: #f3f1fe;
+      --primary-border: #d9d2fc;
       --emerald: #059669;
       --emerald-light: #ecfdf5;
       --emerald-border: #a7f3d0;
@@ -34,12 +42,13 @@
       --rose: #e11d48;
       --rose-light: #fff1f2;
       --rose-border: #fecdd3;
+      --font-display: "Moldie", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --radius: 8px;
-      --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-      --shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
-      --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+      --radius: 10px;
+      --shadow-sm: 0 1px 2px 0 rgb(20 28 58 / 0.05);
+      --shadow: 0 2px 6px -1px rgb(20 28 58 / 0.08), 0 1px 3px -1px rgb(20 28 58 / 0.06);
+      --shadow-lg: 0 14px 24px -6px rgb(20 28 58 / 0.16), 0 4px 8px -4px rgb(20 28 58 / 0.08);
     }
 
     * {
@@ -69,24 +78,27 @@
 
     /* Sidebar */
     aside {
-      width: 250px;
+      width: 258px;
       background: var(--bg-sidebar);
-      border-right: 1px solid var(--border);
+      border-right: 1px solid rgba(255, 255, 255, 0.08);
       display: flex;
       flex-direction: column;
       flex-shrink: 0;
-      z-index: 20;
+      z-index: 30;
+      color: #e9e7fb;
+      transition: transform 0.22s ease;
     }
 
     .brand {
       padding: 20px 20px 16px 20px;
-      border-bottom: 1px solid var(--border);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
     }
 
     .brand-title {
+      font-family: var(--font-display);
       font-size: 16px;
       font-weight: 700;
-      color: var(--text-main);
+      color: #ffffff;
       display: flex;
       align-items: center;
       gap: 8px;
@@ -96,14 +108,14 @@
     .brand-icon {
       width: 22px;
       height: 22px;
-      color: var(--primary);
+      color: var(--lavender-bright);
     }
 
     .brand-subtitle {
       font-size: 11px;
       font-weight: 500;
-      color: var(--text-muted);
-      margin-top: 2px;
+      color: #b7b3d6;
+      margin-top: 3px;
       letter-spacing: 0.02em;
     }
 
@@ -123,8 +135,8 @@
       align-items: center;
       gap: 10px;
       padding: 9px 12px;
-      border-radius: 6px;
-      color: var(--text-secondary);
+      border-radius: 7px;
+      color: #c8c4e3;
       text-decoration: none;
       font-size: 13px;
       font-weight: 500;
@@ -135,33 +147,35 @@
     .nav-link svg {
       width: 17px;
       height: 17px;
-      color: var(--text-muted);
+      color: #9e99c6;
       transition: color 0.15s ease;
+      flex-shrink: 0;
     }
 
     .nav-link:hover {
-      background-color: var(--bg-subtle);
-      color: var(--text-main);
+      background-color: rgba(159, 143, 239, 0.14);
+      color: #ffffff;
     }
 
     .nav-link:hover svg {
-      color: var(--text-main);
+      color: var(--lavender-bright);
     }
 
     .nav-link.active {
-      background-color: var(--primary-light);
-      color: var(--primary);
+      background-color: var(--lavender);
+      color: #ffffff;
       font-weight: 600;
+      box-shadow: 0 2px 8px rgba(124, 106, 230, 0.35);
     }
 
     .nav-link.active svg {
-      color: var(--primary);
+      color: #ffffff;
     }
 
     .sidebar-footer {
       padding: 16px;
-      border-top: 1px solid var(--border);
-      background: var(--bg-subtle);
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      background: var(--navy-deep);
       font-size: 12px;
     }
 
@@ -169,7 +183,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      color: var(--text-secondary);
+      color: #e9e7fb;
       font-weight: 500;
       margin-bottom: 4px;
     }
@@ -179,12 +193,12 @@
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: var(--emerald);
+      background: #34d399;
       margin-right: 6px;
     }
 
     .db-path-text {
-      color: var(--text-muted);
+      color: #9e99c6;
       font-family: var(--font-mono);
       font-size: 11px;
       white-space: nowrap;
@@ -199,6 +213,7 @@
       flex-direction: column;
       overflow: hidden;
       background: var(--bg-page);
+      min-width: 0;
     }
 
     header {
@@ -208,14 +223,23 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 14px;
       flex-shrink: 0;
     }
 
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
     .header-left h1 {
-      font-size: 18px;
+      font-family: var(--font-display);
+      font-size: 19px;
       font-weight: 700;
-      color: var(--text-main);
-      letter-spacing: -0.01em;
+      color: var(--navy);
+      letter-spacing: -0.015em;
     }
 
     .header-left p {
@@ -228,6 +252,8 @@
       display: flex;
       align-items: center;
       gap: 10px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
     }
 
     .content-area {
@@ -362,9 +388,10 @@
     }
 
     .kpi-value {
+      font-family: var(--font-display);
       font-size: 22px;
       font-weight: 700;
-      color: var(--text-main);
+      color: var(--navy);
       letter-spacing: -0.02em;
     }
 
@@ -681,20 +708,170 @@
     /* Utility */
     .hidden { display: none !important; }
     .flex-center { display: flex; align-items: center; justify-content: center; }
+
+    .mobile-menu-btn {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--navy);
+      cursor: pointer;
+    }
+
+    .sidebar-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 22, 51, 0.45);
+      z-index: 25;
+      backdrop-filter: blur(1px);
+    }
+
+    .sidebar-overlay.open {
+      display: block;
+    }
+
+    .metrics-grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+    }
+
+    .latency-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    .loading-bar {
+      height: 3px;
+      width: 100%;
+      background: var(--lavender-light);
+      overflow: hidden;
+      position: relative;
+    }
+
+    .loading-bar::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      width: 35%;
+      background: linear-gradient(90deg, var(--lavender), var(--navy));
+      animation: adomoSlide 1.1s infinite ease-in-out;
+    }
+
+    @keyframes adomoSlide {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(320%); }
+    }
+
+    .custom-date-bar {
+      background: var(--lavender-light);
+      border-bottom: 1px solid var(--lavender-border);
+      padding: 10px 28px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--navy);
+    }
+
+    /* Responsive Breakpoints (Tablet & Mobile) */
+    @media (max-width: 1100px) {
+      .charts-grid-2 {
+        grid-template-columns: 1fr;
+      }
+      .metrics-grid-4 {
+        grid-template-columns: repeat(2, 1fr);
+      }
+      .mobile-menu-btn {
+        display: inline-flex;
+      }
+      aside {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        transform: translateX(-100%);
+      }
+      aside.sidebar-open {
+        transform: translateX(0);
+      }
+    }
+
+    @media (max-width: 768px) {
+      #app {
+        height: auto;
+        min-height: 100vh;
+        overflow: visible;
+      }
+      main {
+        overflow: visible;
+      }
+      header {
+        padding: 12px 16px;
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .header-controls {
+        justify-content: flex-start;
+      }
+      .content-area {
+        padding: 16px;
+        overflow: visible;
+      }
+      .custom-date-bar {
+        padding: 10px 16px;
+      }
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(140px, 1fr));
+        gap: 10px;
+      }
+      .latency-grid-3 {
+        grid-template-columns: repeat(2, 1fr);
+      }
+      .toolbar {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .toolbar-left, .toolbar-right {
+        width: 100%;
+      }
+      .toolbar .input, .toolbar .select {
+        width: 100% !important;
+      }
+    }
+
+    @media (max-width: 480px) {
+      .kpi-grid,
+      .metrics-grid-4,
+      .latency-grid-3 {
+        grid-template-columns: 1fr;
+      }
+      .header-controls .select,
+      .header-controls .btn {
+        font-size: 12px;
+      }
+    }
   </style>
 </head>
 <body>
   <div id="app">
+    <div id="sidebarOverlay" class="sidebar-overlay" onclick="closeMobileSidebar()"></div>
     <!-- Sidebar -->
-    <aside>
+    <aside id="appSidebar">
       <div class="brand">
         <div class="brand-title">
           <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
           </svg>
-          EcoTrace AI
+          <span>ADOMO Cloud</span>
         </div>
-        <div class="brand-subtitle">LLM Observability & Efficiency</div>
+        <div class="brand-subtitle">EcoTrace AI · LLM Observability & Efficiency</div>
       </div>
 
       <ul class="nav-list">
@@ -797,8 +974,8 @@
         </div>
         <div class="db-path-text" id="footerDbPath">ecotrace.db</div>
         <div style="margin-top: 8px; display: flex; gap: 4px;">
-          <input id="sidebarApiKeyInput" type="password" placeholder="et_live_... Cloud Key" style="width: 100%; font-size: 11px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 4px;" />
-          <button class="btn btn-sm" style="padding: 3px 7px; font-size: 11px;" onclick="saveCloudApiKey()">Use</button>
+          <input id="sidebarApiKeyInput" type="password" placeholder="et_live_... Cloud Key" style="width: 100%; font-size: 11px; padding: 5px 7px; border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #ffffff; border-radius: 4px;" />
+          <button class="btn btn-sm btn-primary" style="padding: 4px 8px; font-size: 11px;" onclick="saveCloudApiKey()">Use</button>
         </div>
       </div>
     </aside>
@@ -807,18 +984,25 @@
     <main>
       <header>
         <div class="header-left">
-          <h1 id="pageTitle">Overview</h1>
-          <p id="pageDescription">High-level telemetry, token consumption, and workload efficiency.</p>
+          <button id="mobileMenuBtn" class="mobile-menu-btn" onclick="toggleMobileSidebar()" aria-label="Toggle navigation menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+          </button>
+          <div>
+            <h1 id="pageTitle">Overview</h1>
+            <p id="pageDescription">High-level telemetry, token consumption, and workload efficiency.</p>
+          </div>
         </div>
         <div class="header-controls">
           <select id="projectFilterSelect" class="select" onchange="handleProjectChange()" title="Filter dashboard by EcoTrace project">
             <option value="all" selected>All Projects</option>
           </select>
           <select id="timeRangeSelect" class="select" onchange="handleTimeRangeChange()">
+            <option value="1h">Last 1 Hour</option>
             <option value="24h">Last 24 Hours</option>
             <option value="7d">Last 7 Days</option>
             <option value="30d">Last 30 Days</option>
             <option value="all" selected>All Time</option>
+            <option value="custom">Custom Range</option>
           </select>
           <span id="liveStatusIndicator" class="kpi-badge badge-green" title="Automatic polling status">Live: 5s</span>
           <span id="lastUpdatedText" style="font-size: 12px; color: var(--text-muted); white-space: nowrap;">Last updated: -</span>
@@ -835,6 +1019,13 @@
           </button>
         </div>
       </header>
+      <div id="customDateRangeBar" class="custom-date-bar hidden">
+        <span style="font-weight: 600;">Custom Date Range (UTC/Local):</span>
+        <label>From <input id="customStartInput" class="input" type="datetime-local" style="padding: 4px 8px; font-size: 12px;" /></label>
+        <label>To <input id="customEndInput" class="input" type="datetime-local" style="padding: 4px 8px; font-size: 12px;" /></label>
+        <button class="btn btn-sm btn-primary" onclick="applyCustomDateRange()">Apply Range</button>
+      </div>
+      <div id="globalLoadingBar" class="loading-bar hidden"></div>
 
       <div class="content-area">
 
@@ -844,13 +1035,16 @@
               <div id="cloudAuthErrorTitle" style="font-weight: 700; margin-bottom: 2px;">Authentication Required</div>
               <div id="cloudAuthErrorMessage" style="font-size: 13px;"></div>
             </div>
-            <button class="btn btn-sm" onclick="clearCloudAuthError()">Dismiss</button>
+            <div style="display: flex; gap: 8px; align-items: center;">
+              <button id="cloudRetryBtn" class="btn btn-sm btn-primary" onclick="retryCurrentPage()">Retry</button>
+              <button class="btn btn-sm" onclick="clearCloudAuthError()">Dismiss</button>
+            </div>
           </div>
         </div>
 
         <!-- ==================== 1. OVERVIEW PAGE ==================== -->
         <section id="view-overview">
-          <div id="cloudEmptyBanner" class="card hidden" style="margin-bottom: 16px; border-color: var(--accent-blue-border, #bfdbfe); background: #eff6ff;">
+          <div id="cloudEmptyBanner" class="card hidden" style="margin-bottom: 16px; border-color: var(--lavender-border); background: var(--lavender-light);">
             <div class="card-body">
               <div style="font-weight: 600; margin-bottom: 4px;">No Cloud Events Recorded Yet for This Project</div>
               <p style="font-size: 13px; color: var(--text-secondary); margin-bottom: 8px;">
@@ -913,7 +1107,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
                 <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg>
               </div>
               <div class="kpi-value" id="kpiEstimatedCost">$0.0000</div>
-              <div class="kpi-subtext">Per model pricing rates</div>
+              <div class="kpi-subtext" id="kpiCostSubtext">Per model pricing rates</div>
             </div>
 
             <div class="kpi-card">
@@ -976,7 +1170,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
                 </div>
               </div>
               <div class="card-body">
-                <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px;">
+                <div class="latency-grid-3" style="margin-bottom: 16px;">
                   <div style="background: var(--bg-subtle); padding: 10px; border-radius: 6px; text-align: center;">
                     <div style="font-size: 11px; color: var(--text-muted);">P50 Latency</div>
                     <div style="font-size: 16px; font-weight: 700;" id="overviewLatP50">0 ms</div>
@@ -990,7 +1184,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
                     <div style="font-size: 16px; font-weight: 700;" id="overviewLatP99">0 ms</div>
                   </div>
                 </div>
-                <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;">
+                <div class="latency-grid-3">
                   <div style="background: var(--bg-subtle); padding: 10px; border-radius: 6px; text-align: center;">
                     <div style="font-size: 11px; color: var(--text-muted);">Min Latency</div>
                     <div style="font-size: 15px; font-weight: 600;" id="overviewLatMin">0 ms</div>
@@ -1062,7 +1256,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               </div>
               <span class="badge-gray kpi-badge">Deterministic Formulas</span>
             </div>
-            <div class="card-body" style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px;">
+            <div class="card-body metrics-grid-4">
               <div style="background: var(--bg-subtle); padding: 14px; border-radius: 6px;">
                 <div style="font-size: 11px; font-weight: 600; color: var(--text-muted); text-transform: uppercase;">Energy (Watt-Hours)</div>
                 <div style="font-size: 18px; font-weight: 700; margin-top: 4px;" id="ecoEnergyWh">0.0000 Wh</div>
@@ -1159,7 +1353,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
         <!-- ==================== 3. FINGERPRINTS PAGE ==================== -->
         <section id="view-fingerprints" class="hidden">
-          <div class="kpi-grid" style="grid-template-columns: repeat(4, 1fr); margin-bottom: 18px;">
+          <div class="kpi-grid metrics-grid-4" style="margin-bottom: 18px;">
             <div class="kpi-card">
               <div class="kpi-label">Unique Fingerprints</div>
               <div class="kpi-value" id="fpTotalUnique">0</div>
@@ -1371,7 +1565,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               <div class="card-title">Workload Efficiency Metrics</div>
               <span class="badge-blue kpi-badge">EcoTrace EfficiencyAnalyzer</span>
             </div>
-            <div class="card-body" style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px;">
+            <div class="card-body metrics-grid-4">
               <div style="background: var(--bg-subtle); padding: 14px; border-radius: 6px;">
                 <div style="font-size: 11px; font-weight: 600; color: var(--text-muted); text-transform: uppercase;">Efficiency Score</div>
                 <div style="font-size: 20px; font-weight: 700; margin-top: 4px;" id="analyticsEffScore">1.0000</div>
@@ -1895,16 +2089,15 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     const RUNTIME_CONFIG = /*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "self_hosted", "require_dashboard_auth": false};
     const LOCAL_ONLY_PAGES = new Set([
       'traces',
-      'providers',
       'intelligence',
       'requests',
-      'fingerprints',
-      'models',
       'recommendations'
     ]);
     const state = {
       currentPage: 'overview',
       timeRange: 'all',
+      customStartTime: '',
+      customEndTime: '',
       project: 'all',
       reqPage: 0,
       reqLimit: 50,
@@ -1924,6 +2117,49 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       lastLiveSignature: null,
       charts: {}
     };
+
+    function toggleMobileSidebar() {
+      const aside = document.getElementById('appSidebar');
+      const ov = document.getElementById('sidebarOverlay');
+      if (!aside) return;
+      const opening = !aside.classList.contains('sidebar-open');
+      aside.classList.toggle('sidebar-open', opening);
+      if (ov) ov.classList.toggle('open', opening);
+    }
+
+    function closeMobileSidebar() {
+      const aside = document.getElementById('appSidebar');
+      const ov = document.getElementById('sidebarOverlay');
+      if (aside) aside.classList.remove('sidebar-open');
+      if (ov) ov.classList.remove('open');
+    }
+
+    function setGlobalLoading(active) {
+      const bar = document.getElementById('globalLoadingBar');
+      if (bar) bar.classList.toggle('hidden', !active);
+    }
+
+    function buildCloudTimeQueryParams(params) {
+      const target = params instanceof URLSearchParams ? params : new URLSearchParams();
+      target.set('time_range', state.timeRange || 'all');
+      if (state.timeRange === 'custom') {
+        if (state.customStartTime) target.set('start_time', new Date(state.customStartTime).toISOString());
+        if (state.customEndTime) target.set('end_time', new Date(state.customEndTime).toISOString());
+      }
+      return target;
+    }
+
+    function buildCloudQueryUrl(basePath, extraParams = null) {
+      const params = buildCloudTimeQueryParams(extraParams);
+      appendCloudProjectParam(params);
+      const qs = params.toString();
+      return qs ? `${basePath}?${qs}` : basePath;
+    }
+
+    function retryCurrentPage() {
+      clearCloudAuthError();
+      refreshCurrentPage(true);
+    }
 
     function formatCost(val, decimals = 4) {
       if (val === null || val === undefined || Number.isNaN(Number(val))) {
@@ -1982,7 +2218,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       const chartKeys = [
         'overviewActivity', 'overviewToken', 'overviewCost',
         'analyticsVolume', 'analyticsCost', 'analyticsTokens',
-        'analyticsLatency', 'analyticsProvider', 'analyticsModelShare'
+        'analyticsLatency', 'analyticsProvider', 'analyticsModelShare',
+        'modelsBar', 'modelsLatBar'
       ];
       chartKeys.forEach(destroyChart);
       state.lastLiveSignature = null;
@@ -2036,6 +2273,12 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
       const ovModelsTbody = document.querySelector('#overviewModelsTable tbody');
       if (ovModelsTbody) ovModelsTbody.innerHTML = '<tr><td colspan="9" class="empty-state">Authenticate with an active Cloud API Key to view telemetry.</td></tr>';
+      const modCompBody = document.getElementById('modelsComparisonTableBody');
+      if (modCompBody) modCompBody.innerHTML = '<tr><td colspan="12" class="empty-state">Authenticate with an active Cloud API Key to view model comparison.</td></tr>';
+      const provBody = document.getElementById('providersTableBody');
+      if (provBody) provBody.innerHTML = '<tr><td colspan="8" class="empty-state">Authenticate with an active Cloud API Key to view provider analytics.</td></tr>';
+      const fpBody = document.getElementById('fingerprintsTableBody');
+      if (fpBody) fpBody.innerHTML = '<tr><td colspan="11" class="empty-state">Authenticate with an active Cloud API Key to view repeated prompt fingerprints.</td></tr>';
       const projSelect = document.getElementById('projectFilterSelect');
       if (projSelect) projSelect.innerHTML = '<option value="all">Authenticated Project</option>';
       const projBox = document.getElementById('cloudProjectsContainer');
@@ -2189,6 +2432,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         pageId = 'overview';
       }
       state.currentPage = pageId;
+      closeMobileSidebar();
 
       document.querySelectorAll('.nav-link').forEach(link => {
         link.classList.toggle('active', link.getAttribute('data-page') === pageId);
@@ -2242,6 +2486,40 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     function handleTimeRangeChange() {
       state.timeRange = document.getElementById('timeRangeSelect').value;
+      const customBar = document.getElementById('customDateRangeBar');
+      if (customBar) {
+        customBar.classList.toggle('hidden', state.timeRange !== 'custom');
+      }
+      if (state.timeRange === 'custom') {
+        const startInp = document.getElementById('customStartInput');
+        const endInp = document.getElementById('customEndInput');
+        if (startInp && endInp && !startInp.value && !endInp.value) {
+          const now = new Date();
+          const dayAgo = new Date(now.getTime() - 24 * 3600 * 1000);
+          startInp.value = dayAgo.toISOString().slice(0, 16);
+          endInp.value = now.toISOString().slice(0, 16);
+        }
+        state.customStartTime = startInp ? startInp.value : '';
+        state.customEndTime = endInp ? endInp.value : '';
+      }
+      state.reqPage = 0;
+      state.tracePage = 0;
+      state.cloudEventPage = 0;
+      refreshCurrentPage(true);
+    }
+
+    function applyCustomDateRange() {
+      const startInp = document.getElementById('customStartInput');
+      const endInp = document.getElementById('customEndInput');
+      const sVal = startInp ? startInp.value : '';
+      const eVal = endInp ? endInp.value : '';
+      if (sVal && eVal && new Date(eVal) < new Date(sVal)) {
+        showCloudAuthError('Invalid Date Range', 'End time must be on or after start time.');
+        return;
+      }
+      clearCloudAuthError();
+      state.customStartTime = sVal;
+      state.customEndTime = eVal;
       state.reqPage = 0;
       state.tracePage = 0;
       state.cloudEventPage = 0;
@@ -2252,6 +2530,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       if (state.isRefreshing) return;
       if (isCloudOrSaasMode() && state.cloudAuthErrorActive) return;
       state.isRefreshing = true;
+      setGlobalLoading(true);
       try {
         await fetchProjectsList();
         await loadPageData(state.currentPage);
@@ -2267,7 +2546,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
           try {
             if (isCloudOrSaasMode()) {
               if (state.cloudApiKey) {
-                const stRes = await fetch(appendCloudProjectParam(`/api/v1/overview?time_range=${state.timeRange}`), { headers: cloudHeaders() });
+                const stRes = await fetch(buildCloudQueryUrl('/api/v1/overview'), { headers: cloudHeaders() });
                 if (stRes.status === 401 || stRes.status === 403) {
                   await handleCloudApiFailure(stRes, 'refresh overview telemetry');
                 } else if (stRes.ok) {
@@ -2289,6 +2568,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         setLiveStatus('Retrying (5s)', 'badge-amber');
       } finally {
         state.isRefreshing = false;
+        setGlobalLoading(false);
       }
     }
 
@@ -2307,7 +2587,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             setLiveStatus('Auth required', 'badge-amber');
             return;
           }
-          const res = await fetch(appendCloudProjectParam(`/api/v1/overview?time_range=${state.timeRange}`), { headers: cloudHeaders() });
+          const res = await fetch(appendCloudProjectParam(`/api/v1/overview?${buildCloudTimeQueryParams().toString()}`), { headers: cloudHeaders() });
           if (res.status === 401 || res.status === 403) {
             await handleCloudApiFailure(res, 'poll Cloud telemetry');
             return;
@@ -2399,6 +2679,16 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     // ==================== 1. OVERVIEW ====================
+    function formatLatencyCell(val, meaningful = true, minSamples = null, observedSamples = 0) {
+      if (observedSamples === 0 || (val === null && meaningful)) {
+        return 'Unavailable';
+      }
+      if (!meaningful) {
+        return minSamples ? `Need >=${minSamples} (${observedSamples})` : 'Insufficient';
+      }
+      return val !== null && val !== undefined ? `${val} ms` : 'Unavailable';
+    }
+
     async function fetchOverview() {
       try {
         if (isCloudOrSaasMode()) {
@@ -2412,7 +2702,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             setLiveStatus('Auth required', 'badge-amber');
             return;
           }
-          const res = await fetch(appendCloudProjectParam(`/api/v1/overview?time_range=${state.timeRange}`), { headers: cloudHeaders() });
+          const res = await fetch(appendCloudProjectParam(`/api/v1/overview?${buildCloudTimeQueryParams().toString()}`), { headers: cloudHeaders() });
           if (!res.ok) {
             if (emptyBanner) emptyBanner.classList.add('hidden');
             await handleCloudApiFailure(res, 'load overview telemetry');
@@ -2421,48 +2711,89 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
           clearCloudAuthError();
           const c = await res.json();
           const obs = c.observed || {};
+          const lat = c.latency_distribution || {};
           const dup = c.duplicates || {};
           const est = c.estimated || {};
           const ver = c.verified || {};
+          const totalReq = obs.total_requests ?? 0;
           if (emptyBanner) {
-            emptyBanner.classList.toggle('hidden', (obs.total_requests ?? 0) > 0);
+            emptyBanner.classList.toggle('hidden', totalReq > 0);
           }
-          document.getElementById('footerEventCount').textContent = `${obs.total_requests ?? 0} cloud events`;
-          document.getElementById('kpiTotalRequests').textContent = (obs.total_requests ?? 0).toLocaleString();
+          document.getElementById('footerEventCount').textContent = `${totalReq} cloud events`;
+          document.getElementById('kpiTotalRequests').textContent = totalReq.toLocaleString();
           document.getElementById('kpiTotalTokens').textContent = obs.total_tokens !== null && obs.total_tokens !== undefined ? obs.total_tokens.toLocaleString() : 'Unavailable';
-          document.getElementById('kpiTokenSplit').textContent = `${obs.total_input_tokens ?? '-'} in / ${obs.total_output_tokens ?? '-'} out`;
-          document.getElementById('kpiInputTokens').textContent = obs.total_input_tokens !== null && obs.total_input_tokens !== undefined ? obs.total_input_tokens.toLocaleString() : '-';
-          document.getElementById('kpiOutputTokens').textContent = obs.total_output_tokens !== null && obs.total_output_tokens !== undefined ? obs.total_output_tokens.toLocaleString() : '-';
-          document.getElementById('kpiAvgLatency').textContent = obs.avg_latency_ms !== null && obs.avg_latency_ms !== undefined ? `${obs.avg_latency_ms} ms` : '-';
-          document.getElementById('kpiLatencyP50').textContent = `Error rate: ${obs.error_rate_pct ?? 0}%`;
-          const expCost = obs.reported_cost_usd ?? est.estimated_total_cost_usd;
+          document.getElementById('kpiTokenSplit').textContent = obs.total_tokens !== null && obs.total_tokens !== undefined
+            ? `${(obs.total_input_tokens ?? 0).toLocaleString()} in / ${(obs.total_output_tokens ?? 0).toLocaleString()} out`
+            : 'No token usage reported';
+          document.getElementById('kpiInputTokens').textContent = obs.total_input_tokens !== null && obs.total_input_tokens !== undefined ? obs.total_input_tokens.toLocaleString() : 'Unavailable';
+          document.getElementById('kpiOutputTokens').textContent = obs.total_output_tokens !== null && obs.total_output_tokens !== undefined ? obs.total_output_tokens.toLocaleString() : 'Unavailable';
+
+          const latSamples = lat.sample_count ?? obs.latency_sample_count ?? 0;
+          const avgLat = lat.avg_ms ?? obs.avg_latency_ms;
+          document.getElementById('kpiAvgLatency').textContent = avgLat !== null && avgLat !== undefined ? `${avgLat} ms` : 'Unavailable';
+          if (latSamples > 0) {
+            const p50Txt = lat.p50_ms !== null && lat.p50_ms !== undefined ? `${lat.p50_ms} ms` : '-';
+            const p95Txt = lat.p95_meaningful && lat.p95_ms !== null ? `${lat.p95_ms} ms` : `Need >=5 (${latSamples})`;
+            document.getElementById('kpiLatencyP50').textContent = `P50: ${p50Txt} | P95: ${p95Txt} | Err: ${obs.error_rate_pct ?? 0}%`;
+          } else {
+            document.getElementById('kpiLatencyP50').textContent = `No latency samples | Err: ${obs.error_rate_pct ?? 0}%`;
+          }
+
+          const expCost = est.estimated_total_cost_usd ?? obs.reported_cost_usd;
           document.getElementById('kpiEstimatedCost').textContent = expCost !== null && expCost !== undefined ? `$${Number(expCost).toFixed(4)}` : 'Unconfigured';
+          const costSub = document.getElementById('kpiCostSubtext');
+          if (costSub) {
+            if (est.cost_completeness === 'partial') {
+              costSub.textContent = `Partial (${est.costed_events}/${totalReq} events costed)`;
+            } else if (obs.reported_cost_usd !== null && obs.reported_cost_usd !== undefined) {
+              costSub.textContent = `Reported: $${Number(obs.reported_cost_usd).toFixed(4)}`;
+            } else if (expCost !== null && expCost !== undefined) {
+              costSub.textContent = 'Estimated via model pricing';
+            } else {
+              costSub.textContent = 'Model pricing unconfigured';
+            }
+          }
+
           document.getElementById('kpiDuplicateRequests').textContent = (dup.duplicate_requests ?? 0).toLocaleString();
-          document.getElementById('kpiDuplicateRate').textContent = `${dup.duplicate_rate_pct ?? 0}% duplicate rate`;
+          document.getElementById('kpiDuplicateRate').textContent = `${dup.duplicate_rate_pct ?? 0}% duplicate rate (${dup.unique_prompt_hashes ?? 0} unique hashes)`;
           document.getElementById('kpiEcoScore').textContent = `${est.identified_optimization_opportunities ?? 0}`;
           const gradeBadge = document.getElementById('kpiEcoScoreGrade');
           gradeBadge.textContent = `Verified saved: ${ver.actual_tokens_saved ?? 0} tok`;
           gradeBadge.className = 'kpi-badge badge-blue';
-          document.getElementById('overviewLatP50').textContent = '-';
-          document.getElementById('overviewLatP95').textContent = '-';
-          document.getElementById('overviewLatP99').textContent = '-';
-          document.getElementById('overviewLatMin').textContent = '-';
-          document.getElementById('overviewLatAvg').textContent = obs.avg_latency_ms !== null && obs.avg_latency_ms !== undefined ? `${obs.avg_latency_ms} ms` : '-';
-          document.getElementById('overviewLatMax').textContent = '-';
+
+          document.getElementById('overviewLatP50').textContent = formatLatencyCell(lat.p50_ms, latSamples > 0, null, latSamples);
+          document.getElementById('overviewLatP95').textContent = formatLatencyCell(lat.p95_ms, Boolean(lat.p95_meaningful), lat.p95_min_samples || 5, latSamples);
+          document.getElementById('overviewLatP99').textContent = formatLatencyCell(lat.p99_ms, Boolean(lat.p99_meaningful), lat.p99_min_samples || 20, latSamples);
+          document.getElementById('overviewLatMin').textContent = formatLatencyCell(lat.min_ms, latSamples > 0, null, latSamples);
+          document.getElementById('overviewLatAvg').textContent = formatLatencyCell(avgLat, latSamples > 0, null, latSamples);
+          document.getElementById('overviewLatMax').textContent = formatLatencyCell(lat.max_ms, latSamples > 0, null, latSamples);
+
           document.getElementById('ecoEnergyWh').textContent = 'Optional';
           document.getElementById('ecoCarbonG').textContent = 'Optional';
-          document.getElementById('ecoWastedTokens').textContent = (dup.repeated_token_consumption ?? 0).toLocaleString();
-          document.getElementById('ecoWastedCost').textContent = est.estimated_potential_savings_usd !== null && est.estimated_potential_savings_usd !== undefined ? `$${Number(est.estimated_potential_savings_usd).toFixed(4)}` : 'Unconfigured';
-          const daily = c.daily_trends || [];
+          document.getElementById('ecoWastedTokens').textContent = dup.repeated_token_consumption !== null && dup.repeated_token_consumption !== undefined
+            ? dup.repeated_token_consumption.toLocaleString()
+            : 'Unavailable';
+          document.getElementById('ecoWastedCost').textContent = est.estimated_potential_savings_usd !== null && est.estimated_potential_savings_usd !== undefined
+            ? `$${Number(est.estimated_potential_savings_usd).toFixed(4)}`
+            : 'Unconfigured';
+
+          const useHourly = (state.timeRange === '1h' || state.timeRange === '24h') && (c.hourly_trends || []).length > 0;
+          const series = useHourly ? c.hourly_trends : (c.daily_trends || []);
+          const labels = series.map(d => useHourly ? d.hour : d.date);
           const mapped = {
-            activity_chart: { labels: daily.map(d => d.date), requests: daily.map(d => d.requests) },
-            token_chart: { labels: daily.map(d => d.date), input_tokens: daily.map(d => d.input_tokens ?? d.total_tokens ?? 0), output_tokens: daily.map(d => d.output_tokens ?? 0) },
-            cost_chart: { labels: daily.map(d => d.date), cost: daily.map(d => d.reported_cost_usd) },
+            activity_chart: { labels, requests: series.map(d => d.requests) },
+            token_chart: { labels, input_tokens: series.map(d => d.input_tokens ?? 0), output_tokens: series.map(d => d.output_tokens ?? 0) },
+            cost_chart: { labels, cost: series.map(d => d.estimated_cost_usd ?? d.reported_cost_usd) },
             models_summary: (c.model_usage || []).map(m => ({
-              model: m.model, provider: m.provider, requests: m.requests,
-              input_tokens: m.input_tokens, output_tokens: m.output_tokens,
-              tokens: m.total_tokens, cost: m.reported_cost_usd ?? m.estimated_cost_usd,
-              avg_latency: m.avg_latency_ms ?? '-', duplicates: 0
+              model: m.model,
+              provider: m.provider,
+              requests: m.requests,
+              input_tokens: m.input_tokens,
+              output_tokens: m.output_tokens,
+              tokens: m.total_tokens,
+              cost: m.estimated_cost_usd ?? m.reported_cost_usd,
+              avg_latency: m.avg_latency_ms,
+              duplicates: m.duplicate_requests ?? m.duplicate_count ?? 0
             })),
           };
           renderOverviewCharts(mapped);
@@ -2518,6 +2849,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
       } catch (err) {
         console.error('Failed to fetch overview data:', err);
+        showCloudAuthError('Overview Load Failed', 'Network or server error while loading overview telemetry. Click Retry to try again.');
       }
     }
 
@@ -2534,8 +2866,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
           datasets: [{
             label: 'Requests',
             data: data.activity_chart.requests,
-            borderColor: '#2563eb',
-            backgroundColor: 'rgba(37, 99, 235, 0.08)',
+            borderColor: '#7c6ae6',
+            backgroundColor: 'rgba(124, 106, 230, 0.12)',
             fill: true,
             tension: 0.25,
             borderWidth: 2,
@@ -2568,13 +2900,13 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             {
               label: 'Input Tokens',
               data: data.token_chart.input_tokens,
-              backgroundColor: '#3b82f6',
+              backgroundColor: '#7c6ae6',
               borderRadius: 3
             },
             {
               label: 'Output Tokens',
               data: data.token_chart.output_tokens,
-              backgroundColor: '#10b981',
+              backgroundColor: '#161f42',
               borderRadius: 3
             }
           ]
@@ -2713,12 +3045,12 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       }
 
       tbody.innerHTML = requests.map(r => `
-        <tr class="clickable-row" onclick="openRequestDetails('${r.request_id}')">
+        <tr class="clickable-row" onclick="openRequestDetails('${escapeHtml(r.request_id)}')">
           <td style="color: var(--text-muted); font-size: 12px;">${formatTimestamp(r.timestamp)}</td>
-          <td class="mono-cell" title="${r.request_id}">${r.request_id.slice(0, 8)}...</td>
+          <td class="mono-cell" title="${escapeHtml(r.request_id)}">${escapeHtml(r.request_id.slice(0, 8))}...</td>
           <td><span class="kpi-badge badge-gray">${escapeHtml(r.provider)}</span></td>
           <td style="font-weight: 500;">${escapeHtml(r.model)}</td>
-          <td class="mono-cell" title="${r.request_hash || ''}">${r.request_hash ? r.request_hash.slice(0, 8) + '...' : '-'}</td>
+          <td class="mono-cell" title="${escapeHtml(r.request_hash || '')}">${r.request_hash ? escapeHtml(r.request_hash.slice(0, 8)) + '...' : '-'}</td>
           <td>${r.input_tokens.toLocaleString()}</td>
           <td>${r.output_tokens.toLocaleString()}</td>
           <td style="font-weight: 600;">${r.total_tokens.toLocaleString()}</td>
@@ -2806,12 +3138,87 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     // ==================== 3. FINGERPRINTS ====================
     async function fetchFingerprints() {
-      if (isCloudOrSaasMode()) return;
       const search = document.getElementById('fpSearchInput').value;
       const provider = document.getElementById('fpProviderFilter').value;
       const model = document.getElementById('fpModelFilter').value;
       const sortBy = document.getElementById('fpSortBy').value;
       const sortOrder = document.getElementById('fpSortOrder').value;
+
+      if (isCloudOrSaasMode()) {
+        const tbody = document.getElementById('fingerprintsTableBody');
+        if (!state.cloudApiKey) {
+          showCloudAuthError('Cloud API Key Required', 'Enter an active et_live_... Cloud API key with dashboard scope to view repeated-request fingerprints.');
+          if (tbody) tbody.innerHTML = '<tr><td colspan="11" class="empty-state">Authenticate with a Cloud API Key to view repeated requests.</td></tr>';
+          return;
+        }
+        try {
+          const cRes = await fetch(appendCloudProjectParam(`/api/v1/analytics?${buildCloudTimeQueryParams().toString()}`), { headers: cloudHeaders() });
+          if (!cRes.ok) {
+            await handleCloudApiFailure(cRes, 'load repeated-request analytics');
+            return;
+          }
+          clearCloudAuthError();
+          const c = await cRes.json();
+          const dup = c.duplicates || {};
+          const est = c.estimated || {};
+          const groups = c.duplicate_groups || [];
+          const providers = Array.from(new Set(groups.map(g => g.provider).filter(Boolean))).sort();
+          const models = Array.from(new Set(groups.map(g => g.model).filter(Boolean))).sort();
+          populateFilterDropdown('fpProviderFilter', providers, provider);
+          populateFilterDropdown('fpModelFilter', models, model);
+
+          document.getElementById('fpTotalUnique').textContent = (dup.unique_prompt_hashes ?? 0).toLocaleString();
+          document.getElementById('fpRepeatedCount').textContent = (dup.repeated_fingerprints_count ?? groups.length).toLocaleString();
+          document.getElementById('fpTokenSavings').textContent = dup.repeated_token_consumption !== null && dup.repeated_token_consumption !== undefined
+            ? `${dup.repeated_token_consumption.toLocaleString()} tokens`
+            : 'Unavailable';
+          document.getElementById('fpCostSavings').textContent = formatCost(est.estimated_potential_savings_usd, 4);
+
+          let filtered = groups.filter(g => {
+            if (provider !== 'all' && String(g.provider || '').toLowerCase() !== provider.toLowerCase()) return false;
+            if (model !== 'all' && String(g.model || '').toLowerCase() !== model.toLowerCase()) return false;
+            if (search) {
+              const s = search.toLowerCase();
+              if (!(String(g.fingerprint_hash || '').toLowerCase().includes(s) || String(g.model || '').toLowerCase().includes(s) || String(g.provider || '').toLowerCase().includes(s))) {
+                return false;
+              }
+            }
+            return true;
+          });
+          const mult = sortOrder === 'asc' ? 1 : -1;
+          filtered.sort((a, b) => {
+            if (sortBy === 'tokens') return mult * ((a.total_tokens || 0) - (b.total_tokens || 0));
+            if (sortBy === 'cost' || sortBy === 'savings') return mult * ((a.potential_savings_cost_usd || 0) - (b.potential_savings_cost_usd || 0));
+            if (sortBy === 'last_seen') return mult * String(a.last_seen || '').localeCompare(String(b.last_seen || ''));
+            return mult * ((a.occurrences || 0) - (b.occurrences || 0));
+          });
+
+          if (!filtered.length) {
+            tbody.innerHTML = '<tr><td colspan="11" class="empty-state">No repeated prompt fingerprints detected in this time window.</td></tr>';
+            return;
+          }
+          tbody.innerHTML = filtered.map(g => `
+            <tr>
+              <td class="mono-cell" style="font-weight: 600;" title="${escapeHtml(g.fingerprint_hash)}">${escapeHtml((g.fingerprint_hash || '').slice(0, 14))}...</td>
+              <td><span class="kpi-badge badge-amber">${g.occurrences}</span></td>
+              <td>${g.duplicate_count}</td>
+              <td>${escapeHtml(g.model)}</td>
+              <td><span class="kpi-badge badge-gray">${escapeHtml(g.provider)}</span></td>
+              <td style="color: var(--text-muted); font-size: 12px;">Hash-only (privacy preserved)</td>
+              <td>${g.total_tokens !== null && g.total_tokens !== undefined ? g.total_tokens.toLocaleString() : 'Unavailable'}</td>
+              <td>-</td>
+              <td style="color: var(--emerald); font-weight: 600;">
+                ${g.repeated_tokens !== null && g.repeated_tokens !== undefined ? `${g.repeated_tokens.toLocaleString()} tok (${formatCost(g.potential_savings_cost_usd, 4)})` : formatCost(g.potential_savings_cost_usd, 4)}
+              </td>
+              <td style="color: var(--text-muted); font-size: 12px;">${formatTimestamp(g.first_seen)}</td>
+              <td style="color: var(--text-muted); font-size: 12px;">${formatTimestamp(g.last_seen)}</td>
+            </tr>
+          `).join('');
+        } catch (err) {
+          showCloudAuthError('Repeated Requests Load Failed', 'Network error while loading repeated-request analytics.');
+        }
+        return;
+      }
 
       const params = new URLSearchParams({
         sort_by: sortBy,
@@ -2842,8 +3249,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         }
 
         tbody.innerHTML = data.fingerprints.map(f => `
-          <tr class="clickable-row" onclick="filterRequestsByFingerprint('${f.fingerprint}')" title="Click to view all requests with this fingerprint">
-            <td class="mono-cell" style="font-weight: 600;">${f.fingerprint.slice(0, 12)}...</td>
+          <tr class="clickable-row" onclick="filterRequestsByFingerprint('${escapeHtml(f.fingerprint)}')" title="Click to view all requests with this fingerprint">
+            <td class="mono-cell" style="font-weight: 600;">${escapeHtml(f.fingerprint.slice(0, 12))}...</td>
             <td>
               <span class="kpi-badge ${f.occurrences > 1 ? 'badge-amber' : 'badge-gray'}">${f.occurrences}</span>
             </td>
@@ -2880,94 +3287,121 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     // ==================== 4. MODELS ====================
-    async function fetchModels() {
-      if (isCloudOrSaasMode()) return;
-      try {
-        const res = await fetch(appendProjectParam('/api/models'));
-        const data = await res.json();
-        const models = data.models || [];
+    function renderModelsBreakdown(models) {
+      const tbody = document.getElementById('modelsComparisonTableBody');
+      if (!models || models.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="12" class="empty-state">No model telemetry recorded yet. Send SDK or Proxy traffic to compare models.</td></tr>';
+        destroyChart('modelsBar');
+        destroyChart('modelsLatBar');
+        return;
+      }
 
-        // Render Table
-        const tbody = document.getElementById('modelsComparisonTableBody');
-        if (models.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="12" class="empty-state">No model telemetry recorded yet.</td></tr>';
+      tbody.innerHTML = models.map(m => {
+        const p50 = m.p50_latency_ms !== null && m.p50_latency_ms !== undefined ? `${m.p50_latency_ms} ms` : 'Unavailable';
+        const p95 = m.p95_meaningful === false
+          ? `Need >=5 (${m.latency_sample_count || 0})`
+          : (m.p95_latency_ms !== null && m.p95_latency_ms !== undefined ? `${m.p95_latency_ms} ms` : 'Unavailable');
+        const p99 = m.p99_meaningful === false
+          ? `Need >=20 (${m.latency_sample_count || 0})`
+          : (m.p99_latency_ms !== null && m.p99_latency_ms !== undefined ? `${m.p99_latency_ms} ms` : 'Unavailable');
+        const avgLat = m.avg_latency_ms !== null && m.avg_latency_ms !== undefined ? `${m.avg_latency_ms} ms` : 'Unavailable';
+        const dupCnt = m.duplicate_count ?? m.duplicate_requests ?? 0;
+        const dupRate = m.duplicate_rate_pct ?? 0;
+        return `
+        <tr>
+          <td style="font-weight: 600;">${escapeHtml(m.model)}</td>
+          <td><span class="kpi-badge badge-gray">${escapeHtml(m.provider)}</span></td>
+          <td>${(m.requests ?? 0).toLocaleString()}</td>
+          <td>${m.input_tokens !== null && m.input_tokens !== undefined ? m.input_tokens.toLocaleString() : 'Unavailable'}</td>
+          <td>${m.output_tokens !== null && m.output_tokens !== undefined ? m.output_tokens.toLocaleString() : 'Unavailable'}</td>
+          <td style="font-weight: 600;">${m.total_tokens !== null && m.total_tokens !== undefined ? m.total_tokens.toLocaleString() : 'Unavailable'}</td>
+          <td>${avgLat}</td>
+          <td>${p50}</td>
+          <td>${p95}</td>
+          <td>${p99}</td>
+          <td style="font-weight: 600;">${formatCost(m.estimated_cost_usd ?? m.reported_cost_usd, 4)}</td>
+          <td>
+            <span class="kpi-badge ${dupRate > 15 ? 'badge-amber' : 'badge-gray'}">${dupRate}% (${dupCnt})</span>
+          </td>
+        </tr>`;
+      }).join('');
+
+      if (typeof Chart !== 'undefined') {
+        destroyChart('modelsBar');
+        const ctx1 = document.getElementById('modelsBarChart').getContext('2d');
+        state.charts['modelsBar'] = new Chart(ctx1, {
+          type: 'bar',
+          data: {
+            labels: models.map(m => m.model),
+            datasets: [{
+              label: 'Requests',
+              data: models.map(m => m.requests),
+              backgroundColor: '#7c6ae6',
+              borderRadius: 4
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { display: false } },
+            scales: {
+              y: { beginAtZero: true, grid: { color: '#efedf8' } },
+              x: { grid: { display: false } }
+            }
+          }
+        });
+
+        destroyChart('modelsLatBar');
+        const ctx2 = document.getElementById('modelsLatencyBarChart').getContext('2d');
+        state.charts['modelsLatBar'] = new Chart(ctx2, {
+          type: 'bar',
+          data: {
+            labels: models.map(m => m.model),
+            datasets: [{
+              label: 'Avg Latency (ms)',
+              data: models.map(m => m.avg_latency_ms ?? null),
+              backgroundColor: '#161f42',
+              borderRadius: 4
+            }]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { display: false } },
+            scales: {
+              y: { beginAtZero: true, grid: { color: '#efedf8' }, ticks: { callback: v => `${v}ms` } },
+              x: { grid: { display: false } }
+            }
+          }
+        });
+      }
+    }
+
+    async function fetchModels() {
+      try {
+        if (isCloudOrSaasMode()) {
+          const tbody = document.getElementById('modelsComparisonTableBody');
+          if (!state.cloudApiKey) {
+            showCloudAuthError('Cloud API Key Required', 'Enter an active et_live_... Cloud API key with dashboard scope to view model comparison.');
+            if (tbody) tbody.innerHTML = '<tr><td colspan="12" class="empty-state">Authenticate with a Cloud API Key to view models.</td></tr>';
+            return;
+          }
+          const cRes = await fetch(appendCloudProjectParam(`/api/v1/analytics?${buildCloudTimeQueryParams().toString()}`), { headers: cloudHeaders() });
+          if (!cRes.ok) {
+            await handleCloudApiFailure(cRes, 'load model analytics');
+            return;
+          }
+          clearCloudAuthError();
+          const c = await cRes.json();
+          renderModelsBreakdown(c.model_usage || []);
           return;
         }
-
-        tbody.innerHTML = models.map(m => `
-          <tr>
-            <td style="font-weight: 600;">${escapeHtml(m.model)}</td>
-            <td><span class="kpi-badge badge-gray">${escapeHtml(m.provider)}</span></td>
-            <td>${m.requests.toLocaleString()}</td>
-            <td>${m.input_tokens.toLocaleString()}</td>
-            <td>${m.output_tokens.toLocaleString()}</td>
-            <td style="font-weight: 600;">${m.total_tokens.toLocaleString()}</td>
-            <td>${m.avg_latency_ms} ms</td>
-            <td>${m.p50_latency_ms} ms</td>
-            <td>${m.p95_latency_ms} ms</td>
-            <td>${m.p99_latency_ms} ms</td>
-            <td style="font-weight: 600;">${formatCost(m.estimated_cost_usd, 4)}</td>
-            <td>
-              <span class="kpi-badge ${m.duplicate_rate_pct > 15 ? 'badge-amber' : 'badge-gray'}">${m.duplicate_rate_pct}% (${m.duplicate_count})</span>
-            </td>
-          </tr>
-        `).join('');
-
-        // Render Charts
-        if (typeof Chart !== 'undefined') {
-          // Bar Chart: Requests
-          destroyChart('modelsBar');
-          const ctx1 = document.getElementById('modelsBarChart').getContext('2d');
-          state.charts['modelsBar'] = new Chart(ctx1, {
-            type: 'bar',
-            data: {
-              labels: models.map(m => m.model),
-              datasets: [{
-                label: 'Requests',
-                data: models.map(m => m.requests),
-                backgroundColor: '#3b82f6',
-                borderRadius: 4
-              }]
-            },
-            options: {
-              responsive: true,
-              maintainAspectRatio: false,
-              plugins: { legend: { display: false } },
-              scales: {
-                y: { beginAtZero: true, grid: { color: '#f1f5f9' } },
-                x: { grid: { display: false } }
-              }
-            }
-          });
-
-          // Bar Chart: Average Latency
-          destroyChart('modelsLatBar');
-          const ctx2 = document.getElementById('modelsLatencyBarChart').getContext('2d');
-          state.charts['modelsLatBar'] = new Chart(ctx2, {
-            type: 'bar',
-            data: {
-              labels: models.map(m => m.model),
-              datasets: [{
-                label: 'Avg Latency (ms)',
-                data: models.map(m => m.avg_latency_ms),
-                backgroundColor: '#f59e0b',
-                borderRadius: 4
-              }]
-            },
-            options: {
-              responsive: true,
-              maintainAspectRatio: false,
-              plugins: { legend: { display: false } },
-              scales: {
-                y: { beginAtZero: true, grid: { color: '#f1f5f9' }, ticks: { callback: v => `${v}ms` } },
-                x: { grid: { display: false } }
-              }
-            }
-          });
-        }
-
+        const res = await fetch(appendProjectParam('/api/models'));
+        const data = await res.json();
+        renderModelsBreakdown(data.models || []);
       } catch (err) {
         console.error('Failed to fetch models data:', err);
+        showCloudAuthError('Model Comparison Load Failed', 'Error fetching model comparison telemetry.');
       }
     }
 
@@ -2983,7 +3417,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             );
             return;
           }
-          const cRes = await fetch(appendCloudProjectParam(`/api/v1/analytics?time_range=${state.timeRange}`), { headers: cloudHeaders() });
+          const cRes = await fetch(appendCloudProjectParam(`/api/v1/analytics?${buildCloudTimeQueryParams().toString()}`), { headers: cloudHeaders() });
           if (!cRes.ok) {
             await handleCloudApiFailure(cRes, 'load Cloud analytics');
             return;
@@ -2995,22 +3429,23 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
           const totalReq = obs.total_requests || 0;
           const dupReq = dup.duplicate_requests || 0;
           const uniqRatio = totalReq > 0 ? Math.max(0, (totalReq - dupReq) / totalReq) : 1.0;
-          const daily = c.daily_trends || [];
+          const useHourly = (state.timeRange === '1h' || state.timeRange === '24h') && (c.hourly_trends || []).length > 0;
+          const series = useHourly ? c.hourly_trends : (c.daily_trends || []);
           data = {
             efficiency: {
               score: uniqRatio,
               unique_ratio: uniqRatio,
               duplicate_count: dupReq,
-              estimated_wasted_tokens: dup.repeated_token_consumption || 0
+              estimated_wasted_tokens: dup.repeated_token_consumption ?? 0
             },
             timeline: {
-              labels: daily.map(d => d.date),
-              unique_requests: daily.map(d => d.requests),
-              repeated_requests: daily.map(() => 0),
-              cost: daily.map(d => d.reported_cost_usd),
-              input_tokens: daily.map(d => d.input_tokens ?? d.total_tokens ?? 0),
-              output_tokens: daily.map(d => d.output_tokens ?? 0),
-              avg_latency: daily.map(d => d.avg_latency_ms ?? 0)
+              labels: series.map(d => useHourly ? d.hour : d.date),
+              unique_requests: series.map(d => d.unique_requests ?? Math.max(0, (d.requests || 0) - (d.repeated_requests || 0))),
+              repeated_requests: series.map(d => d.repeated_requests ?? 0),
+              cost: series.map(d => d.estimated_cost_usd ?? d.reported_cost_usd),
+              input_tokens: series.map(d => d.input_tokens ?? 0),
+              output_tokens: series.map(d => d.output_tokens ?? 0),
+              avg_latency: series.map(d => d.avg_latency_ms ?? null)
             },
             providers: {
               labels: (c.provider_usage || []).map(p => p.provider),
@@ -3046,13 +3481,13 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               {
                 label: 'Unique Requests',
                 data: data.timeline.unique_requests,
-                backgroundColor: '#3b82f6',
+                backgroundColor: '#7c6ae6',
                 borderRadius: 2
               },
               {
                 label: 'Repeated Requests',
                 data: data.timeline.repeated_requests,
-                backgroundColor: '#f59e0b',
+                backgroundColor: '#d97706',
                 borderRadius: 2
               }
             ]
@@ -3106,14 +3541,14 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               {
                 label: 'Input Tokens',
                 data: data.timeline.input_tokens,
-                borderColor: '#3b82f6',
+                borderColor: '#7c6ae6',
                 borderWidth: 2,
                 tension: 0.2
               },
               {
                 label: 'Output Tokens',
                 data: data.timeline.output_tokens,
-                borderColor: '#10b981',
+                borderColor: '#161f42',
                 borderWidth: 2,
                 tension: 0.2
               }
@@ -3141,7 +3576,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               data: data.timeline.avg_latency,
               borderColor: '#d97706',
               borderWidth: 2,
-              tension: 0.2
+              tension: 0.2,
+              spanGaps: true
             }]
           },
           options: {
@@ -3164,7 +3600,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             labels: data.providers.labels,
             datasets: [{
               data: data.providers.requests,
-              backgroundColor: ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899']
+              backgroundColor: ['#7c6ae6', '#161f42', '#9f8fef', '#059669', '#d97706']
             }]
           },
           options: {
@@ -3184,7 +3620,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             datasets: [{
               label: 'Requests',
               data: data.models.requests,
-              backgroundColor: '#6366f1',
+              backgroundColor: '#7c6ae6',
               borderRadius: 3
             }]
           },
@@ -3400,11 +3836,96 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
     }
 
     async function fetchProviderAnalytics() {
-      if (isCloudOrSaasMode()) return;
       const tbody = document.getElementById('providersTableBody');
       const modelBody = document.getElementById('providerModelsTableBody');
       const bannerBody = document.getElementById('providerSufficiencyBody');
       if (!tbody) return;
+
+      if (isCloudOrSaasMode()) {
+        if (!state.cloudApiKey) {
+          showCloudAuthError('Cloud API Key Required', 'Enter an active et_live_... Cloud API key with dashboard scope to view provider analytics.');
+          tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Authenticate with a Cloud API Key to view provider analytics.</td></tr>';
+          if (modelBody) modelBody.innerHTML = '<tr><td colspan="7" class="empty-state">Authenticate with a Cloud API Key to view model breakdown.</td></tr>';
+          return;
+        }
+        try {
+          const cRes = await fetch(appendCloudProjectParam(`/api/v1/analytics?${buildCloudTimeQueryParams().toString()}`), { headers: cloudHeaders() });
+          if (!cRes.ok) {
+            await handleCloudApiFailure(cRes, 'load provider analytics');
+            return;
+          }
+          clearCloudAuthError();
+          const c = await cRes.json();
+          const obs = c.observed || {};
+          const lat = c.latency_distribution || {};
+          const totalReq = obs.total_requests || 0;
+          if (bannerBody) {
+            if (totalReq === 0) {
+              bannerBody.innerHTML = '<strong>No Cloud Provider Telemetry Yet (0 observations):</strong> Provider Analytics evaluates per-provider and per-model request volume, token coverage, error rates, and latency percentiles (P50 immediately, P95 at &ge;5 samples, P99 at &ge;20 samples). Send SDK or Proxy events to populate this view.';
+            } else {
+              const p95Txt = lat.p95_meaningful && lat.p95_ms !== null ? `${lat.p95_ms} ms` : `Need &ge;5 samples (${lat.sample_count || 0} observed)`;
+              const p99Txt = lat.p99_meaningful && lat.p99_ms !== null ? `${lat.p99_ms} ms` : `Need &ge;${lat.p99_min_samples || 20} samples (${lat.sample_count || 0} observed)`;
+              const covTxt = obs.usage_coverage_pct !== null && obs.usage_coverage_pct !== undefined ? `${obs.usage_coverage_pct}%` : 'n/a';
+              bannerBody.innerHTML = `
+                <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;">
+                  <span><strong>Observed Requests:</strong> ${totalReq}</span>
+                  <span><strong>Avg Latency:</strong> ${lat.avg_ms !== null && lat.avg_ms !== undefined ? lat.avg_ms + ' ms' : 'Unavailable'}</span>
+                  <span><strong>P50:</strong> ${lat.p50_ms !== null && lat.p50_ms !== undefined ? lat.p50_ms + ' ms' : 'Unavailable'}</span>
+                  <span><strong>P95:</strong> ${p95Txt}</span>
+                  <span><strong>P99:</strong> ${p99Txt}</span>
+                  <span><strong>Usage Coverage:</strong> ${covTxt}</span>
+                </div>
+                <div style="margin-top:6px;font-size:12px;color:var(--text-muted);">${escapeHtml(c.estimated?.note || 'Cost values combine reported and estimated model pricing.')}</div>`;
+            }
+          }
+          const provs = c.provider_usage || [];
+          tbody.innerHTML = provs.length ? provs.map(p => {
+            const cov = p.requests > 0 ? ((p.usage_available_events / p.requests) * 100).toFixed(1) + '%' : 'n/a';
+            const latSummary = p.avg_latency_ms !== null && p.avg_latency_ms !== undefined
+              ? `${p.avg_latency_ms} / ${p.p50_latency_ms ?? 'n/a'} / ${p.p95_latency_ms ?? 'n/a (<5)'} / ${p.p99_latency_ms ?? 'n/a (<20)'} ms`
+              : 'Unavailable';
+            const tokSummary = p.total_tokens !== null && p.total_tokens !== undefined
+              ? `${(p.input_tokens ?? 0).toLocaleString()} / ${(p.output_tokens ?? 0).toLocaleString()} / <strong>${p.total_tokens.toLocaleString()}</strong>`
+              : 'Unavailable';
+            const costVal = p.estimated_cost_usd ?? p.reported_cost_usd;
+            return `<tr>
+              <td><strong>${escapeHtml(p.provider)}</strong></td>
+              <td>${p.requests}</td>
+              <td>${p.requests}</td>
+              <td>${p.error_rate_pct !== null && p.error_rate_pct !== undefined ? p.error_rate_pct + '%' : '0%'}</td>
+              <td style="font-size:12px;">${latSummary}</td>
+              <td>${cov}</td>
+              <td style="font-size:12px;">${tokSummary}</td>
+              <td>${costVal !== null && costVal !== undefined ? '$' + Number(costVal).toFixed(5) : 'Unconfigured'}</td>
+            </tr>`;
+          }).join('') : '<tr><td colspan="8" class="empty-state">No provider telemetry recorded for the current filter.</td></tr>';
+
+          if (modelBody) {
+            const mods = c.model_usage || [];
+            modelBody.innerHTML = mods.length ? mods.map(m => {
+              const latSummary = m.avg_latency_ms !== null && m.avg_latency_ms !== undefined
+                ? `${m.avg_latency_ms} / ${m.p50_latency_ms ?? 'n/a'} / ${m.p95_latency_ms ?? 'n/a (<5)'} ms`
+                : 'Unavailable';
+              const tokSummary = m.total_tokens !== null && m.total_tokens !== undefined
+                ? `${(m.input_tokens ?? 0).toLocaleString()} / ${(m.output_tokens ?? 0).toLocaleString()} / <strong>${m.total_tokens.toLocaleString()}</strong>`
+                : 'Unavailable';
+              const costVal = m.estimated_cost_usd ?? m.reported_cost_usd;
+              return `<tr>
+                <td><strong>${escapeHtml(m.model)}</strong></td>
+                <td><span class="kpi-badge badge-gray">${escapeHtml(m.provider)}</span></td>
+                <td>${m.requests}</td>
+                <td>${m.error_rate_pct !== null && m.error_rate_pct !== undefined ? m.error_rate_pct + '%' : '0%'}</td>
+                <td style="font-size:12px;">${latSummary}</td>
+                <td style="font-size:12px;">${tokSummary}</td>
+                <td>${costVal !== null && costVal !== undefined ? '$' + Number(costVal).toFixed(5) : 'Unconfigured'}</td>
+              </tr>`;
+            }).join('') : '<tr><td colspan="7" class="empty-state">No model telemetry recorded for the current filter.</td></tr>';
+          }
+        } catch (err) {
+          showCloudAuthError('Provider Analytics Load Failed', 'Network error while loading Cloud provider analytics.');
+        }
+        return;
+      }
 
       const res = await fetch(appendProjectParam(`/api/providers?time_range=${state.timeRange}`));
       const data = await res.json();
@@ -3874,7 +4395,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function cloudHeaders() {
@@ -3897,7 +4419,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       const localActions = document.getElementById('localStorageActions');
       if (localActions) localActions.classList.toggle('hidden', restrictLocal);
       const overviewModelsBtn = document.getElementById('overviewModelsBtn');
-      if (overviewModelsBtn) overviewModelsBtn.classList.toggle('hidden', restrictLocal);
+      if (overviewModelsBtn) overviewModelsBtn.classList.toggle('hidden', restrictLocal && !isCloudKey);
       document.querySelectorAll('.nav-item').forEach(item => {
         const link = item.querySelector('.nav-link[data-page]');
         if (!link) return;
@@ -4054,11 +4576,10 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Enter a Cloud API Key in the sidebar to query tenant events.</td></tr>';
         return;
       }
-      const params = new URLSearchParams({
+      const params = buildCloudTimeQueryParams(new URLSearchParams({
         limit: String(state.cloudEventLimit),
         offset: String(state.cloudEventPage * state.cloudEventLimit),
-        time_range: state.timeRange,
-      });
+      }));
       const q = (document.getElementById('cloudEventSearch')?.value || '').trim();
       const src = document.getElementById('cloudEventSourceFilter')?.value || '';
       const st = document.getElementById('cloudEventStatusFilter')?.value || '';
@@ -4115,7 +4636,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         return;
       }
       const dtype = document.getElementById('cloudDetectionTypeFilter')?.value || '';
-      const params = new URLSearchParams({ time_range: state.timeRange });
+      const params = buildCloudTimeQueryParams(new URLSearchParams());
       if (dtype) params.set('detection_type', dtype);
       appendCloudProjectParam(params);
       const url = `/api/v1/detections?${params.toString()}`;

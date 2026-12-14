@@ -814,8 +814,10 @@ def create_proxy_router(
         if not is_stream:
             upstream_resp: Optional[httpx.Response] = None
             last_exc: Optional[Exception] = None
+            attempts = 0
             async with _create_async_client(timeout_s) as client:
                 for attempt in range(max_retries + 1):
+                    attempts += 1
                     try:
                         req = client.build_request(
                             "POST",
@@ -862,7 +864,7 @@ def create_proxy_router(
                     request_id=req_id,
                     environment=env,
                     tags=tags,
-                    metadata={"streaming": False, "upstream_url": target_url},
+                    metadata={"streaming": False, "upstream_url": target_url, "attempts": attempts},
                     capture_content=capture_req,
                 )
                 return JSONResponse(
@@ -894,7 +896,7 @@ def create_proxy_router(
                     request_id=req_id,
                     environment=env,
                     tags=tags,
-                    metadata={"streaming": False, "upstream_url": target_url},
+                    metadata={"streaming": False, "upstream_url": target_url, "attempts": attempts},
                     capture_content=capture_req,
                 )
                 return JSONResponse(
@@ -928,7 +930,7 @@ def create_proxy_router(
                 request_id=req_id,
                 environment=env,
                 tags=tags,
-                metadata={"streaming": False, "upstream_url": target_url},
+                metadata={"streaming": False, "upstream_url": target_url, "attempts": attempts},
                 capture_content=capture_req,
             )
             return Response(
@@ -942,7 +944,9 @@ def create_proxy_router(
         client = _create_async_client(timeout_s)
         upstream_stream: Optional[httpx.Response] = None
         last_exc = None
+        stream_attempts = 0
         for attempt in range(max_retries + 1):
+            stream_attempts += 1
             try:
                 req = client.build_request(
                     "POST",
@@ -992,7 +996,7 @@ def create_proxy_router(
                 request_id=req_id,
                 environment=env,
                 tags=tags,
-                metadata={"streaming": True, "upstream_url": target_url},
+                metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
                 capture_content=capture_req,
             )
             return JSONResponse(
@@ -1027,7 +1031,7 @@ def create_proxy_router(
                 request_id=req_id,
                 environment=env,
                 tags=tags,
-                metadata={"streaming": True, "upstream_url": target_url},
+                metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
                 capture_content=capture_req,
             )
             return JSONResponse(
@@ -1069,7 +1073,7 @@ def create_proxy_router(
                 request_id=req_id,
                 environment=env,
                 tags=tags,
-                metadata={"streaming": True, "upstream_url": target_url},
+                metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
                 capture_content=capture_req,
             )
             return Response(
@@ -1118,7 +1122,7 @@ def create_proxy_router(
                     request_id=req_id,
                     environment=env,
                     tags=tags,
-                    metadata={"streaming": True, "upstream_url": target_url},
+                    metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
                     capture_content=capture_req,
                 )
 

@@ -283,7 +283,7 @@ class TestPhase2MultiTenantAuthAndDatabase(unittest.TestCase):
         )
         try:
             self.assertTrue(pg_db.ping())
-            self.assertEqual(pg_db.get_applied_versions(), [100, 101, 102, 103])
+            self.assertEqual(pg_db.get_applied_versions(), [100, 101, 102, 103, 104])
             store = PlatformStore(db=pg_db)
             org = store.create_organization("PG Tenant")
             proj = store.create_project("PG Project", tenant_id=org.org_id)

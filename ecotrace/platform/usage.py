@@ -176,6 +176,13 @@ class PersistentUsageLedger:
                 "trace_id": event.trace_id,
             }
         )
+        attempts_val = 1
+        if isinstance(event.metadata, dict) and event.metadata.get("attempts") is not None:
+            try:
+                attempts_val = max(1, int(event.metadata["attempts"]))
+            except (TypeError, ValueError):
+                attempts_val = 1
+        retry_val = max(0, attempts_val - 1)
 
         cur = conn.cursor()
         cur.execute(
@@ -198,8 +205,8 @@ class PersistentUsageLedger:
                 now_iso,
                 started_iso,
                 1,
-                1,
-                0,
+                attempts_val,
+                retry_val,
                 0,
                 event.input_tokens,
                 event.output_tokens,
@@ -352,7 +359,7 @@ class PersistentUsageLedger:
         conn: Any = None,
     ) -> Dict[str, Any]:
         """Query persisted usage metrics for a project with optional time bounds."""
-        clauses = ["project_id = ?"]
+        clauses = ["project_id = ?", "status != 'pending'"]
         params: List[Any] = [project_id]
         if start_time is not None:
             clauses.append("trace_started_at >= ?")
@@ -369,6 +376,7 @@ class PersistentUsageLedger:
                 COALESCE(SUM(provider_attempts), 0) AS provider_attempts,
                 COALESCE(SUM(retry_attempts), 0) AS retry_attempts,
                 COALESCE(SUM(fallback_attempts), 0) AS fallback_attempts,
+                COALESCE(SUM(CASE WHEN retry_attempts > 0 THEN 1 ELSE 0 END), 0) AS requests_with_retries,
                 COALESCE(SUM(usage_available), 0) AS traces_with_usage,
                 SUM(reported_input_tokens) AS reported_input_tokens,
                 SUM(reported_output_tokens) AS reported_output_tokens,
@@ -392,12 +400,47 @@ class PersistentUsageLedger:
             "provider_attempts": int(row["provider_attempts"]) if row else 0,
             "retry_attempts": int(row["retry_attempts"]) if row else 0,
             "fallback_attempts": int(row["fallback_attempts"]) if row else 0,
+            "requests_with_retries": int(row["requests_with_retries"]) if row else 0,
             "traces_with_usage": int(row["traces_with_usage"]) if row else 0,
             "reported_input_tokens": int(row["reported_input_tokens"]) if (has_usage and row["reported_input_tokens"] is not None) else None,
             "reported_output_tokens": int(row["reported_output_tokens"]) if (has_usage and row["reported_output_tokens"] is not None) else None,
             "reported_total_tokens": int(row["reported_total_tokens"]) if (has_usage and row["reported_total_tokens"] is not None) else None,
             "sdk_events_recorded": int(sdk_row["event_count"]) if sdk_row else 0,
         }
+
+    def find_recorded_trace_ids(
+        self,
+        project_id: str,
+        trace_ids: List[str],
+        *,
+        conn: Any = None,
+        chunk_size: int = 200,
+    ) -> set[str]:
+        """Return subset of `trace_ids` already recorded in usage_ledger for `project_id`."""
+        cleaned = [str(tid) for tid in dict.fromkeys(trace_ids) if tid]
+        if not cleaned:
+            return set()
+        pid = project_id or "default"
+        matched: set[str] = set()
+        step = max(1, min(chunk_size, 500))
+        for idx in range(0, len(cleaned), step):
+            chunk = cleaned[idx : idx + step]
+            ph = ", ".join(["?"] * len(chunk))
+            sql = (
+                f"SELECT trace_id FROM usage_ledger "
+                f"WHERE project_id = ? AND status != 'pending' AND trace_id IN ({ph})"
+            )
+            params: List[Any] = [pid, *chunk]
+            if conn is not None:
+                cur = conn.cursor()
+                cur.execute(_translate_placeholders(sql, self._db.dialect), params)
+                rows = cur.fetchall()
+            else:
+                with self._lock:
+                    rows = self._db.fetchall(sql, params)
+            for r in rows:
+                matched.add(str(r["trace_id"] if isinstance(r, dict) or hasattr(r, "keys") else r[0]))
+        return matched
 
     def count_audit_trail(self, project_id: str) -> int:
         """Return total number of usage ledger audit records for `project_id`."""
@@ -612,6 +655,13 @@ class PersistentUsageLedger:
                 "trace_id": event.trace_id,
             }
         )
+        attempts_val = 1
+        if isinstance(event.metadata, dict) and event.metadata.get("attempts") is not None:
+            try:
+                attempts_val = max(1, int(event.metadata["attempts"]))
+            except (TypeError, ValueError):
+                attempts_val = 1
+        retry_val = max(0, attempts_val - 1)
         cur = conn.cursor()
         cur.execute(
             _translate_placeholders(
@@ -619,6 +669,8 @@ class PersistentUsageLedger:
                 UPDATE usage_ledger
                 SET recorded_at = ?,
                     trace_started_at = ?,
+                    provider_attempts = ?,
+                    retry_attempts = ?,
                     reported_input_tokens = ?,
                     reported_output_tokens = ?,
                     reported_total_tokens = ?,
@@ -632,6 +684,8 @@ class PersistentUsageLedger:
             (
                 now_iso,
                 started_iso,
+                attempts_val,
+                retry_val,
                 event.input_tokens,
                 event.output_tokens,
                 event.total_tokens,

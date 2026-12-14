@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -35,7 +36,9 @@ from ecotrace.storage.models import (
     Trace,
     UsageSource,
 )
-from ecotrace.utils.sanitization import redact_secrets
+from ecotrace.utils.sanitization import redact_secrets, sanitize_error_message
+
+_api_logger = logging.getLogger("ecotrace.platform.api")
 
 
 def _extract_bearer_token(
@@ -950,6 +953,177 @@ def create_platform_router(
 
     # --- Cloud Query, Overview, Analytics, Detections & Savings ---
 
+    def _load_legacy_traces(
+        scoped_proj: str,
+        *,
+        page_size: int = 500,
+        max_traces: int = 50_000,
+    ) -> Dict[str, Any]:
+        traces: List[Trace] = []
+        try:
+            total_count = int(storage.count_traces(project=scoped_proj))
+        except Exception as exc:
+            msg = sanitize_error_message(exc)
+            _api_logger.warning(
+                "Failed to count legacy traces for project %s: %s",
+                scoped_proj,
+                msg,
+            )
+            return {
+                "traces": [],
+                "total_count": None,
+                "loaded_count": 0,
+                "complete": False,
+                "status": "error",
+                "error": "Legacy trace count failed; legacy data unavailable.",
+            }
+
+        if total_count <= 0:
+            return {
+                "traces": [],
+                "total_count": 0,
+                "loaded_count": 0,
+                "complete": True,
+                "status": "complete",
+                "error": None,
+            }
+
+        offset = 0
+        while len(traces) < total_count:
+            if len(traces) >= max_traces:
+                err_msg = (
+                    f"Legacy trace pagination limit ({max_traces}) reached "
+                    f"while loading {total_count} traces"
+                )
+                _api_logger.warning(
+                    "Truncated legacy trace load for project %s: %s",
+                    scoped_proj,
+                    err_msg,
+                )
+                return {
+                    "traces": traces,
+                    "total_count": total_count,
+                    "loaded_count": len(traces),
+                    "complete": False,
+                    "status": "partial",
+                    "error": err_msg,
+                }
+            batch_limit = min(page_size, max_traces - len(traces))
+            try:
+                batch = storage.get_traces(
+                    project=scoped_proj, limit=batch_limit, offset=offset
+                )
+            except Exception as exc:
+                msg = sanitize_error_message(exc)
+                _api_logger.warning(
+                    "Failed loading legacy traces for project %s at offset %s: %s",
+                    scoped_proj,
+                    offset,
+                    msg,
+                )
+                return {
+                    "traces": traces,
+                    "total_count": total_count,
+                    "loaded_count": len(traces),
+                    "complete": False,
+                    "status": "error",
+                    "error": f"Legacy trace query failed at offset {offset}.",
+                }
+            if not batch:
+                err_msg = (
+                    f"Legacy trace pagination stopped early at offset {offset}: "
+                    f"empty page returned after loading {len(traces)} of {total_count} traces"
+                )
+                _api_logger.warning(
+                    "Incomplete legacy trace load for project %s: %s",
+                    scoped_proj,
+                    err_msg,
+                )
+                return {
+                    "traces": traces,
+                    "total_count": total_count,
+                    "loaded_count": len(traces),
+                    "complete": False,
+                    "status": "partial",
+                    "error": err_msg,
+                }
+            traces.extend(batch)
+            offset += len(batch)
+            if len(batch) < batch_limit and len(traces) < total_count:
+                err_msg = (
+                    f"Legacy trace pagination returned short page at offset {offset - len(batch)} "
+                    f"({len(batch)} < {batch_limit}); loaded {len(traces)} of {total_count} traces"
+                )
+                _api_logger.warning(
+                    "Incomplete legacy trace load for project %s: %s",
+                    scoped_proj,
+                    err_msg,
+                )
+                return {
+                    "traces": traces,
+                    "total_count": total_count,
+                    "loaded_count": len(traces),
+                    "complete": False,
+                    "status": "partial",
+                    "error": err_msg,
+                }
+
+        if len(traces) < total_count:
+            err_msg = (
+                f"Legacy trace load incomplete: loaded {len(traces)} of {total_count} traces"
+            )
+            _api_logger.warning(
+                "Incomplete legacy trace load for project %s: %s",
+                scoped_proj,
+                err_msg,
+            )
+            return {
+                "traces": traces,
+                "total_count": total_count,
+                "loaded_count": len(traces),
+                "complete": False,
+                "status": "partial",
+                "error": err_msg,
+            }
+
+        return {
+            "traces": traces,
+            "total_count": total_count,
+            "loaded_count": len(traces),
+            "complete": True,
+            "status": "complete",
+            "error": None,
+        }
+
+    def _build_reconciliation_envelope(
+        legacy_load: Dict[str, Any],
+        reconciled_count: int,
+        reconciled_payload: Optional[Dict[str, Any]] = None,
+    ) -> tuple[bool, List[str], Dict[str, Any]]:
+        legacy_complete = bool(legacy_load["complete"])
+        warnings: List[str] = []
+        if not legacy_complete:
+            warnings.append(
+                legacy_load.get("error")
+                or "Legacy trace telemetry failed to load completely; analytics reflect available Cloud telemetry."
+            )
+        retry_complete = True
+        if reconciled_payload is not None:
+            retry_rec = reconciled_payload.get("retry_reconciliation") or {}
+            retry_complete = bool(retry_rec.get("complete", True))
+            for w in reconciled_payload.get("warnings") or []:
+                if w not in warnings:
+                    warnings.append(w)
+        meta = {
+            "complete": legacy_complete,
+            "status": legacy_load["status"],
+            "total_legacy_traces": legacy_load["total_count"],
+            "loaded_legacy_traces": legacy_load["loaded_count"],
+            "reconciled_legacy_traces": reconciled_count,
+            "error": legacy_load.get("error"),
+        }
+        return (legacy_complete and retry_complete), warnings, meta
+
     @router.get("/overview")
     async def get_cloud_overview(
         time_range: str = Query("all"),
@@ -960,13 +1134,55 @@ def create_platform_router(
     ) -> Dict[str, Any]:
         scoped_proj = _enforce_project_scope(auth, project_id)
         st, et = _parse_and_validate_window(time_range, start_time, end_time)
-        return eff_analytics.get_overview(
+        legacy_load = _load_legacy_traces(scoped_proj)
+        if legacy_load["traces"]:
+            rec = eff_analytics.get_reconciled_analytics(
+                tenant_id=auth.tenant_id,
+                project_id=scoped_proj,
+                time_range=time_range,
+                start_time=st,
+                end_time=et,
+                legacy_traces=legacy_load["traces"],
+            )
+            sav = eff_analytics.get_savings(tenant_id=auth.tenant_id, project_id=scoped_proj)
+            data_complete, warnings, rec_meta = _build_reconciliation_envelope(
+                legacy_load,
+                int(rec.get("reconciled_legacy_traces") or 0),
+                rec,
+            )
+            return {
+                "tenant_id": auth.tenant_id,
+                "project_id": scoped_proj,
+                "time_range": time_range,
+                "data_complete": data_complete,
+                "warnings": warnings,
+                "legacy_reconciliation": rec_meta,
+                "retry_reconciliation": rec.get("retry_reconciliation"),
+                "observed": rec["observed"],
+                "latency_distribution": rec["latency_distribution"],
+                "duplicates": rec["duplicates"],
+                "estimated": rec["estimated"],
+                "verified": sav["verified"],
+                "model_usage": rec["model_usage"],
+                "provider_usage": rec["provider_usage"],
+                "daily_trends": rec["daily_trends"],
+                "hourly_trends": rec["hourly_trends"],
+                "duplicate_groups": rec["duplicate_groups"],
+            }
+        ov = eff_analytics.get_overview(
             tenant_id=auth.tenant_id,
             project_id=scoped_proj,
             time_range=time_range,
             start_time=st,
             end_time=et,
         )
+        data_complete, warnings, rec_meta = _build_reconciliation_envelope(legacy_load, 0)
+        return {
+            **ov,
+            "data_complete": data_complete,
+            "warnings": warnings,
+            "legacy_reconciliation": rec_meta,
+        }
 
     @router.get("/events")
     async def list_cloud_events(
@@ -1279,42 +1495,53 @@ def create_platform_router(
         project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
+        if interval not in ("minute", "hour", "day"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported interval {interval!r}; expected one of ('minute', 'hour', 'day')",
+            )
         scoped_proj = _enforce_project_scope(auth, project_id)
         st, et = _parse_and_validate_window(time_range, start_time, end_time)
-        trace_count = 0
-        try:
-            trace_count = storage.count_traces(project=scoped_proj)
-        except Exception:
-            trace_count = 0
-        traces = (
-            storage.get_traces(project=scoped_proj, limit=5000)
-            if trace_count > 0
-            else []
-        )
-        engine = WorkloadAnalyticsEngine(cost_calculator=cost_calculator)
-        report = engine.analyze(
-            traces,
-            AnalyticsFilter(
-                project=scoped_proj,
-                time_range=time_range,
-                interval=interval,
-                start_time=st,
-                end_time=et,
-            ),
-        )
-        cloud = eff_analytics.get_analytics(
+        res_st, res_et = _resolve_time_window(time_range, start_time, end_time)
+        legacy_load = _load_legacy_traces(scoped_proj)
+        ledger_usage: Optional[Dict[str, Any]] = None
+        if usage_ledger is not None:
+            try:
+                ledger_usage = usage_ledger.get_project_usage(
+                    scoped_proj, start_time=res_st, end_time=res_et
+                )
+            except Exception as exc:
+                err_msg = sanitize_error_message(exc)
+                _api_logger.warning(
+                    "Failed loading usage ledger for analytics project %s: %s",
+                    scoped_proj,
+                    err_msg,
+                )
+                ledger_usage = {"__error__": err_msg}
+        reconciled = eff_analytics.get_reconciled_analytics(
             tenant_id=auth.tenant_id,
             project_id=scoped_proj,
             time_range=time_range,
             start_time=st,
             end_time=et,
+            interval=interval,
+            legacy_traces=legacy_load["traces"],
+            ledger_usage=ledger_usage,
         )
-        return {
+        data_complete, warnings, rec_meta = _build_reconciliation_envelope(
+            legacy_load,
+            int(reconciled.get("reconciled_legacy_traces") or 0),
+            reconciled,
+        )
+        payload = {
+            **reconciled,
             "tenant_id": auth.tenant_id,
             "project_id": scoped_proj,
-            "analytics": report.to_dict(),
-            **cloud,
+            "data_complete": data_complete,
+            "warnings": warnings,
+            "legacy_reconciliation": rec_meta,
         }
+        return payload
 
     @router.get("/usage")
     async def get_project_usage(
@@ -1325,37 +1552,122 @@ def create_platform_router(
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         scoped_proj = _enforce_project_scope(auth, project_id)
+        st, et = _parse_and_validate_window(time_range, start_time, end_time)
+        res_st, res_et = _resolve_time_window(time_range, start_time, end_time)
+        legacy_load = _load_legacy_traces(scoped_proj)
         if usage_ledger is not None:
-            st, et = _parse_and_validate_window(time_range, start_time, end_time)
-            ledger_usage = usage_ledger.get_project_usage(
-                scoped_proj, start_time=st, end_time=et
+            try:
+                ledger_usage = usage_ledger.get_project_usage(
+                    scoped_proj, start_time=res_st, end_time=res_et
+                )
+            except Exception as exc:
+                err_msg = sanitize_error_message(exc)
+                _api_logger.warning(
+                    "Failed loading usage ledger for project %s: %s",
+                    scoped_proj,
+                    err_msg,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="Database error while loading project usage ledger",
+                ) from exc
+            reconciled = eff_analytics.get_reconciled_analytics(
+                tenant_id=auth.tenant_id,
+                project_id=scoped_proj,
+                time_range=time_range,
+                start_time=st,
+                end_time=et,
+                legacy_traces=legacy_load["traces"],
+                ledger_usage=ledger_usage,
+            )
+            data_complete, warnings, rec_meta = _build_reconciliation_envelope(
+                legacy_load,
+                int(reconciled.get("reconciled_legacy_traces") or 0),
+                reconciled,
+            )
+            retry_sum = reconciled.get("retry_summary") or {}
+            retry_ok = bool(retry_sum.get("available", True))
+            obs = reconciled["observed"]
+            est_cost = reconciled["estimated"]["estimated_total_cost_usd"]
+            rep_cost = obs["reported_cost_usd"]
+            tot_cost = est_cost if est_cost is not None else rep_cost
+            logical_requests = max(
+                int(ledger_usage["logical_requests"]),
+                int(obs["total_requests"]),
+            )
+            in_tok = (
+                obs["total_input_tokens"]
+                if obs["total_input_tokens"] is not None
+                else ledger_usage["reported_input_tokens"]
+            )
+            out_tok = (
+                obs["total_output_tokens"]
+                if obs["total_output_tokens"] is not None
+                else ledger_usage["reported_output_tokens"]
+            )
+            tot_tok = (
+                obs["total_tokens"]
+                if obs["total_tokens"] is not None
+                else ledger_usage["reported_total_tokens"]
             )
             return {
                 "project_id": scoped_proj,
+                "time_range": time_range,
                 "source": "persistent_usage_ledger",
-                "logical_requests": ledger_usage["logical_requests"],
-                "total_attempts": ledger_usage["provider_attempts"],
-                "retry_attempts": ledger_usage["retry_attempts"],
-                "fallback_attempts": ledger_usage["fallback_attempts"],
+                "data_complete": data_complete,
+                "warnings": warnings,
+                "legacy_reconciliation": rec_meta,
+                "retry_reconciliation": reconciled.get("retry_reconciliation"),
+                "logical_requests": logical_requests,
+                "total_attempts": retry_sum.get("total_attempts") if not retry_ok else retry_sum.get("total_attempts", ledger_usage["provider_attempts"]),
+                "retry_attempts": retry_sum.get("retry_attempts") if not retry_ok else retry_sum.get("retry_attempts", ledger_usage["retry_attempts"]),
+                "fallback_attempts": retry_sum.get("fallback_attempts") if not retry_ok else retry_sum.get("fallback_attempts", ledger_usage["fallback_attempts"]),
+                "requests_with_retries": retry_sum.get("requests_with_retries") if not retry_ok else retry_sum.get(
+                    "requests_with_retries", ledger_usage.get("requests_with_retries", 0)
+                ),
+                "retry_rate_pct": retry_sum.get("retry_rate_pct"),
                 "sdk_events_recorded": ledger_usage["sdk_events_recorded"],
                 "tokens": {
-                    "total_input_tokens": ledger_usage["reported_input_tokens"],
-                    "total_output_tokens": ledger_usage["reported_output_tokens"],
-                    "total_tokens": ledger_usage["reported_total_tokens"],
-                    "traces_with_usage": ledger_usage["traces_with_usage"],
+                    "total_input_tokens": in_tok,
+                    "total_output_tokens": out_tok,
+                    "total_tokens": tot_tok,
+                    "traces_with_usage": max(
+                        int(ledger_usage["traces_with_usage"]),
+                        int(obs.get("usage_available_events") or 0),
+                    ),
                 },
-                "total_cost_usd": None,
+                "reported_cost_usd": rep_cost,
+                "estimated_cost_usd": est_cost,
+                "total_cost_usd": tot_cost,
+                "duplicate_requests": reconciled["duplicates"]["duplicate_requests"],
+                "duplicate_rate_pct": reconciled["duplicates"]["duplicate_rate_pct"],
             }
-        traces = storage.get_traces(project=scoped_proj, limit=5000)
         engine = WorkloadAnalyticsEngine(cost_calculator=cost_calculator)
         report = engine.analyze(
-            traces, AnalyticsFilter(project=scoped_proj, time_range=time_range)
+            legacy_load["traces"],
+            AnalyticsFilter(
+                project=scoped_proj,
+                time_range=time_range,
+                start_time=st,
+                end_time=et,
+            ),
         )
+        data_complete, warnings, rec_meta = _build_reconciliation_envelope(
+            legacy_load, len(legacy_load["traces"])
+        )
+        rep_dict = report.to_dict()
         return {
             "project_id": scoped_proj,
+            "time_range": time_range,
             "source": "trace_analytics",
+            "data_complete": data_complete,
+            "warnings": warnings,
+            "legacy_reconciliation": rec_meta,
             "logical_requests": report.total_requests,
             "total_attempts": report.total_attempts,
+            "retry_attempts": rep_dict["retry_attempts"],
+            "requests_with_retries": report.requests_with_retries,
+            "retry_rate_pct": rep_dict["retry_rate_pct"],
             "tokens": report.tokens.to_dict(),
             "total_cost_usd": report.total_cost_usd,
         }

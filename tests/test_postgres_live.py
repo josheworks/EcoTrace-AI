@@ -123,6 +123,7 @@ class TestLivePostgresIntegration(unittest.TestCase):
         rate_limit_requests: int = 300,
         rate_limit_window_seconds: int = 60,
         upstream_allowlist: list[str] | None = None,
+        ingestion_timeout_seconds: float = 10.0,
     ) -> Any:
         cfg = DeploymentConfig(
             mode="saas",
@@ -133,6 +134,7 @@ class TestLivePostgresIntegration(unittest.TestCase):
             rate_limit_requests=rate_limit_requests,
             rate_limit_window_seconds=rate_limit_window_seconds,
             rate_limit_backend="database",
+            ingestion_timeout_seconds=ingestion_timeout_seconds,
             proxy_allowed_upstreams=upstream_allowlist or [],
         )
         return create_app(deployment_config=cfg)
@@ -165,13 +167,13 @@ class TestLivePostgresIntegration(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             round1 = list(pool.map(_boot_adapter, range(4)))
         for versions in round1:
-            self.assertEqual(versions, [100, 101, 102, 103])
+            self.assertEqual(versions, [100, 101, 102, 103, 104])
 
         # Round 2: Repeated concurrent migration startup against already-initialized schema
         with ThreadPoolExecutor(max_workers=4) as pool:
             round2 = list(pool.map(_boot_adapter, range(4)))
         for versions in round2:
-            self.assertEqual(versions, [100, 101, 102, 103])
+            self.assertEqual(versions, [100, 101, 102, 103, 104])
 
         # PostgresStorage CRUD, error rollback, and broken-connection recovery
         pg = PostgresStorage(self.dsn)
@@ -482,3 +484,117 @@ class TestLivePostgresIntegration(unittest.TestCase):
             self._close_app(app_admin)
             self._close_app(app1)
             self._close_app(app2)
+
+    def test_live_pg_analytics_percentiles_duplicates_mixed_cost_and_consistency(self) -> None:
+        app = self._new_app(rate_limit_requests=300, ingestion_timeout_seconds=300.0)
+        c = TestClient(app)
+        try:
+            org_a = c.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"Live PG Analytics A {self.run_tag}", "capture_content_allowed": True},
+            ).json()
+            org_b = c.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"Live PG Analytics B {self.run_tag}"},
+            ).json()
+            self._created_org_ids.extend([org_a["organization"]["org_id"], org_b["organization"]["org_id"]])
+            self._created_proj_ids.extend([org_a["project"]["project_id"], org_b["project"]["project_id"]])
+            key_a = org_a["api_key"]
+            key_b = org_b["api_key"]
+            self._track_key_bucket(key_a)
+            self._track_key_bucket(key_b)
+
+            # Ingest 22 events into Org A in a single batch (20+ for P99, mixed reported+estimated cost,
+            # 2 unhashed events, and 2 exact-duplicate prompt events)
+            events = []
+            for i in range(20):
+                meta = {"attempts": 2} if i == 2 else ({"attempts": 3} if i == 3 else {})
+                events.append(
+                    {
+                        "event_id": f"pg_an_{self.run_tag}_{i}",
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "prompt": "PG duplicate prompt" if i in (0, 1) else f"PG unique prompt {i}",
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                        "total_cost": 0.005 if i == 0 else None,
+                        "latency_ms": float(50 + i * 10),
+                        "metadata": meta,
+                    }
+                )
+            for j in range(2):
+                events.append(
+                    {
+                        "event_id": f"pg_unh_{self.run_tag}_{j}",
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "input_tokens": 40,
+                        "output_tokens": 10,
+                        "latency_ms": None,
+                    }
+                )
+            # Two 11-event batches keep each request well below 300s over remote Neon WAN round-trips
+            for chunk in (events[:11], events[11:]):
+                batch_res = c.post(
+                    "/api/v1/ingest/batch",
+                    headers={"X-API-Key": key_a},
+                    json={"events": chunk},
+                )
+                self.assertEqual(batch_res.status_code, 200, batch_res.text)
+
+            an = c.get("/api/v1/analytics", headers={"X-API-Key": key_a}).json()
+            ov = c.get("/api/v1/overview", headers={"X-API-Key": key_a}).json()
+            us = c.get("/api/v1/usage", headers={"X-API-Key": key_a}).json()
+
+            # Verify native PostgreSQL PERCENTILE_CONT path ran cleanly
+            self.assertTrue(app.state.analytics_engine._pg_percentile_supported)
+
+            # Consistency across /analytics, /overview, and /usage
+            self.assertEqual(an["observed"]["total_requests"], 22)
+            self.assertEqual(an["analytics"]["total_requests"], 22)
+            self.assertEqual(ov["observed"]["total_requests"], 22)
+            self.assertEqual(us["logical_requests"], 22)
+            self.assertEqual(an["analytics"]["total_attempts"], 25)
+            self.assertEqual(us["total_attempts"], 25)
+            self.assertEqual(an["analytics"]["retry_attempts"], 3)
+            self.assertEqual(us["retry_attempts"], 3)
+            self.assertEqual(an["analytics"]["requests_with_retries"], 2)
+            self.assertEqual(us["requests_with_retries"], 2)
+            self.assertAlmostEqual(an["analytics"]["retry_rate_pct"], round((2 / 22) * 100.0, 2), places=2)
+            self.assertAlmostEqual(us["retry_rate_pct"], round((2 / 22) * 100.0, 2), places=2)
+
+            expected_tokens = 20 * 150 + 2 * 50
+            self.assertEqual(an["observed"]["total_tokens"], expected_tokens)
+            self.assertEqual(us["tokens"]["total_tokens"], expected_tokens)
+
+            # Latency percentiles (20 valid latency samples, 2 missing excluded)
+            self.assertEqual(an["observed"]["latency_sample_count"], 20)
+            self.assertTrue(an["observed"]["p95_meaningful"])
+            self.assertTrue(an["observed"]["p99_meaningful"])
+            self.assertAlmostEqual(an["observed"]["min_latency_ms"], 50.0, places=2)
+            self.assertAlmostEqual(an["observed"]["max_latency_ms"], 240.0, places=2)
+            self.assertIsNotNone(an["observed"]["p50_latency_ms"])
+            self.assertIsNotNone(an["observed"]["p95_latency_ms"])
+            self.assertIsNotNone(an["observed"]["p99_latency_ms"])
+
+            # Duplicates: only the 2 matching prompt hashes count as 1 duplicate; 2 unhashed excluded
+            self.assertEqual(an["duplicates"]["duplicate_requests"], 1)
+            self.assertEqual(an["duplicates"]["unhashed_events"], 2)
+            self.assertEqual(an["model_usage"][0]["duplicate_requests"], 1)
+
+            # Mixed reported ($0.005) + estimated cost
+            est_19_mini = 19 * ((100 / 1000.0) * 0.00015 + (50 / 1000.0) * 0.0006)
+            est_2_unh = 2 * ((40 / 1000.0) * 0.00015 + (10 / 1000.0) * 0.0006)
+            expected_total_cost = round(0.005 + est_19_mini + est_2_unh, 6)
+            self.assertAlmostEqual(an["observed"]["reported_cost_usd"], 0.005, places=6)
+            self.assertAlmostEqual(an["estimated"]["estimated_total_cost_usd"], expected_total_cost, places=6)
+            self.assertAlmostEqual(us["total_cost_usd"], expected_total_cost, places=6)
+
+            # Tenant isolation on live PostgreSQL
+            an_b = c.get("/api/v1/analytics", headers={"X-API-Key": key_b}).json()
+            self.assertEqual(an_b["observed"]["total_requests"], 0)
+            self.assertEqual(an_b["model_usage"], [])
+        finally:
+            self._close_app(app)
