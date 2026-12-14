@@ -75,6 +75,8 @@ class Project:
     environment: str = "production"
     retention_days: Optional[int] = None
     capture_content_allowed: bool = False
+    max_logical_requests: Optional[int] = None
+    max_reported_tokens: Optional[int] = None
     created_at: datetime = field(default_factory=_utc_now)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -97,6 +99,8 @@ class Project:
             "environment": self.environment,
             "retention_days": self.retention_days,
             "capture_content_allowed": self.capture_content_allowed,
+            "max_logical_requests": self.max_logical_requests,
+            "max_reported_tokens": self.max_reported_tokens,
             "created_at": self.created_at.isoformat(),
             "metadata": self.metadata,
         }

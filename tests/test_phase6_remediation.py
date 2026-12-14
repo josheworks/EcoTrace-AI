@@ -470,7 +470,7 @@ class TestPhase6Remediation(unittest.TestCase):
             self.assertEqual(aud["offset"], 0)
 
             usg_aud = client.get("/api/v1/usage/audit?limit=1&offset=0", headers={"X-API-Key": key}).json()
-            self.assertEqual(usg_aud["total"], 2)
+            self.assertEqual(usg_aud["total"], 8)
             self.assertEqual(usg_aud["limit"], 1)
             self.assertEqual(usg_aud["offset"], 0)
             self.assertEqual(len(usg_aud["entries"]), 1)

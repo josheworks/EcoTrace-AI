@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -12,7 +13,7 @@ from fastapi.responses import JSONResponse
 
 from ecotrace.analysis.workload import AnalyticsFilter, WorkloadAnalyticsEngine
 from ecotrace.events.validation import check_tenant_payload_mismatch
-from ecotrace.exceptions import ValidationError
+from ecotrace.exceptions import StorageError, ValidationError
 from ecotrace.impact.cost import CostCalculator
 from ecotrace.optimization.advisor import OptimizationAdvisor
 from ecotrace.platform.analytics import CloudAnalyticsEngine, VALID_TIME_RANGES
@@ -25,7 +26,7 @@ from ecotrace.platform.store import (
     ALLOWED_SCOPES,
     PlatformStore,
 )
-from ecotrace.platform.usage import PersistentUsageLedger
+from ecotrace.platform.usage import PersistentUsageLedger, QuotaPolicy
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.models import (
     ProviderAttempt,
@@ -166,6 +167,18 @@ def _validate_positive_expiry(
     return val
 
 
+def _validate_optional_quota(payload: Dict[str, Any], field_name: str) -> Optional[int]:
+    if field_name not in payload or payload[field_name] is None:
+        return None
+    val = payload[field_name]
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name} must be a positive integer or null",
+        )
+    return val
+
+
 def create_platform_router(
     *,
     storage: BaseStorage,
@@ -176,6 +189,7 @@ def create_platform_router(
     usage_ledger: Optional[PersistentUsageLedger] = None,
     pipeline: Optional[EventProcessingPipeline] = None,
     analytics_engine: Optional[CloudAnalyticsEngine] = None,
+    default_quota_policy: Optional[QuotaPolicy] = None,
     max_batch_size: int = 100,
     ingestion_timeout_seconds: float = 10.0,
 ) -> APIRouter:
@@ -184,7 +198,9 @@ def create_platform_router(
     effective_admin_token = admin_token if admin_token else None
     repo = CloudTelemetryRepository(platform_store.db)
     eff_pipeline = pipeline or EventProcessingPipeline(
-        platform_store.db, cost_calculator=cost_calculator
+        platform_store.db,
+        cost_calculator=cost_calculator,
+        usage_ledger=usage_ledger,
     )
     eff_analytics = analytics_engine or CloudAnalyticsEngine(
         platform_store.db, cost_calculator=cost_calculator
@@ -322,11 +338,15 @@ def create_platform_router(
             metadata=payload.get("metadata") or {},
         )
         proj_name = str(payload.get("project_name", "Default Project")).strip() or "Default Project"
+        max_req = _validate_optional_quota(payload, "max_logical_requests")
+        max_tok = _validate_optional_quota(payload, "max_reported_tokens")
         proj = platform_store.create_project(
             name=proj_name,
             tenant_id=org.org_id,
             environment=str(payload.get("environment", "production")),
             capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+            max_logical_requests=max_req,
+            max_reported_tokens=max_tok,
         )
         raw_key, key_rec = platform_store.issue_api_key(
             proj.project_id,
@@ -374,6 +394,8 @@ def create_platform_router(
             payload, ("ingest", "dashboard", "read", "write", "admin")
         )
         key_prefix = _validate_key_prefix(payload, "eco_")
+        max_req = _validate_optional_quota(payload, "max_logical_requests")
+        max_tok = _validate_optional_quota(payload, "max_reported_tokens")
 
         project = platform_store.create_project(
             name=name,
@@ -383,6 +405,8 @@ def create_platform_router(
             environment=str(payload.get("environment", "production")),
             retention_days=payload.get("retention_days"),
             capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+            max_logical_requests=max_req,
+            max_reported_tokens=max_tok,
             metadata=redact_secrets(payload.get("metadata") or {}),
         )
         raw_key, key_rec = platform_store.issue_api_key(
@@ -456,6 +480,10 @@ def create_platform_router(
             if not isinstance(env_val, str) or not env_val.strip():
                 raise HTTPException(status_code=422, detail="environment must be a non-empty string")
             kwargs["environment"] = env_val.strip()
+        if "max_logical_requests" in payload:
+            kwargs["max_logical_requests"] = _validate_optional_quota(payload, "max_logical_requests")
+        if "max_reported_tokens" in payload:
+            kwargs["max_reported_tokens"] = _validate_optional_quota(payload, "max_reported_tokens")
 
         updated = platform_store.update_project_policy(
             target_project.project_id, tenant_id=auth.tenant_id, **kwargs
@@ -497,6 +525,8 @@ def create_platform_router(
             payload, ("ingest", "dashboard", "read", "write", "admin")
         )
         key_prefix = _validate_key_prefix(payload, "et_live_")
+        max_req = _validate_optional_quota(payload, "max_logical_requests")
+        max_tok = _validate_optional_quota(payload, "max_reported_tokens")
 
         project = platform_store.create_project(
             name=name,
@@ -506,6 +536,8 @@ def create_platform_router(
             environment=str(payload.get("environment", "production")),
             retention_days=ret_days,
             capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+            max_logical_requests=max_req,
+            max_reported_tokens=max_tok,
             metadata=redact_secrets(payload.get("metadata") or {}),
         )
         raw_key, key_rec = platform_store.issue_api_key(
@@ -711,12 +743,30 @@ def create_platform_router(
 
     # --- Cloud Unified Event Ingestion (SDK & Proxy) ---
 
+    def _check_project_quota_or_error(
+        project: Project,
+        *,
+        event_or_trace_key: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return rejection reason if project quota is exceeded for a non-replay request."""
+        if usage_ledger is None:
+            return None
+        policy = usage_ledger.resolve_effective_quota(project, default_quota_policy)
+        if policy is None:
+            return None
+        if event_or_trace_key and usage_ledger.has_event_recorded(project.project_id, event_or_trace_key):
+            return None
+        status = usage_ledger.check_quota(project.project_id, policy)
+        if not status.allowed:
+            return status.reason or "Project usage quota exceeded"
+        return None
+
     @router.post("/ingest/events")
     async def ingest_event(
         request: Request,
         payload: Dict[str, Any] = Body(...),
         auth: APIKeyRecord = Depends(_authenticate("ingest")),
-    ) -> Dict[str, Any]:
+    ) -> Any:
         """Validate, normalize, redact, and idempotently ingest a single UnifiedEvent."""
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
@@ -728,9 +778,16 @@ def create_platform_router(
             raise HTTPException(status_code=403, detail=mismatch[1])
 
         project = _resolve_project(auth)
+        req_id = getattr(request.state, "request_id", None)
+        trace_id = getattr(request.state, "trace_id", None)
 
         def _run() -> Any:
-            return eff_pipeline.process_raw_event(payload, project=project)
+            return eff_pipeline.process_raw_event_with_quota(
+                payload,
+                project=project,
+                default_policy=default_quota_policy,
+                usage_ledger=usage_ledger,
+            )
 
         try:
             res = await asyncio.wait_for(
@@ -738,8 +795,23 @@ def create_platform_router(
             )
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503, detail="Database error during event ingestion"
+            ) from exc
         except asyncio.TimeoutError as exc:
             raise HTTPException(status_code=408, detail="Event ingestion timed out") from exc
+
+        if res.quota_exceeded:
+            return JSONResponse(
+                status_code=429,
+                content=build_error_payload(
+                    code="quota_exceeded",
+                    message=res.quota_reason or "Project usage quota exceeded",
+                    request_id=req_id,
+                    trace_id=trace_id,
+                ),
+            )
 
         return {
             "status": "duplicate_ignored" if res.duplicate_replay else "ingested",
@@ -748,8 +820,8 @@ def create_platform_router(
             "tenant_id": res.tenant_id,
             "project_id": res.project_id,
             "detections_triggered": res.detections_triggered,
-            "request_id": getattr(request.state, "request_id", None),
-            "trace_id": getattr(request.state, "trace_id", None),
+            "request_id": req_id,
+            "trace_id": trace_id,
         }
 
     @router.post("/ingest/batch")
@@ -789,7 +861,21 @@ def create_platform_router(
                     errors.append({"index": idx, "code": "forbidden", "message": mismatch[1]})
                     continue
                 try:
-                    res = eff_pipeline.process_raw_event(item, project=project)
+                    res = eff_pipeline.process_raw_event_with_quota(
+                        item,
+                        project=project,
+                        default_policy=default_quota_policy,
+                        usage_ledger=usage_ledger,
+                    )
+                    if res.quota_exceeded:
+                        errors.append(
+                            {
+                                "index": idx,
+                                "code": "quota_exceeded",
+                                "message": res.quota_reason or "Project usage quota exceeded",
+                            }
+                        )
+                        continue
                     if res.duplicate_replay:
                         duplicates += 1
                     else:
@@ -822,12 +908,30 @@ def create_platform_router(
             summary = await asyncio.wait_for(
                 asyncio.to_thread(_process_batch), timeout=ingestion_timeout_seconds
             )
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503, detail="Database error during batch ingestion"
+            ) from exc
         except asyncio.TimeoutError as exc:
             raise HTTPException(status_code=408, detail="Batch ingestion timed out") from exc
 
         if summary["accepted_count"] == 0 and summary["duplicate_count"] == 0 and summary["rejected_count"] > 0:
             if any(e["code"] == "forbidden" for e in summary["errors"]):
                 return JSONResponse(status_code=403, content=summary)
+            if any(e["code"] == "quota_exceeded" for e in summary["errors"]):
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        **summary,
+                        **build_error_payload(
+                            code="quota_exceeded",
+                            message="Project usage quota exceeded",
+                            request_id=req_id,
+                            trace_id=trace_id,
+                            details=summary["errors"],
+                        ),
+                    },
+                )
             return JSONResponse(
                 status_code=422,
                 content={
@@ -1010,9 +1114,10 @@ def create_platform_router(
 
     @router.post("/telemetry/traces")
     async def ingest_trace(
+        request: Request,
         payload: Dict[str, Any] = Body(...),
         auth: APIKeyRecord = Depends(_authenticate("ingest")),
-    ) -> Dict[str, Any]:
+    ) -> Any:
         """Ingest a Trace payload strictly bound to the authenticated project."""
         requested_proj = payload.get("project")
         if requested_proj is not None and requested_proj != auth.project_id:
@@ -1021,6 +1126,7 @@ def create_platform_router(
                 detail="Cannot ingest telemetry into another project",
             )
 
+        project = _resolve_project(auth)
         trace_id = str(payload.get("trace_id") or "")
         spans_in = payload.get("spans", [])
         spans: List[Span] = []
@@ -1077,15 +1183,52 @@ def create_platform_router(
         if trace_id:
             trace_kwargs["trace_id"] = trace_id
         trace = Trace(**trace_kwargs)
-        storage.save_trace(trace)
-        ledger_inserted: Optional[bool] = None
-        if usage_ledger is not None:
-            ledger_inserted = usage_ledger.record_trace_ingestion(trace)
+
+        def _save_trace_atomic() -> tuple[str, Any]:
+            if usage_ledger is None:
+                storage.save_trace(trace)
+                return ("ok", None)
+            policy = usage_ledger.resolve_effective_quota(project, default_quota_policy)
+            with usage_ledger.atomic_project_transaction(project.project_id) as conn:
+                already = usage_ledger.has_event_recorded(
+                    project.project_id, trace.trace_id, conn=conn
+                )
+                if not already and policy is not None:
+                    q_status = usage_ledger.check_quota(
+                        project.project_id, policy, conn=conn
+                    )
+                    if not q_status.allowed:
+                        return (
+                            "quota_exceeded",
+                            q_status.reason or "Project usage quota exceeded",
+                        )
+                storage.save_trace(trace)
+                inserted = usage_ledger.record_trace_ingestion(trace, conn=conn)
+                return ("ok", inserted)
+
+        try:
+            kind, outcome = await asyncio.to_thread(_save_trace_atomic)
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503, detail="Database error during trace ingestion"
+            ) from exc
+
+        if kind == "quota_exceeded":
+            return JSONResponse(
+                status_code=429,
+                content=build_error_payload(
+                    code="quota_exceeded",
+                    message=str(outcome),
+                    request_id=getattr(request.state, "request_id", None),
+                    trace_id=getattr(request.state, "trace_id", None),
+                ),
+            )
+
         return {
             "status": "ingested",
             "trace_id": trace.trace_id,
             "project": auth.project_id,
-            "ledger_recorded": ledger_inserted,
+            "ledger_recorded": outcome,
         }
 
     @router.get("/telemetry/traces")

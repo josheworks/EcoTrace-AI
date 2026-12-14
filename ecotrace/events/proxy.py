@@ -24,6 +24,7 @@ def build_proxy_unified_event(
     usage: Optional[Dict[str, Any]] = None,
     finish_reason: Optional[str] = None,
     error_type: Optional[str] = None,
+    event_id: Optional[str] = None,
     trace_id: Optional[str] = None,
     request_id: Optional[str] = None,
     environment: Optional[str] = None,
@@ -71,6 +72,8 @@ def build_proxy_unified_event(
         "response": response,
         "capture_content": capture_content,
     }
+    if event_id is not None:
+        raw_payload["event_id"] = event_id
     return validate_and_normalize_event(
         raw_payload,
         tenant_id=tenant_id,

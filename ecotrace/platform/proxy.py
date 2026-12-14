@@ -8,6 +8,7 @@ import json
 import logging
 import socket
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
@@ -17,11 +18,12 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ecotrace.events.proxy import build_proxy_unified_event
-from ecotrace.exceptions import ConfigurationError
+from ecotrace.exceptions import ConfigurationError, StorageError
 from ecotrace.platform.models import APIKeyRecord, Project
 from ecotrace.platform.pipeline import EventProcessingPipeline
 from ecotrace.platform.security import build_error_payload
 from ecotrace.platform.store import ACCEPTED_KEY_PREFIXES, PlatformStore
+from ecotrace.platform.usage import PersistentUsageLedger, QuotaPolicy
 from ecotrace.utils.sanitization import sanitize_error_message
 
 _logger = logging.getLogger("ecotrace.proxy")
@@ -617,6 +619,8 @@ def create_proxy_router(
     *,
     platform_store: PlatformStore,
     pipeline: EventProcessingPipeline,
+    usage_ledger: Optional[PersistentUsageLedger] = None,
+    default_quota_policy: Optional[QuotaPolicy] = None,
     default_upstream_url: Optional[str] = None,
     default_timeout_seconds: float = 60.0,
     default_max_retries: int = 0,
@@ -669,6 +673,7 @@ def create_proxy_router(
         usage: Optional[Dict[str, Any]],
         finish_reason: Optional[str],
         error_type: Optional[str],
+        event_id: Optional[str] = None,
         trace_id: Optional[str],
         request_id: Optional[str],
         environment: Optional[str],
@@ -691,6 +696,7 @@ def create_proxy_router(
                 usage=usage,
                 finish_reason=finish_reason,
                 error_type=error_type,
+                event_id=event_id,
                 trace_id=trace_id,
                 request_id=request_id,
                 environment=environment or project.environment,
@@ -699,7 +705,7 @@ def create_proxy_router(
                 allow_content_capture=project.capture_content_allowed,
                 capture_content=capture_content,
             )
-            await asyncio.to_thread(pipeline.process_unified_event, event)
+            await asyncio.to_thread(pipeline.finalize_proxy_event, event)
         except Exception as exc:
             _logger.warning(
                 "Fail-open proxy telemetry capture failed: %s",
@@ -712,6 +718,8 @@ def create_proxy_router(
     ) -> Response:
         headers_lower = {k.lower(): v for k, v in request.headers.items()}
         _auth, project, upstream_auth = _authenticate_proxy(headers_lower)
+        req_id = getattr(request.state, "request_id", None)
+        trace_id = getattr(request.state, "trace_id", None)
 
         raw_body = await request.body()
         try:
@@ -766,14 +774,40 @@ def create_proxy_router(
         env = headers_lower.get("x-ecotrace-environment") or None
         raw_tags = headers_lower.get("x-ecotrace-tags", "")
         tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
-        req_id = getattr(request.state, "request_id", None)
-        trace_id = getattr(request.state, "trace_id", None)
         fwd_headers = _build_upstream_headers(
             request.headers,
             upstream_auth,
             target_host_header=validated.host_header,
         )
         req_extensions = {"sni_hostname": validated.host}
+        reservation_id: Optional[str] = (
+            f"evt_{uuid.uuid4().hex[:16]}" if usage_ledger is not None else None
+        )
+        if usage_ledger is not None and reservation_id is not None:
+            try:
+                q_status = await asyncio.to_thread(
+                    usage_ledger.reserve_quota_slot,
+                    project,
+                    reservation_id=reservation_id,
+                    default_policy=default_quota_policy,
+                    provider=provider,
+                    model=model,
+                )
+            except StorageError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Database error during quota verification",
+                ) from exc
+            if not q_status.allowed:
+                return JSONResponse(
+                    status_code=429,
+                    content=build_error_payload(
+                        code="quota_exceeded",
+                        message=q_status.reason or "Project usage quota exceeded",
+                        request_id=req_id,
+                        trace_id=trace_id,
+                    ),
+                )
 
         started = time.perf_counter()
 
@@ -823,6 +857,7 @@ def create_proxy_router(
                     usage=None,
                     finish_reason=None,
                     error_type=err_type,
+                    event_id=reservation_id,
                     trace_id=trace_id,
                     request_id=req_id,
                     environment=env,
@@ -854,6 +889,7 @@ def create_proxy_router(
                     usage=None,
                     finish_reason=None,
                     error_type="UpstreamRedirectBlocked",
+                    event_id=reservation_id,
                     trace_id=trace_id,
                     request_id=req_id,
                     environment=env,
@@ -887,6 +923,7 @@ def create_proxy_router(
                 usage=usage,
                 finish_reason=finish_reason,
                 error_type=err_type,
+                event_id=reservation_id,
                 trace_id=trace_id,
                 request_id=req_id,
                 environment=env,
@@ -950,6 +987,7 @@ def create_proxy_router(
                 usage=None,
                 finish_reason=None,
                 error_type=err_type,
+                event_id=reservation_id,
                 trace_id=trace_id,
                 request_id=req_id,
                 environment=env,
@@ -984,6 +1022,7 @@ def create_proxy_router(
                 usage=None,
                 finish_reason=None,
                 error_type="UpstreamRedirectBlocked",
+                event_id=reservation_id,
                 trace_id=trace_id,
                 request_id=req_id,
                 environment=env,
@@ -1025,6 +1064,7 @@ def create_proxy_router(
                 usage=None,
                 finish_reason=None,
                 error_type=err_type,
+                event_id=reservation_id,
                 trace_id=trace_id,
                 request_id=req_id,
                 environment=env,
@@ -1073,6 +1113,7 @@ def create_proxy_router(
                     usage=inspector.usage,
                     finish_reason=inspector.finish_reason,
                     error_type=stream_err,
+                    event_id=reservation_id,
                     trace_id=trace_id,
                     request_id=req_id,
                     environment=env,

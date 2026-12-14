@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
 import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -132,6 +134,10 @@ class DatabaseAdapter:
         dsn: Optional[str] = None,
         connect_fn: Optional[Callable[[str], Any]] = None,
         pool_size: int = 5,
+        max_overflow: int = 10,
+        pool_timeout: float = 10.0,
+        pool_pre_ping_interval: float = 30.0,
+        pool_max_age_seconds: float = 1800.0,
         run_migrations: bool = True,
     ) -> None:
         self.dialect = backend.strip().lower()
@@ -142,10 +148,15 @@ class DatabaseAdapter:
         self._dsn = normalize_postgres_dsn(dsn) if (self.dialect == "postgres" and dsn) else dsn
         self._connect_fn = connect_fn or _default_pg_connect
         self._pool_size = max(1, pool_size)
+        self._max_overflow = max(0, max_overflow)
+        self._pool_timeout = max(0.1, float(pool_timeout))
+        self._pool_pre_ping_interval = max(0.0, float(pool_pre_ping_interval))
+        self._pool_max_age_seconds = max(1.0, float(pool_max_age_seconds))
         self._lock = threading.RLock()
         self._closed = False
         self._sqlite_conn: Optional[sqlite3.Connection] = None
-        self._pg_pool: Optional[queue.LifoQueue[Any]] = None
+        self._pg_pool: Optional[queue.LifoQueue[Tuple[Any, float, float]]] = None
+        self._pg_semaphore: Optional[threading.BoundedSemaphore] = None
 
         if self.dialect == "sqlite":
             try:
@@ -164,15 +175,38 @@ class DatabaseAdapter:
             if not self._dsn:
                 raise StorageError("PostgreSQL DSN is required when backend='postgres'")
             self._pg_pool = queue.LifoQueue(maxsize=self._pool_size)
+            self._pg_semaphore = threading.BoundedSemaphore(self._pool_size + self._max_overflow)
             try:
                 # Warm at least one connection immediately to fail fast on bad DSN
+                now_m = time.monotonic()
                 conn = self._connect_fn(self._dsn)
-                self._pg_pool.put(conn)
+                self._pg_pool.put((conn, now_m, now_m))
             except Exception as exc:
                 raise StorageError(f"Failed to connect to PostgreSQL: {exc}") from exc
 
         if run_migrations:
             self.run_migrations()
+
+    @staticmethod
+    def _close_quietly(conn: Any) -> None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _ping_pg_conn(self, conn: Any) -> bool:
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+            rollback_fn = getattr(conn, "rollback", None)
+            if callable(rollback_fn):
+                rollback_fn()
+            else:
+                conn.commit()
+            return True
+        except Exception:
+            return False
 
     @contextmanager
     def connection(self) -> Iterator[Any]:
@@ -194,47 +228,75 @@ class DatabaseAdapter:
                     raise
         else:
             assert self._pg_pool is not None
+            assert self._pg_semaphore is not None
             assert self._dsn is not None
+            if not self._pg_semaphore.acquire(timeout=self._pool_timeout):
+                raise StorageError("PostgreSQL connection pool exhausted")
+
             conn = None
-            while True:
-                try:
-                    cand = self._pg_pool.get_nowait()
-                except queue.Empty:
-                    conn = self._connect_fn(self._dsn)
-                    break
-                if getattr(cand, "closed", False) or getattr(cand, "broken", False):
+            created_at = time.monotonic()
+            try:
+                while True:
                     try:
-                        cand.close()
-                    except Exception:
-                        pass
-                    continue
-                conn = cand
-                break
+                        cand, cand_created, cand_last_used = self._pg_pool.get_nowait()
+                    except queue.Empty:
+                        created_at = time.monotonic()
+                        conn = self._connect_fn(self._dsn)
+                        break
+
+                    now_m = time.monotonic()
+                    if (
+                        getattr(cand, "closed", False)
+                        or getattr(cand, "broken", False)
+                        or (now_m - cand_created) > self._pool_max_age_seconds
+                    ):
+                        self._close_quietly(cand)
+                        continue
+
+                    if (
+                        self._pool_pre_ping_interval > 0
+                        and (now_m - cand_last_used) >= self._pool_pre_ping_interval
+                        and not self._ping_pg_conn(cand)
+                    ):
+                        self._close_quietly(cand)
+                        continue
+
+                    conn = cand
+                    created_at = cand_created
+                    break
+            except Exception:
+                self._pg_semaphore.release()
+                raise
+
             healthy = False
             try:
                 yield conn
                 conn.commit()
                 healthy = True
             except Exception:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                raise
-            finally:
-                if healthy and not getattr(conn, "closed", False):
+                rollback_fn = getattr(conn, "rollback", None)
+                if callable(rollback_fn):
                     try:
-                        self._pg_pool.put_nowait(conn)
-                    except queue.Full:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                else:
-                    try:
-                        conn.close()
+                        rollback_fn()
                     except Exception:
                         pass
+                raise
+            finally:
+                try:
+                    if (
+                        healthy
+                        and not self._closed
+                        and not getattr(conn, "closed", False)
+                        and not getattr(conn, "broken", False)
+                    ):
+                        try:
+                            self._pg_pool.put_nowait((conn, created_at, time.monotonic()))
+                        except queue.Full:
+                            self._close_quietly(conn)
+                    else:
+                        self._close_quietly(conn)
+                finally:
+                    self._pg_semaphore.release()
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
         translated = _translate_placeholders(sql, self.dialect)
@@ -287,10 +349,43 @@ class DatabaseAdapter:
             cur = conn.cursor()
             cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def};")
 
+    @staticmethod
+    def advisory_lock_key(namespace: str, identifier: str) -> int:
+        """Compute a deterministic signed 64-bit integer key for PostgreSQL advisory locks."""
+        digest = hashlib.sha256(f"{namespace}:{identifier}".encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "big", signed=True)
+
+    def acquire_pg_xact_lock(self, conn: Any, lock_key: int) -> None:
+        """Acquire a transaction-scoped PostgreSQL advisory lock on `conn`.
+
+        Automatically released by PostgreSQL on COMMIT or ROLLBACK. Falls back
+        cleanly only when running against SQLite-backed DBAPI test doubles that
+        lack `pg_advisory_xact_lock`.
+        """
+        if self.dialect != "postgres":
+            return
+        cur = conn.cursor()
+        try:
+            cur.execute("SAVEPOINT sp_xact_lock")
+            cur.execute(
+                _translate_placeholders("SELECT pg_advisory_xact_lock(?)", self.dialect),
+                (int(lock_key),),
+            )
+            cur.execute("RELEASE SAVEPOINT sp_xact_lock")
+        except Exception as exc:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_xact_lock")
+            except Exception:
+                pass
+            if "no such function" in str(exc).lower():
+                return
+            raise
+
     def run_migrations(self) -> None:
         """Apply ordered, idempotent SaaS & observability migrations for SQLite and PostgreSQL."""
         now_iso = datetime.now(timezone.utc).isoformat()
         with self.connection() as conn:
+            self.acquire_pg_xact_lock(conn, 84291042)
             cur = conn.cursor()
             cur.execute(
                 """
@@ -301,16 +396,6 @@ class DatabaseAdapter:
                 );
                 """
             )
-            if self.dialect == "postgres":
-                try:
-                    cur.execute("SAVEPOINT sp_mig_lock")
-                    cur.execute("SELECT pg_advisory_xact_lock(84291042)")
-                    cur.execute("RELEASE SAVEPOINT sp_mig_lock")
-                except Exception:
-                    try:
-                        cur.execute("ROLLBACK TO SAVEPOINT sp_mig_lock")
-                    except Exception:
-                        pass
             cur.execute("SELECT version FROM schema_migrations")
             applied = {int(r[0]) for r in cur.fetchall()}
 
@@ -392,6 +477,20 @@ class DatabaseAdapter:
                     (102, "usage_ledger_tables", now_iso),
                 )
 
+            # Migration 103: Project Quotas & Shared Rate-Limit Buckets
+            if 103 not in applied:
+                self._safe_add_column(conn, "projects", "max_logical_requests", "INTEGER")
+                self._safe_add_column(conn, "projects", "max_reported_tokens", "INTEGER")
+                for stmt in _QUOTA_AND_RATE_LIMIT_STMTS:
+                    cur.execute(stmt)
+                cur.execute(
+                    _translate_placeholders(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
+                        self.dialect,
+                    ),
+                    (103, "quotas_and_shared_rate_limit_buckets", now_iso),
+                )
+
     def get_applied_versions(self) -> List[int]:
         rows = self.fetchall("SELECT version FROM schema_migrations ORDER BY version ASC")
         return [int(r[0]) for r in rows]
@@ -408,11 +507,9 @@ class DatabaseAdapter:
             if self._pg_pool is not None:
                 while True:
                     try:
-                        conn = self._pg_pool.get_nowait()
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                        entry = self._pg_pool.get_nowait()
+                        conn = entry[0] if isinstance(entry, tuple) else entry
+                        self._close_quietly(conn)
                     except queue.Empty:
                         break
 
@@ -706,4 +803,17 @@ _USAGE_LEDGER_STMTS: List[str] = [
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_usage_ledger_proj_time ON usage_ledger(project_id, trace_started_at);",
+]
+
+_QUOTA_AND_RATE_LIMIT_STMTS: List[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+        bucket_key    TEXT NOT NULL,
+        window_start  INTEGER NOT NULL,
+        request_count INTEGER NOT NULL DEFAULT 0,
+        updated_at    TEXT NOT NULL,
+        PRIMARY KEY (bucket_key, window_start)
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rl_buckets_updated ON rate_limit_buckets(updated_at);",
 ]

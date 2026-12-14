@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ecotrace.events.schema import UnifiedEvent
 from ecotrace.exceptions import StorageError
-from ecotrace.storage.database import DatabaseAdapter
+from ecotrace.storage.database import DatabaseAdapter, _translate_placeholders
 
 
 def to_utc_datetime(dt: datetime) -> datetime:
@@ -52,7 +52,9 @@ class CloudTelemetryRepository:
 
     # --- Unified Events ---
 
-    def insert_event_idempotent(self, event: UnifiedEvent) -> bool:
+    def insert_event_idempotent(
+        self, event: UnifiedEvent, *, conn: Any = None
+    ) -> bool:
         """Persist a UnifiedEvent idempotently by `(tenant_id, project_id, event_id)`.
 
         Returns True if newly inserted, False if already present (replay).
@@ -69,71 +71,75 @@ class CloudTelemetryRepository:
             else None
         )
         resp_text = event.response if event.content_captured else None
+        sql = """
+            INSERT INTO unified_events (
+                id, event_id, schema_version, tenant_id, project_id,
+                trace_id, request_id, provider, model, integration_source,
+                timestamp, endpoint, http_method, request_status, latency_ms,
+                input_tokens, output_tokens, total_tokens,
+                input_cost, output_cost, total_cost, currency,
+                prompt_hash, normalized_prompt_hash, prompt_metadata_json,
+                response_status, error_type, finish_reason,
+                environment, tags_json, metadata_json,
+                content_captured, prompt_json, response_text, created_at
+            ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?
+            )
+            ON CONFLICT (tenant_id, project_id, event_id) DO NOTHING
+        """
+        params = (
+            row_id,
+            event.event_id,
+            event.schema_version,
+            event.tenant_id,
+            event.project_id,
+            event.trace_id,
+            event.request_id,
+            event.provider,
+            event.model,
+            event.integration_source,
+            ts_iso,
+            event.endpoint,
+            event.http_method,
+            event.request_status,
+            event.latency_ms,
+            event.input_tokens,
+            event.output_tokens,
+            event.total_tokens,
+            event.input_cost,
+            event.output_cost,
+            event.total_cost,
+            event.currency,
+            event.prompt_hash,
+            event.normalized_prompt_hash,
+            json.dumps(event.prompt_metadata, default=str),
+            event.response_status,
+            event.error_type,
+            event.finish_reason,
+            event.environment,
+            json.dumps(event.tags, default=str),
+            json.dumps(event.metadata, default=str),
+            1 if event.content_captured else 0,
+            prompt_json,
+            resp_text,
+            now_iso,
+        )
 
         try:
-            affected = self._db.execute(
-                """
-                INSERT INTO unified_events (
-                    id, event_id, schema_version, tenant_id, project_id,
-                    trace_id, request_id, provider, model, integration_source,
-                    timestamp, endpoint, http_method, request_status, latency_ms,
-                    input_tokens, output_tokens, total_tokens,
-                    input_cost, output_cost, total_cost, currency,
-                    prompt_hash, normalized_prompt_hash, prompt_metadata_json,
-                    response_status, error_type, finish_reason,
-                    environment, tags_json, metadata_json,
-                    content_captured, prompt_json, response_text, created_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?
-                )
-                ON CONFLICT (tenant_id, project_id, event_id) DO NOTHING
-                """,
-                (
-                    row_id,
-                    event.event_id,
-                    event.schema_version,
-                    event.tenant_id,
-                    event.project_id,
-                    event.trace_id,
-                    event.request_id,
-                    event.provider,
-                    event.model,
-                    event.integration_source,
-                    ts_iso,
-                    event.endpoint,
-                    event.http_method,
-                    event.request_status,
-                    event.latency_ms,
-                    event.input_tokens,
-                    event.output_tokens,
-                    event.total_tokens,
-                    event.input_cost,
-                    event.output_cost,
-                    event.total_cost,
-                    event.currency,
-                    event.prompt_hash,
-                    event.normalized_prompt_hash,
-                    json.dumps(event.prompt_metadata, default=str),
-                    event.response_status,
-                    event.error_type,
-                    event.finish_reason,
-                    event.environment,
-                    json.dumps(event.tags, default=str),
-                    json.dumps(event.metadata, default=str),
-                    1 if event.content_captured else 0,
-                    prompt_json,
-                    resp_text,
-                    now_iso,
-                ),
-            )
+            if conn is not None:
+                cur = conn.cursor()
+                cur.execute(_translate_placeholders(sql, self._db.dialect), params)
+                rc = getattr(cur, "rowcount", 0)
+                return (int(rc) if rc is not None else 0) > 0
+            affected = self._db.execute(sql, params)
             return affected > 0
         except Exception as exc:
             raise StorageError(f"Failed to persist unified event: {exc}") from exc

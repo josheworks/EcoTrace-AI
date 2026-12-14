@@ -193,9 +193,19 @@ class PlatformStore:
         environment: str = "production",
         retention_days: Optional[int] = None,
         capture_content_allowed: bool = False,
+        max_logical_requests: Optional[int] = None,
+        max_reported_tokens: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Project:
         """Create and persist a new tenant-scoped project."""
+        for label, qval in (
+            ("max_logical_requests", max_logical_requests),
+            ("max_reported_tokens", max_reported_tokens),
+        ):
+            if qval is not None:
+                if isinstance(qval, bool) or not isinstance(qval, int) or qval <= 0:
+                    raise StorageError(f"{label} must be a positive integer or None")
+
         effective_tenant = tenant_id
         if effective_tenant is None:
             # Create a dedicated isolated organization per top-level registration so tenants never share org_id
@@ -212,6 +222,8 @@ class PlatformStore:
             "environment": environment,
             "retention_days": retention_days,
             "capture_content_allowed": capture_content_allowed,
+            "max_logical_requests": max_logical_requests,
+            "max_reported_tokens": max_reported_tokens,
             "metadata": redact_secrets(metadata or {}),
         }
         if project_id is not None:
@@ -223,8 +235,9 @@ class PlatformStore:
                 """
                 INSERT INTO projects
                     (project_id, tenant_id, name, slug, owner_id, environment,
-                     retention_days, capture_content_allowed, created_at, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     retention_days, capture_content_allowed,
+                     max_logical_requests, max_reported_tokens, created_at, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     proj.project_id,
@@ -235,6 +248,8 @@ class PlatformStore:
                     proj.environment,
                     proj.retention_days,
                     1 if proj.capture_content_allowed else 0,
+                    proj.max_logical_requests,
+                    proj.max_reported_tokens,
                     proj.created_at.isoformat(),
                     json.dumps(proj.metadata, default=str),
                 ),
@@ -245,6 +260,9 @@ class PlatformStore:
 
     def _row_to_project(self, row: Any) -> Project:
         meta = json.loads(row["metadata"]) if row["metadata"] else {}
+        row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+        max_req = row["max_logical_requests"] if "max_logical_requests" in row_keys else None
+        max_tok = row["max_reported_tokens"] if "max_reported_tokens" in row_keys else None
         return Project(
             project_id=row["project_id"],
             tenant_id=row["tenant_id"] or "org_default",
@@ -254,6 +272,8 @@ class PlatformStore:
             environment=row["environment"] or "production",
             retention_days=row["retention_days"],
             capture_content_allowed=bool(row["capture_content_allowed"]),
+            max_logical_requests=int(max_req) if max_req is not None else None,
+            max_reported_tokens=int(max_tok) if max_tok is not None else None,
             created_at=_parse_dt(row["created_at"]) or datetime.now(timezone.utc),
             metadata=meta if isinstance(meta, dict) else {},
         )
@@ -302,8 +322,10 @@ class PlatformStore:
         retention_days: Any = _UNSET,
         capture_content_allowed: Optional[bool] = None,
         environment: Optional[str] = None,
+        max_logical_requests: Any = _UNSET,
+        max_reported_tokens: Any = _UNSET,
     ) -> Optional[Project]:
-        """Update retention, content capture, or environment policy within strict tenant scope."""
+        """Update retention, content capture, environment, or quota policy within strict tenant scope."""
         assignments: List[str] = []
         params: List[Any] = []
 
@@ -324,6 +346,17 @@ class PlatformStore:
                 raise StorageError("environment must be a non-empty string")
             assignments.append("environment = ?")
             params.append(clean_env[:64])
+
+        for col, qval in (
+            ("max_logical_requests", max_logical_requests),
+            ("max_reported_tokens", max_reported_tokens),
+        ):
+            if qval is not _UNSET:
+                if qval is not None:
+                    if isinstance(qval, bool) or not isinstance(qval, int) or qval <= 0:
+                        raise StorageError(f"{col} must be a positive integer or None")
+                assignments.append(f"{col} = ?")
+                params.append(qval)
 
         if not assignments:
             return self.get_project(project_id, tenant_id=tenant_id)

@@ -22,12 +22,13 @@ from ecotrace.platform import (
     DeploymentConfig,
     PersistentUsageLedger,
     PlatformStore,
+    QuotaPolicy,
     create_platform_router,
     create_proxy_router,
 )
 from ecotrace.platform.analytics import CloudAnalyticsEngine
 from ecotrace.platform.pipeline import CloudDetectionEngine, DetectionConfig, EventProcessingPipeline
-from ecotrace.platform.security import RateLimiter, install_security_handlers
+from ecotrace.platform.security import DatabaseRateLimiter, RateLimiter, install_security_handlers
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.database import DatabaseAdapter
 from ecotrace.storage.postgres import PostgresStorage
@@ -47,7 +48,7 @@ def create_app(
     allow_open_registration: Optional[bool] = None,
     db: Optional[DatabaseAdapter] = None,
     pg_connect_fn: Optional[Callable[[str], Any]] = None,
-    rate_limiter: Optional[RateLimiter] = None,
+    rate_limiter: Optional[Any] = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     cfg = deployment_config or DeploymentConfig.from_env()
@@ -106,14 +107,37 @@ def create_app(
         shared_db,
         cost_calculator=service.cost_calculator,
         detection_engine=detection_engine,
+        usage_ledger=usage_ledger,
     )
     analytics_engine = CloudAnalyticsEngine(
         shared_db, cost_calculator=service.cost_calculator
     )
-    effective_rate_limiter = rate_limiter or RateLimiter(
-        limit=cfg.rate_limit_requests,
-        window_seconds=cfg.rate_limit_window_seconds,
+    default_quota_policy: Optional[QuotaPolicy] = None
+    if (
+        cfg.default_max_logical_requests is not None
+        or cfg.default_max_reported_tokens is not None
+    ):
+        default_quota_policy = QuotaPolicy(
+            max_logical_requests=cfg.default_max_logical_requests,
+            max_reported_tokens=cfg.default_max_reported_tokens,
+        )
+
+    use_db_rate_limiter = cfg.rate_limit_backend == "database" or (
+        cfg.rate_limit_backend == "auto" and cfg.workers > 1
     )
+    if rate_limiter is not None:
+        effective_rate_limiter = rate_limiter
+    elif use_db_rate_limiter:
+        effective_rate_limiter = DatabaseRateLimiter(
+            shared_db,
+            limit=cfg.rate_limit_requests,
+            window_seconds=cfg.rate_limit_window_seconds,
+        )
+    else:
+        effective_rate_limiter = RateLimiter(
+            limit=cfg.rate_limit_requests,
+            window_seconds=cfg.rate_limit_window_seconds,
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -414,6 +438,7 @@ def create_app(
         usage_ledger=usage_ledger,
         pipeline=pipeline,
         analytics_engine=analytics_engine,
+        default_quota_policy=default_quota_policy,
         max_batch_size=cfg.max_batch_size,
         ingestion_timeout_seconds=cfg.ingestion_timeout_seconds,
     )
@@ -421,6 +446,8 @@ def create_app(
     proxy_router = create_proxy_router(
         platform_store=platform_store,
         pipeline=pipeline,
+        usage_ledger=usage_ledger,
+        default_quota_policy=default_quota_policy,
         default_upstream_url=cfg.proxy_upstream_url,
         default_timeout_seconds=cfg.proxy_timeout_seconds,
         default_max_retries=cfg.proxy_max_retries,

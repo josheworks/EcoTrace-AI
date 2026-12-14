@@ -25,6 +25,13 @@ services:
         value: "false"
       - key: ECOTRACE_WORKERS
         value: "2"
+      - key: ECOTRACE_RATE_LIMIT_BACKEND
+        value: database
+      # Render's managed reverse proxy connects from internal private/CGNAT space.
+      # _safe_client_ip() walks X-Forwarded-For right-to-left and stops at the first
+      # untrusted hop, rejecting client-spoofed headers. Narrow to exact LB CIDRs if known.
+      - key: ECOTRACE_TRUSTED_PROXIES
+        value: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
       - key: ECOTRACE_LOG_LEVEL
         value: INFO
 

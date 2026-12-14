@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from ecotrace.exceptions import StorageError
 from ecotrace.storage.base import BaseStorage
@@ -137,17 +138,61 @@ class PostgresStorage(BaseStorage):
             self._conn = self._connect_fn(self._dsn)
         return self._conn
 
-    def init_schema(self) -> None:
+    @staticmethod
+    def _is_connection_error(exc: BaseException) -> bool:
+        if isinstance(exc, (OSError, ConnectionError, BrokenPipeError, TimeoutError)):
+            return True
+        name = type(exc).__name__.lower()
+        return any(tok in name for tok in ("operational", "interface", "connection", "disconnect"))
+
+    @contextmanager
+    def _transaction(self) -> Iterator[Any]:
+        """Acquire connection under lock, commit on success, rollback and reset on failure."""
         with self._lock:
             conn = self._ensure_conn()
+            try:
+                yield conn
+                conn.commit()
+            except Exception as exc:
+                rollback_fn = getattr(conn, "rollback", None)
+                if callable(rollback_fn):
+                    try:
+                        rollback_fn()
+                    except Exception:
+                        pass
+                if (
+                    getattr(conn, "closed", False)
+                    or getattr(conn, "broken", False)
+                    or self._is_connection_error(exc)
+                ):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if self._conn is conn:
+                        self._conn = None
+                raise
+
+    def init_schema(self) -> None:
+        with self._transaction() as conn:
             cur = conn.cursor()
+            try:
+                cur.execute("SAVEPOINT sp_pg_storage_init")
+                cur.execute("SELECT pg_advisory_xact_lock(84291043)")
+                cur.execute("RELEASE SAVEPOINT sp_pg_storage_init")
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_pg_storage_init")
+                except Exception:
+                    pass
+                if "no such function" not in str(exc).lower():
+                    raise
             for stmt in [s.strip() for s in POSTGRES_SCHEMA_SQL.split(";") if s.strip()]:
                 cur.execute(stmt)
-            conn.commit()
 
     def save_event(self, event: RequestEvent) -> None:
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(
                 """
                 INSERT INTO request_events
@@ -180,11 +225,10 @@ class PostgresStorage(BaseStorage):
                     event.attempt_id,
                 ),
             )
-            self._conn.commit()
 
     def get_event(self, request_id: str) -> Optional[RequestEvent]:
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(
                 "SELECT request_id, session_id, project, timestamp, provider, model, "
                 "prompt, response, input_tokens, output_tokens, total_tokens, latency_ms, "
@@ -247,8 +291,8 @@ class PostgresStorage(BaseStorage):
             params.append(model)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.extend([limit, offset])
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(
                 f"SELECT request_id, session_id, project, timestamp, provider, model, "
                 f"prompt, response, input_tokens, output_tokens, total_tokens, latency_ms, "
@@ -280,8 +324,8 @@ class PostgresStorage(BaseStorage):
             clauses.append("model = %s")
             params.append(model)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(f"SELECT COUNT(*) FROM request_events {where}", tuple(params))
             row = cur.fetchone()
             return int(row[0]) if row else 0
@@ -493,8 +537,8 @@ class PostgresStorage(BaseStorage):
         )
 
     def save_trace(self, trace: Trace) -> None:
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(
                 """
                 INSERT INTO traces
@@ -529,57 +573,61 @@ class PostgresStorage(BaseStorage):
                 self._upsert_span(cur, span, trace_id=trace.trace_id)
                 for att in span.attempts:
                     self._upsert_attempt(cur, att, trace_id=trace.trace_id, span_id=span.span_id)
-            self._conn.commit()
 
     def save_span(self, span: Span) -> None:
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             self._upsert_span(cur, span)
             for att in span.attempts:
                 self._upsert_attempt(cur, att, trace_id=span.trace_id, span_id=span.span_id)
-            self._conn.commit()
 
     def save_attempt(self, attempt: ProviderAttempt) -> None:
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             self._upsert_attempt(cur, attempt)
-            self._conn.commit()
+
+    def _fetch_spans_map(self, cur: Any, trace_ids: List[str]) -> Dict[str, List[Span]]:
+        if not trace_ids:
+            return {}
+        placeholders = ", ".join(["%s"] * len(trace_ids))
+        cur.execute(
+            "SELECT span_id, trace_id, parent_span_id, name, kind, started_at, "
+            "ended_at, duration_ms, status, error_type, error_message, metadata "
+            f"FROM spans WHERE trace_id IN ({placeholders}) ORDER BY started_at ASC",
+            tuple(trace_ids),
+        )
+        span_rows = cur.fetchall()
+        cur.execute(
+            "SELECT attempt_id, trace_id, span_id, provider, model, attempt_number, "
+            "started_at, ended_at, latency_ms, ttft_ms, status, error_type, "
+            "error_message, is_retry, is_fallback, is_streaming, "
+            "reported_input_tokens, reported_output_tokens, reported_total_tokens, "
+            "usage_available, usage_source, estimated_input_tokens, "
+            "estimated_output_tokens, estimated_total_tokens, estimated_cost_usd, "
+            "request_hash, prompt, response, content_captured, metadata "
+            f"FROM provider_attempts WHERE trace_id IN ({placeholders}) "
+            "ORDER BY attempt_number ASC, started_at ASC",
+            tuple(trace_ids),
+        )
+        attempt_rows = cur.fetchall()
+        attempts_by_span: Dict[str, List[ProviderAttempt]] = {}
+        for ar in attempt_rows:
+            att = self._tuple_to_attempt(ar)
+            attempts_by_span.setdefault(att.span_id, []).append(att)
+        spans_by_trace: Dict[str, List[Span]] = {tid: [] for tid in trace_ids}
+        for sr in span_rows:
+            sp = self._tuple_to_span(sr, attempts_by_span.get(sr[0], []))
+            spans_by_trace.setdefault(sp.trace_id, []).append(sp)
+        return spans_by_trace
 
     def get_spans(self, trace_id: str) -> List[Span]:
-        with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                "SELECT span_id, trace_id, parent_span_id, name, kind, started_at, "
-                "ended_at, duration_ms, status, error_type, error_message, metadata "
-                "FROM spans WHERE trace_id = %s ORDER BY started_at ASC",
-                (trace_id,),
-            )
-            span_rows = cur.fetchall()
-            cur.execute(
-                "SELECT attempt_id, trace_id, span_id, provider, model, attempt_number, "
-                "started_at, ended_at, latency_ms, ttft_ms, status, error_type, "
-                "error_message, is_retry, is_fallback, is_streaming, "
-                "reported_input_tokens, reported_output_tokens, reported_total_tokens, "
-                "usage_available, usage_source, estimated_input_tokens, "
-                "estimated_output_tokens, estimated_total_tokens, estimated_cost_usd, "
-                "request_hash, prompt, response, content_captured, metadata "
-                "FROM provider_attempts WHERE trace_id = %s "
-                "ORDER BY attempt_number ASC, started_at ASC",
-                (trace_id,),
-            )
-            attempt_rows = cur.fetchall()
-            attempts_by_span: Dict[str, List[ProviderAttempt]] = {}
-            for ar in attempt_rows:
-                att = self._tuple_to_attempt(ar)
-                attempts_by_span.setdefault(att.span_id, []).append(att)
-            return [
-                self._tuple_to_span(sr, attempts_by_span.get(sr[0], []))
-                for sr in span_rows
-            ]
+        with self._transaction() as conn:
+            cur = conn.cursor()
+            return self._fetch_spans_map(cur, [trace_id]).get(trace_id, [])
 
     def get_trace(self, trace_id: str) -> Optional[Trace]:
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(
                 "SELECT trace_id, session_id, project, name, started_at, ended_at, "
                 "duration_ms, status, error_type, error_message, metadata, request_event_ids "
@@ -589,7 +637,7 @@ class PostgresStorage(BaseStorage):
             row = cur.fetchone()
             if row is None:
                 return None
-            spans = self.get_spans(trace_id)
+            spans = self._fetch_spans_map(cur, [trace_id]).get(trace_id, [])
             return self._tuple_to_trace(row, spans)
 
     def get_traces(
@@ -613,8 +661,8 @@ class PostgresStorage(BaseStorage):
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.extend([limit, offset])
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(
                 "SELECT trace_id, session_id, project, name, started_at, ended_at, "
                 f"duration_ms, status, error_type, error_message, metadata, request_event_ids "
@@ -622,7 +670,10 @@ class PostgresStorage(BaseStorage):
                 tuple(params),
             )
             rows = cur.fetchall()
-            return [self._tuple_to_trace(r, self.get_spans(r[0])) for r in rows]
+            if not rows:
+                return []
+            spans_map = self._fetch_spans_map(cur, [str(r[0]) for r in rows])
+            return [self._tuple_to_trace(r, spans_map.get(str(r[0]), [])) for r in rows]
 
     def count_traces(
         self,
@@ -642,8 +693,8 @@ class PostgresStorage(BaseStorage):
             clauses.append("status = %s")
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(f"SELECT COUNT(*) FROM traces {where}", tuple(params))
             row = cur.fetchone()
             return int(row[0]) if row else 0
@@ -669,8 +720,8 @@ class PostgresStorage(BaseStorage):
             params.append(provider)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.extend([limit, offset])
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(
                 "SELECT attempt_id, trace_id, span_id, provider, model, attempt_number, "
                 "started_at, ended_at, latency_ms, ttft_ms, status, error_type, "
@@ -689,8 +740,8 @@ class PostgresStorage(BaseStorage):
         cutoff_iso = (
             cutoff.astimezone(timezone.utc) if cutoff.tzinfo else cutoff.replace(tzinfo=timezone.utc)
         ).isoformat()
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute(
                 "DELETE FROM traces WHERE project = %s AND started_at < %s",
                 (project, cutoff_iso),
@@ -701,28 +752,30 @@ class PostgresStorage(BaseStorage):
                 (project, cutoff_iso),
             )
             deleted_e = cur.rowcount or 0
-            self._conn.commit()
             return deleted_t + deleted_e
 
     def delete_project_data(self, project: str) -> int:
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute("DELETE FROM traces WHERE project = %s", (project,))
             deleted_t = cur.rowcount or 0
             cur.execute("DELETE FROM request_events WHERE project = %s", (project,))
             deleted_e = cur.rowcount or 0
-            self._conn.commit()
             return deleted_t + deleted_e
 
     def clear(self) -> None:
-        with self._lock:
-            cur = self._conn.cursor()
+        with self._transaction() as conn:
+            cur = conn.cursor()
             cur.execute("DELETE FROM provider_attempts")
             cur.execute("DELETE FROM spans")
             cur.execute("DELETE FROM traces")
             cur.execute("DELETE FROM request_events")
-            self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None

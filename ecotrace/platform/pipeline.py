@@ -15,6 +15,11 @@ from ecotrace.events.validation import validate_and_normalize_event
 from ecotrace.impact.cost import CostCalculator
 from ecotrace.platform.event_store import CloudTelemetryRepository
 from ecotrace.platform.models import Project
+from ecotrace.platform.usage import (
+    PersistentUsageLedger,
+    QuotaPolicy,
+    QuotaStatus,
+)
 from ecotrace.storage.database import DatabaseAdapter
 from ecotrace.utils.sanitization import RedactionConfig, sanitize_error_message
 
@@ -90,6 +95,9 @@ class IngestionResult:
     tenant_id: str
     project_id: str
     detections_triggered: int = 0
+    quota_exceeded: bool = False
+    quota_reason: Optional[str] = None
+    quota_status: Optional[QuotaStatus] = None
 
 
 def _prompt_to_text(prompt: Any) -> str:
@@ -388,10 +396,12 @@ class EventProcessingPipeline:
         redaction_config: Optional[RedactionConfig] = None,
         background_detection: bool = False,
         detection_engine: Optional[CloudDetectionEngine] = None,
+        usage_ledger: Optional[PersistentUsageLedger] = None,
     ) -> None:
         self._db = db
         self._repo = CloudTelemetryRepository(db)
         self._redaction_config = redaction_config
+        self._usage_ledger = usage_ledger
         self._detection = detection_engine or CloudDetectionEngine(
             db, cost_calculator=cost_calculator
         )
@@ -432,19 +442,92 @@ class EventProcessingPipeline:
             finally:
                 self._queue.task_done()
 
-    def process_unified_event(self, event: UnifiedEvent) -> IngestionResult:
-        """Idempotently persist an already-validated UnifiedEvent and run detections."""
-        inserted = self._repo.insert_event_idempotent(event)
-        detections_triggered = 0
-        if inserted:
-            if self._background and self._queue is not None:
-                try:
-                    self._queue.put_nowait(event)
-                except queue.Full:
-                    detections_triggered = self._detection.process_event(event)
-            else:
-                detections_triggered = self._detection.process_event(event)
+    def _dispatch_detections(self, event: UnifiedEvent) -> int:
+        if self._background and self._queue is not None:
+            try:
+                self._queue.put_nowait(event)
+                return 0
+            except queue.Full:
+                return self._detection.process_event(event)
+        return self._detection.process_event(event)
 
+    def process_unified_event(self, event: UnifiedEvent) -> IngestionResult:
+        """Idempotently persist an already-validated UnifiedEvent, record usage, and run detections."""
+        if self._usage_ledger is not None:
+            with self._db.connection() as conn:
+                inserted = self._repo.insert_event_idempotent(event, conn=conn)
+                if inserted:
+                    self._usage_ledger.record_unified_event(event, conn=conn)
+        else:
+            inserted = self._repo.insert_event_idempotent(event)
+        detections_triggered = self._dispatch_detections(event) if inserted else 0
+
+        return IngestionResult(
+            event_id=event.event_id,
+            accepted=True,
+            duplicate_replay=not inserted,
+            tenant_id=event.tenant_id,
+            project_id=event.project_id,
+            detections_triggered=detections_triggered,
+        )
+
+    def process_unified_event_with_quota(
+        self,
+        event: UnifiedEvent,
+        *,
+        project: Project,
+        default_policy: Optional[QuotaPolicy] = None,
+        usage_ledger: Optional[PersistentUsageLedger] = None,
+    ) -> IngestionResult:
+        """Atomically enforce project quota, persist event, and record usage across workers."""
+        ledger = usage_ledger or self._usage_ledger
+        if ledger is None:
+            return self.process_unified_event(event)
+
+        policy = ledger.resolve_effective_quota(project, default_policy)
+        inserted = False
+        with ledger.atomic_project_transaction(project.project_id) as conn:
+            already_recorded, status = ledger.check_quota_and_replay_on_conn(
+                conn, project.project_id, event.event_id, policy
+            )
+            if not already_recorded and status is not None and not status.allowed:
+                return IngestionResult(
+                    event_id=event.event_id,
+                    accepted=False,
+                    duplicate_replay=False,
+                    tenant_id=event.tenant_id,
+                    project_id=event.project_id,
+                    detections_triggered=0,
+                    quota_exceeded=True,
+                    quota_reason=status.reason,
+                    quota_status=status,
+                )
+            inserted = self._repo.insert_event_idempotent(event, conn=conn)
+            if inserted:
+                ledger.record_unified_event(event, conn=conn)
+
+        detections_triggered = self._dispatch_detections(event) if inserted else 0
+        return IngestionResult(
+            event_id=event.event_id,
+            accepted=True,
+            duplicate_replay=not inserted,
+            tenant_id=event.tenant_id,
+            project_id=event.project_id,
+            detections_triggered=detections_triggered,
+        )
+
+    def finalize_proxy_event(self, event: UnifiedEvent) -> IngestionResult:
+        """Finalize a proxy UnifiedEvent, updating any pending quota slot atomically."""
+        if self._usage_ledger is None:
+            return self.process_unified_event(event)
+
+        inserted = False
+        with self._usage_ledger.atomic_project_transaction(event.project_id) as conn:
+            inserted = self._repo.insert_event_idempotent(event, conn=conn)
+            if inserted:
+                self._usage_ledger.finalize_proxy_event_on_conn(conn, event)
+
+        detections_triggered = self._dispatch_detections(event) if inserted else 0
         return IngestionResult(
             event_id=event.event_id,
             accepted=True,
@@ -469,6 +552,29 @@ class EventProcessingPipeline:
             redaction_config=self._redaction_config,
         )
         return self.process_unified_event(event)
+
+    def process_raw_event_with_quota(
+        self,
+        payload: Dict[str, Any],
+        *,
+        project: Project,
+        default_policy: Optional[QuotaPolicy] = None,
+        usage_ledger: Optional[PersistentUsageLedger] = None,
+    ) -> IngestionResult:
+        """Validate, normalize, redact, atomically check quota, persist, and detect."""
+        event = validate_and_normalize_event(
+            payload,
+            tenant_id=project.tenant_id,
+            project_id=project.project_id,
+            allow_content_capture=project.capture_content_allowed,
+            redaction_config=self._redaction_config,
+        )
+        return self.process_unified_event_with_quota(
+            event,
+            project=project,
+            default_policy=default_policy,
+            usage_ledger=usage_ledger,
+        )
 
     def flush(self, timeout: float = 5.0) -> None:
         if self._queue is not None:

@@ -15,6 +15,7 @@ from ecotrace.platform.models import (
     Project,
     User,
 )
+from ecotrace.platform.security import DatabaseRateLimiter, RateLimiter
 from ecotrace.platform.store import PlatformStore, hash_api_key
 from ecotrace.platform.usage import PersistentUsageLedger, QuotaPolicy, QuotaStatus
 
@@ -34,5 +35,7 @@ __all__ = [
     "PersistentUsageLedger",
     "QuotaPolicy",
     "QuotaStatus",
+    "RateLimiter",
+    "DatabaseRateLimiter",
     "enforce_retention",
 ]

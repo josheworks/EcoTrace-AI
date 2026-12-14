@@ -15,7 +15,11 @@ EcoTrace includes a ready-to-use `render.yaml` blueprint for Render:
    ecotrace serve --host 0.0.0.0 --port 8000 --workers 2
    ```
 4. Health check endpoint: `GET /api/v1/health` (verifies database connectivity, returns `200` or `503`).
-5. Migrations run automatically and idempotently on startup (`schema_migrations` versions `100`, `101`, `102`).
+5. Migrations run automatically and idempotently on startup (`schema_migrations` versions `100`, `101`, `102`, `103`).
+6. Multi-worker rate limiting & proxy headers:
+   - `render.yaml` configures `ECOTRACE_RATE_LIMIT_BACKEND=database` (using `rate_limit_buckets` in PostgreSQL) so `ECOTRACE_WORKERS=2` shares rate-limit counters across workers.
+   - `ECOTRACE_TRUSTED_PROXIES` is configured for Render's internal reverse-proxy CIDRs (`10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10`); `_safe_client_ip()` walks `X-Forwarded-For` right-to-left and ignores spoofed client headers.
+   - **Single-worker limitation:** If you set `ECOTRACE_RATE_LIMIT_BACKEND=memory` or use `ECOTRACE_STORAGE_BACKEND=sqlite`, run with `ECOTRACE_WORKERS=1` to avoid per-process rate-limit splitting and SQLite write contention.
 
 ## Self-Hosted (Docker)
 1. Set `ECOTRACE_ADMIN_TOKEN` to protect organization and project registration (`/api/v1/organizations`, `/api/v1/projects`).
@@ -47,6 +51,10 @@ EcoTrace includes a ready-to-use `render.yaml` blueprint for Render:
 | `ECOTRACE_MAX_BATCH_SIZE` | `100` | Maximum events per `/api/v1/ingest/batch` request |
 | `ECOTRACE_RATE_LIMIT_REQUESTS` | `120` | Sliding-window request limit per key/IP |
 | `ECOTRACE_RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate limit window in seconds |
+| `ECOTRACE_RATE_LIMIT_BACKEND` | `auto` | `auto` (`database` when `workers > 1`), `memory`, or `database` |
+| `ECOTRACE_TRUSTED_PROXIES` | — | Comma-separated proxy CIDRs/IPs trusted for right-to-left `X-Forwarded-For` |
+| `ECOTRACE_DEFAULT_MAX_LOGICAL_REQUESTS` | — | Optional default per-project logical request quota |
+| `ECOTRACE_DEFAULT_MAX_REPORTED_TOKENS` | — | Optional default per-project reported token quota |
 | `ECOTRACE_INGESTION_TIMEOUT_SECONDS` | `10.0` | Timeout per ingestion request in seconds |
 | `ECOTRACE_SIMILARITY_THRESHOLD` | `0.65` | Cosine similarity threshold for `semantic_similarity` |
 | `ECOTRACE_RETENTION_DAYS` | — | Optional retention window in days |

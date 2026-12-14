@@ -40,6 +40,9 @@ class DeploymentConfig:
     max_batch_size: int = 100
     rate_limit_requests: int = 120
     rate_limit_window_seconds: int = 60
+    rate_limit_backend: str = "auto"  # 'auto', 'memory', or 'database'
+    default_max_logical_requests: Optional[int] = None
+    default_max_reported_tokens: Optional[int] = None
     ingestion_timeout_seconds: float = 10.0
     workers: int = 1
     log_level: str = "INFO"
@@ -93,6 +96,17 @@ class DeploymentConfig:
                 ) from exc
             cleaned_proxies.append(item)
         self.trusted_proxies = cleaned_proxies
+        self.rate_limit_backend = str(self.rate_limit_backend or "auto").strip().lower()
+        if self.rate_limit_backend not in ("auto", "memory", "database"):
+            raise ConfigurationError(
+                f"Unsupported rate_limit_backend: {self.rate_limit_backend!r}; expected 'auto', 'memory', or 'database'"
+            )
+        for qname, qval in (
+            ("default_max_logical_requests", self.default_max_logical_requests),
+            ("default_max_reported_tokens", self.default_max_reported_tokens),
+        ):
+            if qval is not None and (isinstance(qval, bool) or not isinstance(qval, int) or qval <= 0):
+                raise ConfigurationError(f"{qname} must be a positive integer or None")
 
     @classmethod
     def from_env(cls) -> "DeploymentConfig":
@@ -107,6 +121,8 @@ class DeploymentConfig:
         allowed_upstreams = [u.strip() for u in raw_upstreams.split(",") if u.strip()]
         raw_trusted_proxies = os.environ.get("ECOTRACE_TRUSTED_PROXIES", "")
         trusted_proxies = [p.strip() for p in raw_trusted_proxies.split(",") if p.strip()]
+        raw_def_req = os.environ.get("ECOTRACE_DEFAULT_MAX_LOGICAL_REQUESTS")
+        raw_def_tok = os.environ.get("ECOTRACE_DEFAULT_MAX_REPORTED_TOKENS")
         return cls(
             mode=os.environ.get("ECOTRACE_MODE", "self_hosted"),
             host=os.environ.get("ECOTRACE_HOST", "127.0.0.1"),
@@ -136,6 +152,9 @@ class DeploymentConfig:
             rate_limit_window_seconds=int(
                 os.environ.get("ECOTRACE_RATE_LIMIT_WINDOW_SECONDS", "60")
             ),
+            rate_limit_backend=os.environ.get("ECOTRACE_RATE_LIMIT_BACKEND", "auto"),
+            default_max_logical_requests=int(raw_def_req) if raw_def_req else None,
+            default_max_reported_tokens=int(raw_def_tok) if raw_def_tok else None,
             ingestion_timeout_seconds=float(
                 os.environ.get("ECOTRACE_INGESTION_TIMEOUT_SECONDS", "10.0")
             ),

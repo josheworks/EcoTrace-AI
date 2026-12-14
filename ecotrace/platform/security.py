@@ -11,10 +11,12 @@ import uuid
 from collections import defaultdict, deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
+from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from ecotrace.storage.database import DatabaseAdapter, _translate_placeholders
 from ecotrace.utils.sanitization import sanitize_error_message
 
 _logger = logging.getLogger("ecotrace.api")
@@ -64,6 +66,73 @@ class RateLimiter:
             remaining = max(0, self.limit - len(dq))
             reset_after = max(1, int(self.window_seconds - (now - dq[0]))) if dq else self.window_seconds
             return True, remaining, reset_after
+
+
+class DatabaseRateLimiter:
+    """Multi-worker-safe rate limiter backed by DatabaseAdapter (PostgreSQL / SQLite)."""
+
+    def __init__(
+        self,
+        db: DatabaseAdapter,
+        limit: int = 120,
+        window_seconds: int = 60,
+    ) -> None:
+        self._db = db
+        self.limit = max(1, limit)
+        self.window_seconds = max(1, window_seconds)
+        self._lock = threading.Lock()
+        self._ops = 0
+        self._fallback = RateLimiter(limit=self.limit, window_seconds=self.window_seconds)
+
+    def check(self, key: str) -> Tuple[bool, int, int]:
+        """Atomically increment window counter in DB and return `(allowed, remaining, reset_after)`."""
+        now_epoch = int(time.time())
+        window_start = (now_epoch // self.window_seconds) * self.window_seconds
+        reset_after = max(1, (window_start + self.window_seconds) - now_epoch)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._ops += 1
+            should_prune = (self._ops % 256) == 0
+
+        try:
+            with self._db.connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    _translate_placeholders(
+                        """
+                        INSERT INTO rate_limit_buckets (bucket_key, window_start, request_count, updated_at)
+                        VALUES (?, ?, 1, ?)
+                        ON CONFLICT (bucket_key, window_start) DO UPDATE SET
+                            request_count = CASE
+                                WHEN rate_limit_buckets.request_count < ? THEN rate_limit_buckets.request_count + 1
+                                ELSE rate_limit_buckets.request_count
+                            END,
+                            updated_at = excluded.updated_at
+                        RETURNING request_count
+                        """,
+                        self._db.dialect,
+                    ),
+                    (key, window_start, now_iso, self.limit + 1),
+                )
+                row = cur.fetchone()
+                count = int(row[0]) if row is not None else 1
+                if should_prune:
+                    cur.execute(
+                        _translate_placeholders(
+                            "DELETE FROM rate_limit_buckets WHERE window_start < ?",
+                            self._db.dialect,
+                        ),
+                        (window_start - (self.window_seconds * 2),),
+                    )
+            if count > self.limit:
+                return False, 0, reset_after
+            return True, max(0, self.limit - count), reset_after
+        except Exception as exc:
+            _logger.warning(
+                "DatabaseRateLimiter fallback to local memory limiter: %s",
+                sanitize_error_message(exc),
+            )
+            return self._fallback.check(key)
 
 
 def build_error_payload(
@@ -166,7 +235,7 @@ def install_security_handlers(
     app: FastAPI,
     *,
     max_request_bytes: int = 1_048_576,
-    rate_limiter: Optional[RateLimiter] = None,
+    rate_limiter: Optional[Union[RateLimiter, DatabaseRateLimiter]] = None,
     trusted_proxies: Optional[Sequence[str]] = None,
 ) -> None:
     """Attach correlation IDs, request-size guards, security headers, structured logging, and safe error handlers."""
