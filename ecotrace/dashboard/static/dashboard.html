@@ -861,7 +861,7 @@
 </head>
 <body>
   <div id="app">
-    <div id="sidebarOverlay" class="sidebar-overlay" onclick="closeMobileSidebar()"></div>
+    <div id="sidebarOverlay" class="sidebar-overlay" data-action="close-mobile-sidebar"></div>
     <!-- Sidebar -->
     <aside id="appSidebar">
       <div class="brand">
@@ -876,91 +876,91 @@
 
       <ul class="nav-list">
         <li class="nav-item">
-          <a class="nav-link active" data-page="overview" onclick="navigate('overview')">
+          <a class="nav-link active" data-page="overview">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
             Overview
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="projects" onclick="navigate('projects')">
+          <a class="nav-link" data-page="projects">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2z"></path></svg>
             Projects
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="events" onclick="navigate('events')">
+          <a class="nav-link" data-page="events">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
             Events
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="detections" onclick="navigate('detections')">
+          <a class="nav-link" data-page="detections">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
             Detections
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="apikeys" onclick="navigate('apikeys')">
+          <a class="nav-link" data-page="apikeys">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg>
             API Keys
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="traces" onclick="navigate('traces')">
+          <a class="nav-link" data-page="traces">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
             Trace Explorer
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="providers" onclick="navigate('providers')">
+          <a class="nav-link" data-page="providers">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"></path><path d="M2 17l10 5 10-5"></path><path d="M2 12l10 5 10-5"></path></svg>
             Provider Analytics
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="intelligence" onclick="navigate('intelligence')">
+          <a class="nav-link" data-page="intelligence">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
             Workload Intelligence
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="optimizations" onclick="navigate('optimizations')">
+          <a class="nav-link" data-page="optimizations">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
             Optimization Center
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="requests" onclick="navigate('requests')">
+          <a class="nav-link" data-page="requests">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
             Requests
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="fingerprints" onclick="navigate('fingerprints')">
+          <a class="nav-link" data-page="fingerprints">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 0 0-10 10c0 4.42 2.87 8.17 6.84 9.5.5.08.66-.23.66-.5v-1.69c-2.77.6-3.36-1.34-3.36-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.87 1.52 2.34 1.07 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.92 0-1.11.38-2 1.03-2.71-.1-.25-.45-1.29.1-2.64 0 0 .84-.27 2.75 1.02.79-.22 1.65-.33 2.5-.33.85 0 1.71.11 2.5.33 1.91-1.29 2.75-1.02 2.75-1.02.55 1.35.2 2.39.1 2.64.65.71 1.03 1.6 1.03 2.71 0 3.82-2.34 4.66-4.57 4.91.36.31.69.92.69 1.85V21c0 .27.16.59.67.5C19.14 20.16 22 16.42 22 12A10 10 0 0 0 12 2z"></path></svg>
             Fingerprints
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="models" onclick="navigate('models')">
+          <a class="nav-link" data-page="models">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect><rect x="9" y="9" width="6" height="6"></rect><line x1="9" y1="1" x2="9" y2="4"></line><line x1="15" y1="1" x2="15" y2="4"></line><line x1="9" y1="20" x2="9" y2="23"></line><line x1="15" y1="20" x2="15" y2="23"></line><line x1="20" y1="9" x2="23" y2="9"></line><line x1="20" y1="14" x2="23" y2="14"></line><line x1="1" y1="9" x2="4" y2="9"></line><line x1="1" y1="14" x2="4" y2="14"></line></svg>
             Models
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="analytics" onclick="navigate('analytics')">
+          <a class="nav-link" data-page="analytics">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
             Analytics
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="recommendations" onclick="navigate('recommendations')">
+          <a class="nav-link" data-page="recommendations">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 14 14"></polyline></svg>
             Recommendations
           </a>
         </li>
         <li class="nav-item">
-          <a class="nav-link" data-page="settings" onclick="navigate('settings')">
+          <a class="nav-link" data-page="settings">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
             Settings
           </a>
@@ -975,7 +975,8 @@
         <div class="db-path-text" id="footerDbPath">ecotrace.db</div>
         <div style="margin-top: 8px; display: flex; gap: 4px;">
           <input id="sidebarApiKeyInput" type="password" placeholder="et_live_... Cloud Key" style="width: 100%; font-size: 11px; padding: 5px 7px; border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.08); color: #ffffff; border-radius: 4px;" />
-          <button class="btn btn-sm btn-primary" style="padding: 4px 8px; font-size: 11px;" onclick="saveCloudApiKey()">Use</button>
+          <button id="cloudSignInBtn" class="btn btn-sm btn-primary" style="padding: 4px 8px; font-size: 11px;" data-action="save-cloud-key">Use</button>
+          <button id="cloudSignOutBtn" class="btn btn-sm hidden" style="padding: 4px 8px; font-size: 11px;" data-action="sign-out">Out</button>
         </div>
       </div>
     </aside>
@@ -984,7 +985,7 @@
     <main>
       <header>
         <div class="header-left">
-          <button id="mobileMenuBtn" class="mobile-menu-btn" onclick="toggleMobileSidebar()" aria-label="Toggle navigation menu">
+          <button id="mobileMenuBtn" class="mobile-menu-btn" data-action="toggle-mobile-sidebar" aria-label="Toggle navigation menu">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
           </button>
           <div>
@@ -993,10 +994,10 @@
           </div>
         </div>
         <div class="header-controls">
-          <select id="projectFilterSelect" class="select" onchange="handleProjectChange()" title="Filter dashboard by EcoTrace project">
+          <select id="projectFilterSelect" class="select" title="Filter dashboard by EcoTrace project">
             <option value="all" selected>All Projects</option>
           </select>
-          <select id="timeRangeSelect" class="select" onchange="handleTimeRangeChange()">
+          <select id="timeRangeSelect" class="select">
             <option value="1h">Last 1 Hour</option>
             <option value="24h">Last 24 Hours</option>
             <option value="7d">Last 7 Days</option>
@@ -1007,14 +1008,14 @@
           <span id="liveStatusIndicator" class="kpi-badge badge-green" title="Automatic polling status">Live: 5s</span>
           <span id="lastUpdatedText" style="font-size: 12px; color: var(--text-muted); white-space: nowrap;">Last updated: -</span>
           <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-secondary); cursor: pointer;">
-            <input type="checkbox" id="autoRefreshToggle" checked onchange="toggleAutoRefresh()" />
+            <input type="checkbox" id="autoRefreshToggle" checked />
             Auto-refresh
           </label>
-          <button id="manualRefreshBtn" class="btn btn-sm" onclick="refreshCurrentPage(true)">
+          <button id="manualRefreshBtn" class="btn btn-sm" data-action="refresh-current-page">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
             Refresh
           </button>
-          <button id="seedBtn" class="btn btn-sm" onclick="seedSampleData()" title="Populate local demo telemetry (Local Mode only)">
+          <button id="seedBtn" class="btn btn-sm" data-action="seed-sample-data" title="Populate local demo telemetry (Local Mode only)">
             Seed Demo Data
           </button>
         </div>
@@ -1023,7 +1024,7 @@
         <span style="font-weight: 600;">Custom Date Range (UTC/Local):</span>
         <label>From <input id="customStartInput" class="input" type="datetime-local" style="padding: 4px 8px; font-size: 12px;" /></label>
         <label>To <input id="customEndInput" class="input" type="datetime-local" style="padding: 4px 8px; font-size: 12px;" /></label>
-        <button class="btn btn-sm btn-primary" onclick="applyCustomDateRange()">Apply Range</button>
+        <button class="btn btn-sm btn-primary" data-action="apply-custom-range">Apply Range</button>
       </div>
       <div id="globalLoadingBar" class="loading-bar hidden"></div>
 
@@ -1036,8 +1037,8 @@
               <div id="cloudAuthErrorMessage" style="font-size: 13px;"></div>
             </div>
             <div style="display: flex; gap: 8px; align-items: center;">
-              <button id="cloudRetryBtn" class="btn btn-sm btn-primary" onclick="retryCurrentPage()">Retry</button>
-              <button class="btn btn-sm" onclick="clearCloudAuthError()">Dismiss</button>
+              <button id="cloudRetryBtn" class="btn btn-sm btn-primary" data-action="retry-current-page">Retry</button>
+              <button class="btn btn-sm" data-action="clear-cloud-auth-error">Dismiss</button>
             </div>
           </div>
         </div>
@@ -1223,7 +1224,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect><rect x="9" y="9" width="6" height="6"></rect></svg>
                 Model Distribution Summary
               </div>
-              <button id="overviewModelsBtn" class="btn btn-sm" onclick="navigate('models')">View Full Models Comparison &rarr;</button>
+              <button id="overviewModelsBtn" class="btn btn-sm" data-action="nav-page" data-target-page="models">View Full Models Comparison &rarr;</button>
             </div>
             <div class="table-container" style="border: none;">
               <table id="overviewModelsTable">
@@ -1285,17 +1286,17 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         <section id="view-requests" class="hidden">
           <div class="toolbar">
             <div class="toolbar-left">
-              <input type="text" id="reqSearchInput" class="input" placeholder="Search Request ID, Prompt, Fingerprint..." style="width: 280px;" oninput="debounceRequestSearch()">
+              <input type="text" id="reqSearchInput" class="input" placeholder="Search Request ID, Prompt, Fingerprint..." style="width: 280px;">
               
-              <select id="reqProviderFilter" class="select" onchange="fetchRequests()">
+              <select id="reqProviderFilter" class="select">
                 <option value="all">All Providers</option>
               </select>
 
-              <select id="reqModelFilter" class="select" onchange="fetchRequests()">
+              <select id="reqModelFilter" class="select">
                 <option value="all">All Models</option>
               </select>
 
-              <select id="reqDuplicateFilter" class="select" onchange="fetchRequests()">
+              <select id="reqDuplicateFilter" class="select">
                 <option value="all">All Requests</option>
                 <option value="unique">Unique Only</option>
                 <option value="repeated">Repeated Only</option>
@@ -1303,14 +1304,14 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             </div>
 
             <div class="toolbar-right">
-              <select id="reqSortBy" class="select" onchange="fetchRequests()">
+              <select id="reqSortBy" class="select">
                 <option value="timestamp">Sort: Timestamp</option>
                 <option value="latency">Sort: Latency</option>
                 <option value="cost">Sort: Cost</option>
                 <option value="tokens">Sort: Total Tokens</option>
               </select>
 
-              <select id="reqSortOrder" class="select" onchange="fetchRequests()">
+              <select id="reqSortOrder" class="select">
                 <option value="desc">Descending</option>
                 <option value="asc">Ascending</option>
               </select>
@@ -1344,8 +1345,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
                 Showing <span id="reqPageRange">0-0</span> of <span id="reqTotalCount">0</span> records
               </div>
               <div style="display: flex; gap: 8px;">
-                <button class="btn btn-sm" id="reqPrevBtn" onclick="prevRequestPage()" disabled>&larr; Previous</button>
-                <button class="btn btn-sm" id="reqNextBtn" onclick="nextRequestPage()" disabled>Next &rarr;</button>
+                <button class="btn btn-sm" id="reqPrevBtn" data-action="prev-req-page" disabled>&larr; Previous</button>
+                <button class="btn btn-sm" id="reqNextBtn" data-action="next-req-page" disabled>Next &rarr;</button>
               </div>
             </div>
           </div>
@@ -1378,23 +1379,23 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
           <div class="toolbar">
             <div class="toolbar-left">
-              <input type="text" id="fpSearchInput" class="input" placeholder="Search fingerprint hash or prompt..." style="width: 280px;" oninput="debounceFingerprintSearch()">
-              <select id="fpProviderFilter" class="select" onchange="fetchFingerprints()">
+              <input type="text" id="fpSearchInput" class="input" placeholder="Search fingerprint hash or prompt..." style="width: 280px;">
+              <select id="fpProviderFilter" class="select">
                 <option value="all">All Providers</option>
               </select>
-              <select id="fpModelFilter" class="select" onchange="fetchFingerprints()">
+              <select id="fpModelFilter" class="select">
                 <option value="all">All Models</option>
               </select>
             </div>
             <div class="toolbar-right">
-              <select id="fpSortBy" class="select" onchange="fetchFingerprints()">
+              <select id="fpSortBy" class="select">
                 <option value="occurrences">Sort: Occurrences</option>
                 <option value="savings">Sort: Potential Savings</option>
                 <option value="tokens">Sort: Total Tokens</option>
                 <option value="cost">Sort: Total Cost</option>
                 <option value="last_seen">Sort: Last Seen</option>
               </select>
-              <select id="fpSortOrder" class="select" onchange="fetchFingerprints()">
+              <select id="fpSortOrder" class="select">
                 <option value="desc">Descending</option>
                 <option value="asc">Ascending</option>
               </select>
@@ -1610,19 +1611,19 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             <div class="card-header" style="flex-wrap: wrap; gap: 10px;">
               <div class="card-title">Logical Traces &amp; Tracked Requests</div>
               <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
-                <input id="traceSearchInput" type="text" class="input-sm" placeholder="Search trace, prompt, session..." oninput="debounceTraceSearch()" style="min-width: 200px;" />
-                <select id="traceProviderFilter" class="select-sm" onchange="state.tracePage = 0; fetchTraces()">
+                <input id="traceSearchInput" type="text" class="input-sm" placeholder="Search trace, prompt, session..." style="min-width: 200px;" />
+                <select id="traceProviderFilter" class="select-sm">
                   <option value="all">All Providers</option>
                 </select>
-                <select id="traceModelFilter" class="select-sm" onchange="state.tracePage = 0; fetchTraces()">
+                <select id="traceModelFilter" class="select-sm">
                   <option value="all">All Models</option>
                 </select>
-                <select id="traceDuplicateFilter" class="select-sm" onchange="state.tracePage = 0; fetchTraces()">
+                <select id="traceDuplicateFilter" class="select-sm">
                   <option value="all">All Requests</option>
                   <option value="unique">Unique Only</option>
                   <option value="repeated">Repeated Only</option>
                 </select>
-                <select id="traceStatusFilter" class="select-sm" onchange="state.tracePage = 0; fetchTraces()">
+                <select id="traceStatusFilter" class="select-sm">
                   <option value="all">All Statuses</option>
                   <option value="success">Success</option>
                   <option value="error">Error</option>
@@ -1653,15 +1654,15 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             <div class="card-footer" style="display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-muted);">
               <span>Showing <strong id="tracePageRange">0-0</strong> of <strong id="traceTotalCount">0</strong></span>
               <div style="display: flex; gap: 6px;">
-                <button id="tracePrevBtn" class="btn btn-sm" onclick="prevTracePage()" disabled>Previous</button>
-                <button id="traceNextBtn" class="btn btn-sm" onclick="nextTracePage()" disabled>Next</button>
+                <button id="tracePrevBtn" class="btn btn-sm" data-action="prev-trace-page" disabled>Previous</button>
+                <button id="traceNextBtn" class="btn btn-sm" data-action="next-trace-page" disabled>Next</button>
               </div>
             </div>
           </div>
           <div id="traceDetailCard" class="card hidden" style="margin-top: 16px;">
             <div class="card-header">
               <div class="card-title" id="traceDetailTitle">Trace Detail</div>
-              <button class="btn btn-sm" onclick="document.getElementById('traceDetailCard').classList.add('hidden')">Close</button>
+              <button class="btn btn-sm" data-action="close-trace-detail">Close</button>
             </div>
             <div class="card-body" id="traceDetailBody"></div>
           </div>
@@ -1766,7 +1767,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
                 <option value="success">Success</option>
                 <option value="error">Error</option>
               </select>
-              <button class="btn btn-sm" onclick="state.cloudEventPage=0; fetchCloudEvents();">Filter</button>
+              <button class="btn btn-sm" data-action="filter-cloud-events">Filter</button>
             </div>
           </div>
           <div class="card">
@@ -1794,9 +1795,9 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               </table>
             </div>
             <div class="card-body" style="display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--border);">
-              <button id="cloudEventsPrevBtn" class="btn btn-sm" onclick="prevCloudEventPage()" disabled>Previous</button>
+              <button id="cloudEventsPrevBtn" class="btn btn-sm" data-action="prev-cloud-event-page" disabled>Previous</button>
               <span id="cloudEventPageInfo" style="font-size: 12px; color: var(--text-muted);">Page 1</span>
-              <button id="cloudEventsNextBtn" class="btn btn-sm" onclick="nextCloudEventPage()" disabled>Next</button>
+              <button id="cloudEventsNextBtn" class="btn btn-sm" data-action="next-cloud-event-page" disabled>Next</button>
             </div>
           </div>
         </section>
@@ -1808,7 +1809,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               <div style="font-size: 13px; color: var(--text-secondary);">
                 Detections identify duplicate requests, similar prompts, and context inefficiencies. <strong>Detections are estimated opportunities, not verified savings.</strong>
               </div>
-              <select id="cloudDetectionTypeFilter" class="select" onchange="fetchCloudDetections()">
+              <select id="cloudDetectionTypeFilter" class="select">
                 <option value="">All Detection Types</option>
                 <option value="exact_duplicate">Exact Duplicate</option>
                 <option value="semantic_similarity">Semantic Similarity</option>
@@ -1839,7 +1840,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
               <label style="font-size: 12px;"><input type="checkbox" id="scopeDashboard" checked /> Dashboard</label>
               <label style="font-size: 12px;"><input type="checkbox" id="scopeAdmin" /> Admin</label>
               <input id="newKeyExpiryInput" class="input" type="number" min="1" placeholder="Expiry days (optional)" style="width: 160px;" />
-              <button class="btn btn-primary btn-sm" onclick="createCloudApiKey()">Create Key</button>
+              <button class="btn btn-primary btn-sm" data-action="create-cloud-key">Create Key</button>
             </div>
           </div>
           <div class="card" style="margin-bottom: 16px;">
@@ -1901,7 +1902,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
                 <input id="optMeasureTitle" class="input" type="text" placeholder="Optimization title (e.g. Cache rollout)" style="min-width: 220px;" />
                 <input id="optBaseHours" class="input" type="number" min="1" value="24" style="width: 110px;" title="Baseline hours before split" />
                 <input id="optAfterHours" class="input" type="number" min="1" value="1" style="width: 110px;" title="Recent optimized window hours" />
-                <button class="btn btn-primary btn-sm" onclick="measureCloudOptimization()">Measure Savings</button>
+                <button class="btn btn-primary btn-sm" data-action="measure-cloud-opt">Measure Savings</button>
               </div>
               <div id="cloudOptimizationRecords" style="margin-top: 12px;"></div>
             </div>
@@ -1942,8 +1943,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
               <div id="localStorageActions" style="display: flex; gap: 10px; align-items: center; border-top: 1px solid var(--border); padding-top: 14px;">
                 <span class="kpi-badge badge-amber">Demo / Local Only</span>
-                <button class="btn btn-sm" onclick="seedSampleData()">Seed Demo Sample Data</button>
-                <button class="btn btn-sm" style="color: var(--rose); border-color: var(--rose-border);" onclick="clearDatabase()">Clear All Stored Telemetry</button>
+                <button class="btn btn-sm" data-action="seed-sample-data">Seed Demo Sample Data</button>
+                <button class="btn btn-sm" style="color: var(--rose); border-color: var(--rose-border);" data-action="clear-database">Clear All Stored Telemetry</button>
               </div>
             </div>
           </div>
@@ -1992,14 +1993,14 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
   </div>
 
   <!-- ==================== SLIDE-OVER REQUEST DETAILS DRAWER ==================== -->
-  <div class="drawer-overlay" id="drawerOverlay" onclick="closeRequestDrawer()"></div>
+  <div class="drawer-overlay" id="drawerOverlay" data-action="close-request-drawer"></div>
   <div class="drawer" id="requestDrawer">
     <div class="drawer-header">
       <div style="display: flex; align-items: center; gap: 8px;">
         <span style="font-weight: 700; font-size: 15px;">Request Inspection</span>
         <span class="kpi-badge" id="drawerDupBadge">Unique Request</span>
       </div>
-      <button class="btn btn-sm" onclick="closeRequestDrawer()">&times; Close</button>
+      <button class="btn btn-sm" data-action="close-request-drawer">&times; Close</button>
     </div>
     <div class="drawer-body">
       <!-- Basic Information -->
@@ -2106,7 +2107,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       cloudEventPage: 0,
       cloudEventLimit: 25,
       cloudEventTotal: 0,
-      cloudApiKey: (typeof localStorage !== 'undefined' ? (localStorage.getItem('ecotrace_cloud_api_key') || '') : ''),
+      cloudApiKey: '',
+      csrfToken: '',
       searchTimer: null,
       traceSearchTimer: null,
       autoRefreshEnabled: true,
@@ -2346,10 +2348,13 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       } catch (_) {}
 
       if (res.status === 401) {
+        state.cloudApiKey = '';
+        state.csrfToken = '';
+        syncCloudModeUI();
         clearCloudTenantData();
         showCloudAuthError(
           'Cloud API Key Rejected (HTTP 401)',
-          detail || 'Your API key is missing, invalid, expired, or revoked. Enter an active et_live_... Cloud API key in the sidebar.'
+          detail || 'Your API key or session is missing, invalid, expired, or revoked. Enter an active et_live_... Cloud API key in the sidebar.'
         );
         setLiveStatus('Auth required (401)', 'badge-amber');
         return;
@@ -3045,7 +3050,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       }
 
       tbody.innerHTML = requests.map(r => `
-        <tr class="clickable-row" onclick="openRequestDetails('${escapeHtml(r.request_id)}')">
+        <tr class="clickable-row" data-request-id="${escapeHtml(r.request_id)}">
           <td style="color: var(--text-muted); font-size: 12px;">${formatTimestamp(r.timestamp)}</td>
           <td class="mono-cell" title="${escapeHtml(r.request_id)}">${escapeHtml(r.request_id.slice(0, 8))}...</td>
           <td><span class="kpi-badge badge-gray">${escapeHtml(r.provider)}</span></td>
@@ -3249,7 +3254,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
         }
 
         tbody.innerHTML = data.fingerprints.map(f => `
-          <tr class="clickable-row" onclick="filterRequestsByFingerprint('${escapeHtml(f.fingerprint)}')" title="Click to view all requests with this fingerprint">
+          <tr class="clickable-row" data-fingerprint="${escapeHtml(f.fingerprint)}" title="Click to view all requests with this fingerprint">
             <td class="mono-cell" style="font-weight: 600;">${escapeHtml(f.fingerprint.slice(0, 12))}...</td>
             <td>
               <span class="kpi-badge ${f.occurrences > 1 ? 'badge-amber' : 'badge-gray'}">${f.occurrences}</span>
@@ -3776,7 +3781,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             : `<span class="kpi-badge badge-green">Unique</span>`;
           const statusClass = t.status === 'success' ? 'badge-green' : (t.status === 'error' || t.status === 'timeout' ? 'badge-amber' : 'badge-gray');
           const sess = t.session_id ? t.session_id.slice(0, 8) + '...' : 'none';
-          return `<tr class="clickable-row" onclick="inspectTrace('${escapeHtml(t.trace_id)}')">
+          return `<tr class="clickable-row" data-trace-id="${escapeHtml(t.trace_id)}">
             <td style="font-size:12px;color:var(--text-muted);white-space:nowrap;">${formatTimestamp(t.started_at)}</td>
             <td><strong>${escapeHtml(t.name)}</strong><br><span class="mono-cell" style="font-size:11px;color:var(--text-muted);">${escapeHtml(t.trace_id.slice(0, 14))}</span></td>
             <td>${escapeHtml(t.project || 'default')}<br><span class="mono-cell" style="font-size:11px;color:var(--text-muted);">sess: ${escapeHtml(sess)}</span></td>
@@ -4401,7 +4406,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
 
     function cloudHeaders() {
       const h = { 'Content-Type': 'application/json' };
-      if (state.cloudApiKey) h['X-API-Key'] = state.cloudApiKey;
+      if (state.csrfToken) h['X-CSRF-Token'] = state.csrfToken;
+      if (state.cloudApiKey && state.cloudApiKey !== 'session') h['X-API-Key'] = state.cloudApiKey;
       return h;
     }
 
@@ -4411,9 +4417,11 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       const modeEl = document.getElementById('cloudModeLabel');
       if (modeEl) {
         modeEl.textContent = isCloudKey
-          ? 'Cloud Tenant Mode'
+          ? 'Cloud Session Active'
           : (isAuthRequiredMode() ? 'Cloud SaaS (Sign In)' : 'Local Mode');
       }
+      const signOutBtn = document.getElementById('cloudSignOutBtn');
+      if (signOutBtn) signOutBtn.classList.toggle('hidden', !isCloudKey);
       const seedBtn = document.getElementById('seedBtn');
       if (seedBtn) seedBtn.classList.toggle('hidden', restrictLocal);
       const localActions = document.getElementById('localStorageActions');
@@ -4430,24 +4438,70 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       });
     }
 
-    function saveCloudApiKey() {
+    async function saveCloudApiKey() {
       const inp = document.getElementById('sidebarApiKeyInput');
       const val = inp ? inp.value.trim() : '';
-      state.cloudApiKey = val;
-      state.lastLiveSignature = null;
       if (typeof localStorage !== 'undefined') {
-        if (val) localStorage.setItem('ecotrace_cloud_api_key', val);
-        else localStorage.removeItem('ecotrace_cloud_api_key');
+        localStorage.removeItem('ecotrace_cloud_api_key');
+      }
+      if (!val) {
+        await signOutCloudSession();
+        return;
       }
       clearCloudAuthError();
       if (isCloudOrSaasMode()) {
         clearCloudTenantData();
+      }
+      try {
+        const res = await fetch('/api/v1/auth/session', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ api_key: val })
+        });
+        if (!res.ok) {
+          state.cloudApiKey = '';
+          state.csrfToken = '';
+          syncCloudModeUI();
+          await handleCloudApiFailure(res, 'establish dashboard session');
+          return;
+        }
+        const sess = await res.json();
+        state.cloudApiKey = 'session';
+        state.csrfToken = sess.csrf_token || '';
+        state.lastLiveSignature = null;
+        if (inp) inp.value = '';
+      } catch (err) {
+        showCloudAuthError('Session Sign-In Failed', 'Network error while establishing secure dashboard session.');
+        return;
       }
       syncCloudModeUI();
       if (isCloudOrSaasMode() && LOCAL_ONLY_PAGES.has(state.currentPage)) {
         navigate('overview');
         return;
       }
+      refreshCurrentPage(true);
+    }
+
+    async function signOutCloudSession() {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('ecotrace_cloud_api_key');
+      }
+      try {
+        await fetch('/api/v1/auth/session', {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: cloudHeaders()
+        });
+      } catch (_) {}
+      state.cloudApiKey = '';
+      state.csrfToken = '';
+      state.lastLiveSignature = null;
+      const inp = document.getElementById('sidebarApiKeyInput');
+      if (inp) inp.value = '';
+      clearCloudAuthError();
+      clearCloudTenantData();
+      syncCloudModeUI();
       refreshCurrentPage(true);
     }
 
@@ -4484,8 +4538,8 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
           <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center; border-top: 1px solid var(--border); padding-top: 12px;">
             <input id="projPolicyRetDays" class="input" type="number" min="0" value="${p.retention_days ?? ''}" placeholder="Retention days" style="width: 140px;" />
             <label style="font-size: 12px;"><input type="checkbox" id="projPolicyCapture" ${p.capture_content_allowed ? 'checked' : ''} /> Allow content capture</label>
-            <button class="btn btn-sm btn-primary" onclick="updateCloudProjectPolicy()">Save Policy</button>
-            <button class="btn btn-sm" onclick="enforceCloudRetention()">Enforce Retention Now</button>
+            <button class="btn btn-sm btn-primary" data-action="update-project-policy">Save Policy</button>
+            <button class="btn btn-sm" data-action="enforce-retention">Enforce Retention Now</button>
           </div>`;
 
         const listRes = await fetch('/api/v1/projects', { headers: cloudHeaders() });
@@ -4706,7 +4760,7 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
             <td>${k.expires_at ? formatTimestamp(k.expires_at) : 'Never'}</td>
             <td>${k.last_used_at ? formatTimestamp(k.last_used_at) : 'Never'}</td>
             <td>
-              ${k.active ? `<button class="btn btn-sm" onclick="rotateCloudKey('${escapeHtml(k.key_id)}')">Rotate</button> <button class="btn btn-sm" style="color: var(--rose);" onclick="revokeCloudKey('${escapeHtml(k.key_id)}')">Revoke</button>` : '-'}
+              ${k.active ? `<button class="btn btn-sm" data-action="rotate-cloud-key" data-key-id="${escapeHtml(k.key_id)}">Rotate</button> <button class="btn btn-sm" style="color: var(--rose);" data-action="revoke-cloud-key" data-key-id="${escapeHtml(k.key_id)}">Revoke</button>` : '-'}
             </td>
           </tr>
         `).join('') : '<tr><td colspan="7" class="empty-state">No keys found.</td></tr>';
@@ -4801,12 +4855,118 @@ tracker = EcoTrace(api_key="et_live_...", endpoint=window.location.origin)</code
       }
     }
 
+    function bindDashboardEvents() {
+      document.addEventListener('click', (ev) => {
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!target) return;
+
+        const navLink = target.closest('.nav-link[data-page]');
+        if (navLink) {
+          const p = navLink.getAttribute('data-page');
+          if (p) navigate(p);
+          return;
+        }
+
+        const actionEl = target.closest('[data-action]');
+        if (actionEl) {
+          const action = actionEl.getAttribute('data-action');
+          if (action === 'close-mobile-sidebar') closeMobileSidebar();
+          else if (action === 'toggle-mobile-sidebar') toggleMobileSidebar();
+          else if (action === 'save-cloud-key') saveCloudApiKey();
+          else if (action === 'sign-out') signOutCloudSession();
+          else if (action === 'refresh-current-page') refreshCurrentPage(true);
+          else if (action === 'seed-sample-data') seedSampleData();
+          else if (action === 'apply-custom-range') applyCustomDateRange();
+          else if (action === 'retry-current-page') retryCurrentPage();
+          else if (action === 'clear-cloud-auth-error') clearCloudAuthError();
+          else if (action === 'nav-page') {
+            const p = actionEl.getAttribute('data-target-page');
+            if (p) navigate(p);
+          } else if (action === 'prev-req-page') prevRequestPage();
+          else if (action === 'next-req-page') nextRequestPage();
+          else if (action === 'prev-trace-page') prevTracePage();
+          else if (action === 'next-trace-page') nextTracePage();
+          else if (action === 'close-trace-detail') {
+            document.getElementById('traceDetailCard')?.classList.add('hidden');
+          } else if (action === 'filter-cloud-events') {
+            state.cloudEventPage = 0;
+            fetchCloudEvents();
+          } else if (action === 'prev-cloud-event-page') prevCloudEventPage();
+          else if (action === 'next-cloud-event-page') nextCloudEventPage();
+          else if (action === 'create-cloud-key') createCloudApiKey();
+          else if (action === 'measure-cloud-opt') measureCloudOptimization();
+          else if (action === 'clear-database') clearDatabase();
+          else if (action === 'close-request-drawer') closeRequestDrawer();
+          else if (action === 'update-project-policy') updateCloudProjectPolicy();
+          else if (action === 'enforce-retention') enforceCloudRetention();
+          else if (action === 'rotate-cloud-key') {
+            const kid = actionEl.getAttribute('data-key-id');
+            if (kid) rotateCloudKey(kid);
+          } else if (action === 'revoke-cloud-key') {
+            const kid = actionEl.getAttribute('data-key-id');
+            if (kid) revokeCloudKey(kid);
+          }
+          return;
+        }
+
+        const reqRow = target.closest('tr[data-request-id]');
+        if (reqRow) {
+          const rid = reqRow.getAttribute('data-request-id');
+          if (rid) openRequestDetails(rid);
+          return;
+        }
+        const fpRow = target.closest('tr[data-fingerprint]');
+        if (fpRow) {
+          const fp = fpRow.getAttribute('data-fingerprint');
+          if (fp) filterRequestsByFingerprint(fp);
+          return;
+        }
+        const trRow = target.closest('tr[data-trace-id]');
+        if (trRow) {
+          const tid = trRow.getAttribute('data-trace-id');
+          if (tid) inspectTrace(tid);
+        }
+      });
+
+      const byId = (id) => document.getElementById(id);
+      byId('projectFilterSelect')?.addEventListener('change', () => handleProjectChange());
+      byId('timeRangeSelect')?.addEventListener('change', () => handleTimeRangeChange());
+      byId('autoRefreshToggle')?.addEventListener('change', () => toggleAutoRefresh());
+      byId('reqSearchInput')?.addEventListener('input', () => debounceRequestSearch());
+      ['reqProviderFilter', 'reqModelFilter', 'reqDuplicateFilter', 'reqSortBy', 'reqSortOrder'].forEach(id => {
+        byId(id)?.addEventListener('change', () => fetchRequests());
+      });
+      byId('fpSearchInput')?.addEventListener('input', () => debounceFingerprintSearch());
+      ['fpProviderFilter', 'fpModelFilter', 'fpSortBy', 'fpSortOrder'].forEach(id => {
+        byId(id)?.addEventListener('change', () => fetchFingerprints());
+      });
+      byId('traceSearchInput')?.addEventListener('input', () => debounceTraceSearch());
+      ['traceProviderFilter', 'traceModelFilter', 'traceDuplicateFilter', 'traceStatusFilter'].forEach(id => {
+        byId(id)?.addEventListener('change', () => { state.tracePage = 0; fetchTraces(); });
+      });
+      byId('cloudDetectionTypeFilter')?.addEventListener('change', () => fetchCloudDetections());
+    }
+
+    async function initCloudAuthSession() {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem('ecotrace_cloud_api_key');
+      }
+      try {
+        const res = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.authenticated) {
+            state.cloudApiKey = 'session';
+            state.csrfToken = data.csrf_token || '';
+          }
+        }
+      } catch (_) {}
+    }
+
     // Initialize application on load
     window.addEventListener('DOMContentLoaded', async () => {
-      const inp = document.getElementById('sidebarApiKeyInput');
-      if (inp && state.cloudApiKey) {
-        inp.value = state.cloudApiKey;
-      }
+      bindDashboardEvents();
+      await initCloudAuthSession();
       syncCloudModeUI();
       await fetchProjectsList();
       navigate('overview');

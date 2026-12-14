@@ -87,7 +87,20 @@ class CloudEventExporter:
         self._timeout = max(0.1, timeout_seconds)
         self._max_retries = max(0, max_retries)
         self._backoff_base = max(0.01, retry_backoff_base)
-        self._send_fn = send_fn or _default_http_post
+        self._http_client: Any = None
+        if send_fn is not None:
+            self._send_fn = send_fn
+        else:
+            try:
+                import httpx
+
+                self._http_client = httpx.Client(
+                    timeout=self._timeout,
+                    limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                )
+                self._send_fn = self._pooled_http_post
+            except ImportError:
+                self._send_fn = _default_http_post
         self._on_error = on_error
         self._on_drop = on_drop
 
@@ -137,6 +150,19 @@ class CloudEventExporter:
         except queue.Full:
             self._record_drop(event_dict)
             return False
+
+    def _pooled_http_post(
+        self,
+        url: str,
+        headers: Dict[str, str],
+        payload_bytes: bytes,
+        timeout: float,
+    ) -> TransportResponse:
+        client = self._http_client
+        if client is None:
+            return _default_http_post(url, headers, payload_bytes, timeout)
+        resp = client.post(url, headers=headers, content=payload_bytes, timeout=timeout)
+        return TransportResponse(status_code=int(resp.status_code), body=resp.text)
 
     def _record_drop(self, event_dict: Dict[str, Any]) -> None:
         with self._lock:
@@ -324,6 +350,12 @@ class CloudEventExporter:
             self._thread.join(timeout=eff_timeout)
             if self._thread.is_alive():
                 self._abort_event.set()
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:

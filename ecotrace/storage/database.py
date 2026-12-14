@@ -88,12 +88,70 @@ def _default_pg_connect(dsn: str) -> Any:
     for mod_name in ("psycopg", "psycopg2"):
         try:
             mod = __import__(mod_name)
-            return mod.connect(normalized_dsn)
+            try:
+                return mod.connect(normalized_dsn, connect_timeout=10)
+            except TypeError:
+                return mod.connect(normalized_dsn)
         except ImportError:
             continue
     raise StorageError(
         "PostgreSQL backend requires 'psycopg' or 'psycopg2' installed."
     )
+
+
+_NON_TRANSIENT_SQL_MARKERS = (
+    "integrity",
+    "unique",
+    "constraint",
+    "syntax",
+    "permission",
+    "deadlock",
+    "canceled",
+    "statement timeout",
+    "no such",
+    "does not exist",
+)
+
+_TRANSIENT_PG_CONN_MARKERS = (
+    "connection is closed",
+    "connection closed",
+    "server closed the connection",
+    "terminating connection",
+    "broken pipe",
+    "eof detected",
+    "ssl syscall error",
+    "reset by peer",
+    "not connected",
+    "bad connection",
+    "consumed",
+)
+
+_MUTATING_SQL_RE = re.compile(
+    r"\b(insert|update|delete|merge|create|alter|drop|truncate|grant|revoke|call|do|nextval|setval|pg_advisory_|for\s+update|for\s+share)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_pg_error(exc: BaseException) -> bool:
+    """Return True strictly for transient connection/socket drops, never SQL/integrity errors."""
+    msg = str(exc).lower()
+    if any(tok in msg for tok in _NON_TRANSIENT_SQL_MARKERS):
+        return False
+    if isinstance(exc, (OSError, ConnectionError, BrokenPipeError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    if any(tok in msg for tok in _TRANSIENT_PG_CONN_MARKERS):
+        return True
+    return "operationalerror" in name or "interfaceerror" in name
+
+
+def _is_safe_readonly_sql(sql: str) -> bool:
+    """Return True strictly for pure read-only SELECT/WITH statements safe to retry once."""
+    stripped = re.sub(r"^(?:\s*--[^\n]*\n|\s*/\*.*?\*/\s*)*", "", sql, flags=re.DOTALL).strip()
+    upper = stripped.upper()
+    if not (upper.startswith("SELECT") or upper.startswith("WITH")):
+        return False
+    return _MUTATING_SQL_RE.search(stripped) is None
 
 
 class _DictRowWrapper(dict):
@@ -136,7 +194,7 @@ class DatabaseAdapter:
         pool_size: int = 5,
         max_overflow: int = 10,
         pool_timeout: float = 10.0,
-        pool_pre_ping_interval: float = 30.0,
+        pool_pre_ping_interval: float = 5.0,
         pool_max_age_seconds: float = 1800.0,
         run_migrations: bool = True,
     ) -> None:
@@ -208,8 +266,19 @@ class DatabaseAdapter:
         except Exception:
             return False
 
+    @staticmethod
+    def _pg_conn_unusable(conn: Any) -> bool:
+        if getattr(conn, "closed", False) or getattr(conn, "broken", False):
+            return True
+        info = getattr(conn, "info", None)
+        tx_status = getattr(info, "transaction_status", None) if info is not None else None
+        # psycopg TransactionStatus.INERROR == 3 or UNKNOWN == 4
+        if tx_status is not None and int(tx_status) in (3, 4):
+            return True
+        return False
+
     @contextmanager
-    def connection(self) -> Iterator[Any]:
+    def connection(self, *, _force_ping: bool = False) -> Iterator[Any]:
         """Acquire a connection inside a transaction; commits on exit, rolls back on error."""
         if self._closed:
             raise StorageError("DatabaseAdapter is closed")
@@ -246,18 +315,19 @@ class DatabaseAdapter:
 
                     now_m = time.monotonic()
                     if (
-                        getattr(cand, "closed", False)
-                        or getattr(cand, "broken", False)
+                        self._pg_conn_unusable(cand)
                         or (now_m - cand_created) > self._pool_max_age_seconds
                     ):
                         self._close_quietly(cand)
                         continue
 
                     if (
-                        self._pool_pre_ping_interval > 0
-                        and (now_m - cand_last_used) >= self._pool_pre_ping_interval
-                        and not self._ping_pg_conn(cand)
-                    ):
+                        _force_ping
+                        or (
+                            self._pool_pre_ping_interval > 0
+                            and (now_m - cand_last_used) >= self._pool_pre_ping_interval
+                        )
+                    ) and not self._ping_pg_conn(cand):
                         self._close_quietly(cand)
                         continue
 
@@ -286,8 +356,7 @@ class DatabaseAdapter:
                     if (
                         healthy
                         and not self._closed
-                        and not getattr(conn, "closed", False)
-                        and not getattr(conn, "broken", False)
+                        and not self._pg_conn_unusable(conn)
                     ):
                         try:
                             self._pg_pool.put_nowait((conn, created_at, time.monotonic()))
@@ -308,19 +377,35 @@ class DatabaseAdapter:
 
     def fetchone(self, sql: str, params: Sequence[Any] = ()) -> Any:
         translated = _translate_placeholders(sql, self.dialect)
-        with self.connection() as conn:
-            cur = conn.cursor()
-            cur.execute(translated, tuple(params))
-            row = cur.fetchone()
-            return _wrap_row(cur, row)
+        can_retry = self.dialect == "postgres" and _is_safe_readonly_sql(sql)
+        attempts = 2 if can_retry else 1
+        for attempt in range(attempts):
+            try:
+                with self.connection(_force_ping=(attempt > 0)) as conn:
+                    cur = conn.cursor()
+                    cur.execute(translated, tuple(params))
+                    row = cur.fetchone()
+                    return _wrap_row(cur, row)
+            except Exception as exc:
+                if can_retry and attempt == 0 and _is_transient_pg_error(exc):
+                    continue
+                raise
 
     def fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[Any]:
         translated = _translate_placeholders(sql, self.dialect)
-        with self.connection() as conn:
-            cur = conn.cursor()
-            cur.execute(translated, tuple(params))
-            rows = cur.fetchall()
-            return [_wrap_row(cur, r) for r in rows]
+        can_retry = self.dialect == "postgres" and _is_safe_readonly_sql(sql)
+        attempts = 2 if can_retry else 1
+        for attempt in range(attempts):
+            try:
+                with self.connection(_force_ping=(attempt > 0)) as conn:
+                    cur = conn.cursor()
+                    cur.execute(translated, tuple(params))
+                    rows = cur.fetchall()
+                    return [_wrap_row(cur, r) for r in rows]
+            except Exception as exc:
+                if can_retry and attempt == 0 and _is_transient_pg_error(exc):
+                    continue
+                raise
 
     def ping(self) -> bool:
         try:
@@ -355,6 +440,29 @@ class DatabaseAdapter:
         digest = hashlib.sha256(f"{namespace}:{identifier}".encode("utf-8")).digest()
         return int.from_bytes(digest[:8], "big", signed=True)
 
+    def try_acquire_pg_xact_lock(self, conn: Any, lock_key: int) -> bool:
+        """Non-blocking transaction-scoped PostgreSQL advisory lock (`pg_try_advisory_xact_lock`)."""
+        if self.dialect != "postgres":
+            return True
+        cur = conn.cursor()
+        try:
+            cur.execute("SAVEPOINT sp_try_xact_lock")
+            cur.execute(
+                _translate_placeholders("SELECT pg_try_advisory_xact_lock(?)", self.dialect),
+                (int(lock_key),),
+            )
+            row = cur.fetchone()
+            cur.execute("RELEASE SAVEPOINT sp_try_xact_lock")
+            return bool(row[0]) if row is not None else False
+        except Exception as exc:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_try_xact_lock")
+            except Exception:
+                pass
+            if "no such function" in str(exc).lower():
+                return True
+            raise
+
     def acquire_pg_xact_lock(self, conn: Any, lock_key: int) -> None:
         """Acquire a transaction-scoped PostgreSQL advisory lock on `conn`.
 
@@ -380,6 +488,25 @@ class DatabaseAdapter:
             if "no such function" in str(exc).lower():
                 return
             raise
+
+    def set_pg_statement_timeout(self, conn: Any, timeout_ms: int) -> None:
+        """Apply a bounded transaction-local statement_timeout on PostgreSQL safely."""
+        if self.dialect != "postgres" or timeout_ms <= 0:
+            return
+        safe_ms = max(100, min(300_000, int(timeout_ms)))
+        cur = conn.cursor()
+        try:
+            cur.execute("SAVEPOINT sp_pg_stmt_timeout")
+            cur.execute(f"SET LOCAL statement_timeout = {safe_ms}")
+            cur.execute("RELEASE SAVEPOINT sp_pg_stmt_timeout")
+        except Exception as exc:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_pg_stmt_timeout")
+            except Exception:
+                pass
+            msg = str(exc).lower()
+            if "syntax error" not in msg and "set" not in msg:
+                raise
 
     def run_migrations(self) -> None:
         """Apply ordered, idempotent SaaS & observability migrations for SQLite and PostgreSQL."""
@@ -501,6 +628,48 @@ class DatabaseAdapter:
                         self.dialect,
                     ),
                     (104, "analytics_and_usage_indexes", now_iso),
+                )
+
+            # Migration 105: Server-side Dashboard Sessions (HttpOnly + CSRF)
+            if 105 not in applied:
+                for stmt in _DASHBOARD_SESSION_STMTS:
+                    cur.execute(stmt)
+                cur.execute(
+                    _translate_placeholders(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
+                        self.dialect,
+                    ),
+                    (105, "dashboard_sessions", now_iso),
+                )
+
+            # Migration 106: Indexed system_prompt_hash on unified_events
+            if 106 not in applied:
+                self._safe_add_column(conn, "unified_events", "system_prompt_hash", "TEXT")
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ue_tenant_proj_syshash ON unified_events(tenant_id, project_id, system_prompt_hash);"
+                )
+                cur.execute(
+                    _translate_placeholders(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
+                        self.dialect,
+                    ),
+                    (106, "indexed_system_prompt_hash", now_iso),
+                )
+
+            # Migration 107: Composite latency analytics indexes on unified_events
+            if 107 not in applied:
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ue_tenant_proj_latency ON unified_events(tenant_id, project_id, latency_ms);"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ue_tenant_latency ON unified_events(tenant_id, latency_ms);"
+                )
+                cur.execute(
+                    _translate_placeholders(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
+                        self.dialect,
+                    ),
+                    (107, "analytics_latency_composite_indexes", now_iso),
                 )
 
     def get_applied_versions(self) -> List[int]:
@@ -834,4 +1003,23 @@ _ANALYTICS_INDEX_STMTS: List[str] = [
     "CREATE INDEX IF NOT EXISTS idx_ue_tenant_ts ON unified_events(tenant_id, timestamp DESC);",
     "CREATE INDEX IF NOT EXISTS idx_ue_tenant_proj_model_ts ON unified_events(tenant_id, project_id, provider, model, timestamp DESC);",
     "CREATE INDEX IF NOT EXISTS idx_usage_ledger_proj_status_time ON usage_ledger(project_id, status, trace_started_at);",
+]
+
+_DASHBOARD_SESSION_STMTS: List[str] = [
+    """
+    CREATE TABLE IF NOT EXISTS dashboard_sessions (
+        session_id         TEXT PRIMARY KEY,
+        session_token_hash TEXT NOT NULL UNIQUE,
+        key_id             TEXT NOT NULL REFERENCES api_keys(key_id) ON DELETE CASCADE,
+        tenant_id          TEXT NOT NULL,
+        project_id         TEXT NOT NULL,
+        csrf_token         TEXT NOT NULL,
+        created_at         TEXT NOT NULL,
+        expires_at         TEXT NOT NULL,
+        revoked            INTEGER NOT NULL DEFAULT 0
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_dash_sessions_hash ON dashboard_sessions(session_token_hash);",
+    "CREATE INDEX IF NOT EXISTS idx_dash_sessions_key ON dashboard_sessions(key_id);",
+    "CREATE INDEX IF NOT EXISTS idx_dash_sessions_expires ON dashboard_sessions(expires_at);",
 ]

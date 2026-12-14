@@ -1,0 +1,69 @@
+name: ADOMO Cloud CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-unit-and-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -e ".[dev,postgres]"
+      - name: Check trailing whitespace and patch hygiene
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.event.pull_request.base.sha }}" ]; then
+            git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            git diff --check "${{ github.event.before }}..HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            git diff --check HEAD~1..HEAD
+          else
+            git diff --check
+          fi
+      - name: Run unit, security, and hardening suite
+        run: pytest -q
+
+  test-postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: adomo_ci
+          POSTGRES_PASSWORD: adomo_ci_password
+          POSTGRES_DB: adomo_ci_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U adomo_ci -d adomo_ci_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -e ".[dev,postgres]"
+      - name: Run PostgreSQL live and DSN tests
+        env:
+          ECOTRACE_DATABASE_URL: postgresql://adomo_ci:adomo_ci_password@127.0.0.1:5432/adomo_ci_db
+        run: pytest tests/test_postgres_dsn.py tests/test_postgres_live.py tests/test_phase8_hardening.py -q
+
+  docker-build-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production container image
+        run: docker build --no-cache -t adomo-cloud:ci .

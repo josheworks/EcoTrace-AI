@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -345,9 +346,9 @@ class CloudDetectionEngine:
                 """
                 SELECT COUNT(*) AS cnt
                 FROM unified_events
-                WHERE tenant_id = ? AND project_id = ? AND prompt_metadata_json LIKE ?
+                WHERE tenant_id = ? AND project_id = ? AND system_prompt_hash = ?
                 """,
-                (event.tenant_id, event.project_id, f"%{sys_hash}%"),
+                (event.tenant_id, event.project_id, str(sys_hash)),
             )
             cnt = int(row["cnt"]) if row else 0
             if cnt >= self._config.min_repeated_system_prompt:
@@ -355,11 +356,11 @@ class CloudDetectionEngine:
                     """
                     SELECT event_id
                     FROM unified_events
-                    WHERE tenant_id = ? AND project_id = ? AND prompt_metadata_json LIKE ?
+                    WHERE tenant_id = ? AND project_id = ? AND system_prompt_hash = ?
                     ORDER BY timestamp ASC
                     LIMIT 50
                     """,
-                    (event.tenant_id, event.project_id, f"%{sys_hash}%"),
+                    (event.tenant_id, event.project_id, str(sys_hash)),
                 )
                 affected_sys_ids = [r["event_id"] for r in ev_rows] or [event.event_id]
                 self._repo.upsert_detection(
@@ -410,14 +411,22 @@ class EventProcessingPipeline:
             queue.Queue(maxsize=2000) if background_detection else None
         )
         self._worker: Optional[threading.Thread] = None
+        self._closing = threading.Event()
         self._stop = threading.Event()
+        self._cond = threading.Condition()
+        self._in_flight = 0
+        self._drained_count = 0
+        self._dropped_on_shutdown = 0
+        self._shutdown_deadline: Optional[float] = None
         if background_detection:
             self._start_worker()
 
     def _start_worker(self) -> None:
         if self._worker is not None and self._worker.is_alive():
             return
+        self._closing.clear()
         self._stop.clear()
+        self._shutdown_deadline = None
         self._worker = threading.Thread(
             target=self._run_worker,
             name="ecotrace-detection-worker",
@@ -425,25 +434,68 @@ class EventProcessingPipeline:
         )
         self._worker.start()
 
+    def _drain_unprocessed_on_exit(self) -> int:
+        if self._queue is None:
+            return 0
+        discarded = 0
+        while True:
+            try:
+                item = self._queue.get_nowait()
+                self._queue.task_done()
+                if item is not None:
+                    discarded += 1
+            except queue.Empty:
+                break
+        if discarded:
+            with self._cond:
+                self._dropped_on_shutdown += discarded
+                self._cond.notify_all()
+        return discarded
+
     def _run_worker(self) -> None:
         assert self._queue is not None
         while not self._stop.is_set():
+            if self._closing.is_set() and (
+                self._shutdown_deadline is not None
+                and time.monotonic() >= self._shutdown_deadline
+            ):
+                break
             try:
-                ev = self._queue.get(timeout=0.2)
+                ev = self._queue.get(timeout=0.05)
             except queue.Empty:
+                if self._closing.is_set():
+                    break
                 continue
             if ev is None:
                 self._queue.task_done()
-                break
+                with self._cond:
+                    self._cond.notify_all()
+                if self._closing.is_set() and self._queue.empty():
+                    break
+                continue
+            with self._cond:
+                self._in_flight += 1
             try:
                 self._detection.process_event(ev)
+                with self._cond:
+                    self._drained_count += 1
             except Exception as exc:
                 _logger.warning("Background detection error: %s", sanitize_error_message(exc))
             finally:
                 self._queue.task_done()
+                with self._cond:
+                    self._in_flight = max(0, self._in_flight - 1)
+                    self._cond.notify_all()
+        if self._closing.is_set():
+            self._drain_unprocessed_on_exit()
 
     def _dispatch_detections(self, event: UnifiedEvent) -> int:
-        if self._background and self._queue is not None:
+        if (
+            self._background
+            and self._queue is not None
+            and not self._closing.is_set()
+            and not self._stop.is_set()
+        ):
             try:
                 self._queue.put_nowait(event)
                 return 0
@@ -478,6 +530,7 @@ class EventProcessingPipeline:
         project: Project,
         default_policy: Optional[QuotaPolicy] = None,
         usage_ledger: Optional[PersistentUsageLedger] = None,
+        statement_timeout_ms: Optional[int] = None,
     ) -> IngestionResult:
         """Atomically enforce project quota, persist event, and record usage across workers."""
         ledger = usage_ledger or self._usage_ledger
@@ -486,7 +539,9 @@ class EventProcessingPipeline:
 
         policy = ledger.resolve_effective_quota(project, default_policy)
         inserted = False
-        with ledger.atomic_project_transaction(project.project_id) as conn:
+        with ledger.atomic_project_transaction(
+            project.project_id, statement_timeout_ms=statement_timeout_ms
+        ) as conn:
             already_recorded, status = ledger.check_quota_and_replay_on_conn(
                 conn, project.project_id, event.event_id, policy
             )
@@ -560,6 +615,7 @@ class EventProcessingPipeline:
         project: Project,
         default_policy: Optional[QuotaPolicy] = None,
         usage_ledger: Optional[PersistentUsageLedger] = None,
+        statement_timeout_ms: Optional[int] = None,
     ) -> IngestionResult:
         """Validate, normalize, redact, atomically check quota, persist, and detect."""
         event = validate_and_normalize_event(
@@ -574,17 +630,55 @@ class EventProcessingPipeline:
             project=project,
             default_policy=default_policy,
             usage_ledger=usage_ledger,
+            statement_timeout_ms=statement_timeout_ms,
         )
 
-    def flush(self, timeout: float = 5.0) -> None:
-        if self._queue is not None:
-            self._queue.join()
+    def stats(self) -> Dict[str, Any]:
+        with self._cond:
+            return {
+                "background": bool(self._background),
+                "pending_count": self._queue.qsize() if self._queue is not None else 0,
+                "in_flight": self._in_flight,
+                "drained_count": self._drained_count,
+                "dropped_on_shutdown": self._dropped_on_shutdown,
+                "closing": self._closing.is_set(),
+                "worker_alive": bool(self._worker is not None and self._worker.is_alive()),
+            }
 
-    def stop(self, timeout: float = 5.0) -> None:
-        self._stop.set()
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait up to `timeout` seconds for queued and in-flight background detections to finish."""
+        if self._queue is None:
+            return True
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._cond:
+            while (not self._queue.empty()) or self._in_flight > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._cond.wait(timeout=min(0.05, rem))
+            return True
+
+    def stop(self, timeout: float = 5.0) -> Dict[str, Any]:
+        """Drain queued detections within bounded `timeout` without deadlocking on full queues."""
+        eff_timeout = max(0.05, float(timeout))
+        if self._shutdown_deadline is None:
+            self._shutdown_deadline = time.monotonic() + eff_timeout
+        self._closing.set()
+        with self._cond:
+            self._cond.notify_all()
         if self._queue is not None and self._worker is not None and self._worker.is_alive():
-            try:
-                self._queue.put(None, timeout=0.5)
-            except queue.Full:
-                pass
-            self._worker.join(timeout=timeout)
+            self._worker.join(timeout=eff_timeout)
+            if self._worker.is_alive():
+                self._stop.set()
+                self._worker.join(timeout=0.2)
+                self._drain_unprocessed_on_exit()
+        elif self._queue is not None and not self._queue.empty():
+            self._drain_unprocessed_on_exit()
+        st = self.stats()
+        if st["dropped_on_shutdown"] > 0:
+            _logger.warning(
+                "Pipeline shutdown reached timeout; drained=%d, unprocessed=%d",
+                st["drained_count"],
+                st["dropped_on_shutdown"],
+            )
+        return st

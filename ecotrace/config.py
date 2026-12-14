@@ -10,6 +10,19 @@ from ecotrace.exceptions import ConfigurationError
 from ecotrace.utils.sanitization import RedactionConfig
 
 
+def _sdk_env(ecotrace_name: str, default: Optional[str] = None) -> Optional[str]:
+    """Read `ECOTRACE_*` SDK env vars with `ADOMO_*` fallback compatibility."""
+    val = os.environ.get(ecotrace_name)
+    if val is not None:
+        return val
+    if ecotrace_name.startswith("ECOTRACE_"):
+        adomo_name = "ADOMO_" + ecotrace_name[len("ECOTRACE_") :]
+        adomo_val = os.environ.get(adomo_name)
+        if adomo_val is not None:
+            return adomo_val
+    return default
+
+
 @dataclass
 class EcoTraceConfig:
     """Configuration for the EcoTrace SDK.
@@ -113,35 +126,35 @@ class EcoTraceConfig:
 
     @classmethod
     def from_env(cls) -> EcoTraceConfig:
-        """Create configuration from environment variables."""
-        retention_raw = os.environ.get("ECOTRACE_RETENTION_DAYS")
+        """Create configuration from environment variables (`ECOTRACE_*` with `ADOMO_*` alias support)."""
+        retention_raw = _sdk_env("ECOTRACE_RETENTION_DAYS")
         retention_days = int(retention_raw) if retention_raw else None
         return cls(
-            api_key=os.environ.get("ECOTRACE_API_KEY"),
-            project=os.environ.get("ECOTRACE_PROJECT"),
-            storage=os.environ.get("ECOTRACE_STORAGE", "memory"),
-            storage_path=os.environ.get("ECOTRACE_STORAGE_PATH", "ecotrace.db"),
-            enabled=os.environ.get("ECOTRACE_ENABLED", "true").lower() == "true",
-            debug=os.environ.get("ECOTRACE_DEBUG", "false").lower() == "true",
+            api_key=_sdk_env("ECOTRACE_API_KEY"),
+            project=_sdk_env("ECOTRACE_PROJECT"),
+            storage=_sdk_env("ECOTRACE_STORAGE", "memory") or "memory",
+            storage_path=_sdk_env("ECOTRACE_STORAGE_PATH", "ecotrace.db") or "ecotrace.db",
+            enabled=(_sdk_env("ECOTRACE_ENABLED", "true") or "true").lower() == "true",
+            debug=(_sdk_env("ECOTRACE_DEBUG", "false") or "false").lower() == "true",
             capture_content=(
-                os.environ.get("ECOTRACE_CAPTURE_CONTENT", "false").lower() == "true"
+                (_sdk_env("ECOTRACE_CAPTURE_CONTENT", "false") or "false").lower() == "true"
             ),
             sanitize_content=(
-                os.environ.get("ECOTRACE_SANITIZE_CONTENT", "true").lower() == "true"
+                (_sdk_env("ECOTRACE_SANITIZE_CONTENT", "true") or "true").lower() == "true"
             ),
             allow_capture_override=(
-                os.environ.get("ECOTRACE_ALLOW_CAPTURE_OVERRIDE", "true").lower()
+                (_sdk_env("ECOTRACE_ALLOW_CAPTURE_OVERRIDE", "true") or "true").lower()
                 == "true"
             ),
-            fail_open=os.environ.get("ECOTRACE_FAIL_OPEN", "true").lower() == "true",
+            fail_open=(_sdk_env("ECOTRACE_FAIL_OPEN", "true") or "true").lower() == "true",
             retention_days=retention_days,
-            endpoint=os.environ.get("ECOTRACE_ENDPOINT") or None,
-            batch_size=int(os.environ.get("ECOTRACE_BATCH_SIZE", "20")),
-            flush_interval_seconds=float(os.environ.get("ECOTRACE_FLUSH_INTERVAL", "1.0")),
-            max_buffer_size=int(os.environ.get("ECOTRACE_MAX_BUFFER_SIZE", "1000")),
-            timeout_seconds=float(os.environ.get("ECOTRACE_TIMEOUT_SECONDS", "5.0")),
-            max_retries=int(os.environ.get("ECOTRACE_MAX_RETRIES", "3")),
-            environment=os.environ.get("ECOTRACE_ENVIRONMENT") or None,
+            endpoint=_sdk_env("ECOTRACE_ENDPOINT") or None,
+            batch_size=int(_sdk_env("ECOTRACE_BATCH_SIZE", "20") or "20"),
+            flush_interval_seconds=float(_sdk_env("ECOTRACE_FLUSH_INTERVAL", "1.0") or "1.0"),
+            max_buffer_size=int(_sdk_env("ECOTRACE_MAX_BUFFER_SIZE", "1000") or "1000"),
+            timeout_seconds=float(_sdk_env("ECOTRACE_TIMEOUT_SECONDS", "5.0") or "5.0"),
+            max_retries=int(_sdk_env("ECOTRACE_MAX_RETRIES", "3") or "3"),
+            environment=_sdk_env("ECOTRACE_ENVIRONMENT") or None,
         )
 
     def __repr__(self) -> str:

@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import json
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
-from ecotrace.exceptions import StorageError
+from ecotrace.exceptions import StorageError, TenantConflictError
 from ecotrace.storage.base import BaseStorage
-from ecotrace.storage.database import _default_pg_connect, normalize_postgres_dsn
+from ecotrace.storage.database import DatabaseAdapter, _default_pg_connect, normalize_postgres_dsn
 from ecotrace.storage.models import ProviderAttempt, RequestEvent, Span, Trace
 
 POSTGRES_SCHEMA_SQL = """
@@ -118,11 +118,13 @@ class PostgresStorage(BaseStorage):
         *,
         connect_fn: Optional[Callable[[str], Any]] = None,
         initialize_schema: bool = True,
+        db: Optional[DatabaseAdapter] = None,
     ) -> None:
         self._dsn = normalize_postgres_dsn(dsn)
         self._lock = threading.RLock()
         self._connect_fn = connect_fn or _default_pg_connect
-        self._conn = self._connect_fn(self._dsn)
+        self._db: Optional[DatabaseAdapter] = db
+        self._conn = None if db is not None else self._connect_fn(self._dsn)
         if initialize_schema:
             self.init_schema()
 
@@ -146,8 +148,18 @@ class PostgresStorage(BaseStorage):
         return any(tok in name for tok in ("operational", "interface", "connection", "disconnect"))
 
     @contextmanager
-    def _transaction(self) -> Iterator[Any]:
-        """Acquire connection under lock, commit on success, rollback and reset on failure."""
+    def _transaction(
+        self, external_conn: Optional[Any] = None, *, force_ping: bool = False
+    ) -> Iterator[Any]:
+        """Acquire connection under lock or shared DatabaseAdapter pool; commit on success, rollback on error."""
+        if external_conn is not None:
+            with nullcontext(external_conn) as c:
+                yield c
+            return
+        if self._db is not None:
+            with self._db.connection(_force_ping=force_ping) as conn:
+                yield conn
+            return
         with self._lock:
             conn = self._ensure_conn()
             try:
@@ -536,9 +548,93 @@ class PostgresStorage(BaseStorage):
             ),
         )
 
-    def save_trace(self, trace: Trace) -> None:
-        with self._transaction() as conn:
-            cur = conn.cursor()
+    def _verify_trace_write_ownership(self, cur: Any, trace: Trace) -> None:
+        target_proj = trace.project or "default"
+        cur.execute("SELECT project FROM traces WHERE trace_id = %s", (trace.trace_id,))
+        row = cur.fetchone()
+        if row is not None and ((row[0] or "default") != target_proj):
+            raise TenantConflictError(
+                f"Trace {trace.trace_id!r} belongs to another project"
+            )
+        for span in trace.spans:
+            cur.execute(
+                "SELECT s.trace_id, t.project FROM spans s "
+                "LEFT JOIN traces t ON t.trace_id = s.trace_id WHERE s.span_id = %s",
+                (span.span_id,),
+            )
+            s_row = cur.fetchone()
+            if s_row is not None:
+                owner_proj = s_row[1] or "default"
+                if owner_proj != target_proj or s_row[0] != trace.trace_id:
+                    raise TenantConflictError(
+                        f"Span {span.span_id!r} conflicts with another trace or project"
+                    )
+            for att in span.attempts:
+                cur.execute(
+                    "SELECT a.trace_id, t.project FROM provider_attempts a "
+                    "LEFT JOIN traces t ON t.trace_id = a.trace_id WHERE a.attempt_id = %s",
+                    (att.attempt_id,),
+                )
+                a_row = cur.fetchone()
+                if a_row is not None:
+                    owner_proj = a_row[1] or "default"
+                    if owner_proj != target_proj or a_row[0] != trace.trace_id:
+                        raise TenantConflictError(
+                            f"Attempt {att.attempt_id!r} conflicts with another trace or project"
+                        )
+
+    def _verify_span_write_ownership(self, cur: Any, span: Span) -> None:
+        cur.execute("SELECT project FROM traces WHERE trace_id = %s", (span.trace_id,))
+        t_row = cur.fetchone()
+        target_proj = (t_row[0] or "default") if t_row is not None else None
+        cur.execute(
+            "SELECT s.trace_id, t.project FROM spans s "
+            "LEFT JOIN traces t ON t.trace_id = s.trace_id WHERE s.span_id = %s",
+            (span.span_id,),
+        )
+        s_row = cur.fetchone()
+        if s_row is not None:
+            owner_proj = s_row[1] or "default"
+            if s_row[0] != span.trace_id or (target_proj is not None and owner_proj != target_proj):
+                raise TenantConflictError(
+                    f"Span {span.span_id!r} conflicts with another trace or project"
+                )
+        for att in span.attempts:
+            self._verify_attempt_write_ownership(
+                cur, att, expected_project=target_proj, expected_trace_id=span.trace_id
+            )
+
+    def _verify_attempt_write_ownership(
+        self,
+        cur: Any,
+        att: ProviderAttempt,
+        *,
+        expected_project: Optional[str] = None,
+        expected_trace_id: Optional[str] = None,
+    ) -> None:
+        trace_id = expected_trace_id or att.trace_id
+        target_proj = expected_project
+        if target_proj is None:
+            cur.execute("SELECT project FROM traces WHERE trace_id = %s", (trace_id,))
+            t_row = cur.fetchone()
+            target_proj = (t_row[0] or "default") if t_row is not None else None
+        cur.execute(
+            "SELECT a.trace_id, t.project FROM provider_attempts a "
+            "LEFT JOIN traces t ON t.trace_id = a.trace_id WHERE a.attempt_id = %s",
+            (att.attempt_id,),
+        )
+        a_row = cur.fetchone()
+        if a_row is not None:
+            owner_proj = a_row[1] or "default"
+            if a_row[0] != trace_id or (target_proj is not None and owner_proj != target_proj):
+                raise TenantConflictError(
+                    f"Attempt {att.attempt_id!r} conflicts with another trace or project"
+                )
+
+    def save_trace(self, trace: Trace, *, conn: Optional[Any] = None) -> None:
+        with self._transaction(conn) as tx_conn:
+            cur = tx_conn.cursor()
+            self._verify_trace_write_ownership(cur, trace)
             cur.execute(
                 """
                 INSERT INTO traces
@@ -546,13 +642,14 @@ class PostgresStorage(BaseStorage):
                      duration_ms, status, error_type, error_message, metadata, request_event_ids)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (trace_id) DO UPDATE SET
-                    ended_at = EXCLUDED.ended_at,
-                    duration_ms = EXCLUDED.duration_ms,
-                    status = EXCLUDED.status,
-                    error_type = EXCLUDED.error_type,
-                    error_message = EXCLUDED.error_message,
-                    metadata = EXCLUDED.metadata,
-                    request_event_ids = EXCLUDED.request_event_ids
+                    ended_at = excluded.ended_at,
+                    duration_ms = excluded.duration_ms,
+                    status = excluded.status,
+                    error_type = excluded.error_type,
+                    error_message = excluded.error_message,
+                    metadata = excluded.metadata,
+                    request_event_ids = excluded.request_event_ids
+                WHERE traces.project = excluded.project
                 """,
                 (
                     trace.trace_id,
@@ -569,21 +666,37 @@ class PostgresStorage(BaseStorage):
                     json.dumps(trace.request_event_ids, default=str),
                 ),
             )
+            if trace.spans:
+                keep_span_ids = [s.span_id for s in trace.spans]
+                ph_sp = ", ".join(["%s"] * len(keep_span_ids))
+                cur.execute(
+                    f"DELETE FROM spans WHERE trace_id = %s AND span_id NOT IN ({ph_sp})",
+                    (trace.trace_id, *keep_span_ids),
+                )
             for span in trace.spans:
                 self._upsert_span(cur, span, trace_id=trace.trace_id)
+                if span.attempts:
+                    keep_att_ids = [a.attempt_id for a in span.attempts]
+                    ph_att = ", ".join(["%s"] * len(keep_att_ids))
+                    cur.execute(
+                        f"DELETE FROM provider_attempts WHERE span_id = %s AND attempt_id NOT IN ({ph_att})",
+                        (span.span_id, *keep_att_ids),
+                    )
                 for att in span.attempts:
                     self._upsert_attempt(cur, att, trace_id=trace.trace_id, span_id=span.span_id)
 
-    def save_span(self, span: Span) -> None:
-        with self._transaction() as conn:
-            cur = conn.cursor()
+    def save_span(self, span: Span, *, conn: Optional[Any] = None) -> None:
+        with self._transaction(conn) as tx_conn:
+            cur = tx_conn.cursor()
+            self._verify_span_write_ownership(cur, span)
             self._upsert_span(cur, span)
             for att in span.attempts:
                 self._upsert_attempt(cur, att, trace_id=span.trace_id, span_id=span.span_id)
 
-    def save_attempt(self, attempt: ProviderAttempt) -> None:
-        with self._transaction() as conn:
-            cur = conn.cursor()
+    def save_attempt(self, attempt: ProviderAttempt, *, conn: Optional[Any] = None) -> None:
+        with self._transaction(conn) as tx_conn:
+            cur = tx_conn.cursor()
+            self._verify_attempt_write_ownership(cur, attempt)
             self._upsert_attempt(cur, attempt)
 
     def _fetch_spans_map(self, cur: Any, trace_ids: List[str]) -> Dict[str, List[Span]]:
@@ -620,13 +733,23 @@ class PostgresStorage(BaseStorage):
             spans_by_trace.setdefault(sp.trace_id, []).append(sp)
         return spans_by_trace
 
+    def _run_readonly(self, fn: Callable[[Any], Any]) -> Any:
+        """Run a pure read-only storage operation with a single safe retry on pooled connection drop."""
+        attempts = 2 if self._db is not None else 1
+        for attempt in range(attempts):
+            try:
+                with self._transaction(force_ping=(attempt > 0)) as conn:
+                    return fn(conn)
+            except Exception as exc:
+                if attempt == 0 and self._db is not None and self._is_connection_error(exc):
+                    continue
+                raise
+
     def get_spans(self, trace_id: str) -> List[Span]:
-        with self._transaction() as conn:
-            cur = conn.cursor()
-            return self._fetch_spans_map(cur, [trace_id]).get(trace_id, [])
+        return self._run_readonly(lambda conn: self._fetch_spans_map(conn.cursor(), [trace_id]).get(trace_id, []))
 
     def get_trace(self, trace_id: str) -> Optional[Trace]:
-        with self._transaction() as conn:
+        def _op(conn: Any) -> Optional[Trace]:
             cur = conn.cursor()
             cur.execute(
                 "SELECT trace_id, session_id, project, name, started_at, ended_at, "
@@ -639,6 +762,8 @@ class PostgresStorage(BaseStorage):
                 return None
             spans = self._fetch_spans_map(cur, [trace_id]).get(trace_id, [])
             return self._tuple_to_trace(row, spans)
+
+        return self._run_readonly(_op)
 
     def get_traces(
         self,
@@ -661,7 +786,8 @@ class PostgresStorage(BaseStorage):
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.extend([limit, offset])
-        with self._transaction() as conn:
+
+        def _op(conn: Any) -> List[Trace]:
             cur = conn.cursor()
             cur.execute(
                 "SELECT trace_id, session_id, project, name, started_at, ended_at, "
@@ -674,6 +800,8 @@ class PostgresStorage(BaseStorage):
                 return []
             spans_map = self._fetch_spans_map(cur, [str(r[0]) for r in rows])
             return [self._tuple_to_trace(r, spans_map.get(str(r[0]), [])) for r in rows]
+
+        return self._run_readonly(_op)
 
     def count_traces(
         self,
@@ -693,11 +821,14 @@ class PostgresStorage(BaseStorage):
             clauses.append("status = %s")
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._transaction() as conn:
+
+        def _op(conn: Any) -> int:
             cur = conn.cursor()
             cur.execute(f"SELECT COUNT(*) FROM traces {where}", tuple(params))
             row = cur.fetchone()
             return int(row[0]) if row else 0
+
+        return self._run_readonly(_op)
 
     def get_attempts(
         self,

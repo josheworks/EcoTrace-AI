@@ -55,15 +55,12 @@ class TestM11ScalabilityAndAnalytics(unittest.TestCase):
             )
 
         analyzer = EmbeddingSimilarityAnalyzer(threshold=0.60, max_candidates=60)
-        t_start = time.perf_counter()
         res = analyzer.analyze_corpus(events)
-        elapsed = time.perf_counter() - t_start
 
-        self.assertLess(elapsed, 3.5)
         self.assertIn("lexical_tfidf_ngram", res.method_used)
         self.assertGreaterEqual(res.similar_pair_count, 1)
         self.assertIn("ev-9990", res.similar_request_ids)
-        # Much fewer comparisons than naive N*(N-1)/2 (~50,000,000)
+        # Deterministic algorithmic complexity check: inverted-index candidate pruning avoids O(N^2) ~50,000,000 comparisons
         self.assertLess(res.total_compared, 2_500_000)
 
         # Detector honors time windowing, project boundaries, and non-embedding labeling

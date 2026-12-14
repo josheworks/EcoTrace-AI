@@ -32,6 +32,8 @@ DEFAULT_PROVIDER_UPSTREAMS: Dict[str, str] = {
     "openai": "https://api.openai.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
     "groq": "https://api.groq.com/openai/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
 }
 
 _HOP_BY_HOP_REQUEST_HEADERS = frozenset(
@@ -493,7 +495,8 @@ def _build_upstream_headers(
             or kl in _INTERNAL_PROXY_HEADERS
             or kl.startswith("x-ecotrace-")
             or kl.startswith("x-adomo-")
-            or kl == "authorization"
+            or kl.startswith("x-forwarded-")
+            or kl in ("authorization", "cookie", "forwarded")
         ):
             continue
         fwd[k] = v
@@ -811,7 +814,7 @@ def create_proxy_router(
 
         started = time.perf_counter()
 
-        if not is_stream:
+        async def _execute_non_streaming() -> Response:
             upstream_resp: Optional[httpx.Response] = None
             last_exc: Optional[Exception] = None
             attempts = 0
@@ -940,198 +943,243 @@ def create_proxy_router(
                 headers=_preserve_response_headers(upstream_resp.headers),
             )
 
-        # Streaming request path
-        client = _create_async_client(timeout_s)
-        upstream_stream: Optional[httpx.Response] = None
-        last_exc = None
-        stream_attempts = 0
-        for attempt in range(max_retries + 1):
-            stream_attempts += 1
+        async def _execute_streaming() -> Response:
+            client = _create_async_client(timeout_s)
+            upstream_stream: Optional[httpx.Response] = None
+            last_exc = None
+            stream_attempts = 0
+            handed_off_stream = False
             try:
-                req = client.build_request(
-                    "POST",
-                    validated.pinned_url,
-                    headers=fwd_headers,
-                    content=raw_body,
-                    extensions=req_extensions,
+                for attempt in range(max_retries + 1):
+                    stream_attempts += 1
+                    try:
+                        req = client.build_request(
+                            "POST",
+                            validated.pinned_url,
+                            headers=fwd_headers,
+                            content=raw_body,
+                            extensions=req_extensions,
+                        )
+                        upstream_stream = await client.send(req, stream=True)
+                        if (
+                            upstream_stream.status_code in _RETRYABLE_UPSTREAM_STATUSES
+                            and attempt < max_retries
+                        ):
+                            await upstream_stream.aclose()
+                            upstream_stream = None
+                            await asyncio.sleep(0.05 * (2**attempt))
+                            continue
+                        break
+                    except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                        last_exc = exc
+                        if attempt < max_retries:
+                            await asyncio.sleep(0.05 * (2**attempt))
+                            continue
+                        break
+
+                if upstream_stream is None:
+                    latency_ms = (time.perf_counter() - started) * 1000.0
+                    is_timeout = isinstance(last_exc, httpx.TimeoutException)
+                    err_status = 504 if is_timeout else 502
+                    err_type = "TimeoutError" if is_timeout else type(last_exc).__name__ if last_exc else "UpstreamError"
+                    await _record_proxy_event_safe(
+                        project=project,
+                        provider=provider,
+                        model=model,
+                        endpoint=request.url.path,
+                        http_method=request.method,
+                        response_status=err_status,
+                        latency_ms=latency_ms,
+                        prompt=prompt,
+                        response_text=None,
+                        usage=None,
+                        finish_reason=None,
+                        error_type=err_type,
+                        event_id=reservation_id,
+                        trace_id=trace_id,
+                        request_id=req_id,
+                        environment=env,
+                        tags=tags,
+                        metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
+                        capture_content=capture_req,
+                    )
+                    return JSONResponse(
+                        status_code=err_status,
+                        content=build_error_payload(
+                            code="upstream_timeout" if is_timeout else "upstream_unavailable",
+                            message=f"Upstream streaming request failed: {sanitize_error_message(last_exc) if last_exc else 'unavailable'}",
+                            request_id=req_id,
+                            trace_id=trace_id,
+                        ),
+                    )
+
+                if upstream_stream.status_code in _REDIRECT_STATUSES:
+                    latency_ms = (time.perf_counter() - started) * 1000.0
+                    await _record_proxy_event_safe(
+                        project=project,
+                        provider=provider,
+                        model=model,
+                        endpoint=request.url.path,
+                        http_method=request.method,
+                        response_status=502,
+                        latency_ms=latency_ms,
+                        prompt=prompt,
+                        response_text=None,
+                        usage=None,
+                        finish_reason=None,
+                        error_type="UpstreamRedirectBlocked",
+                        event_id=reservation_id,
+                        trace_id=trace_id,
+                        request_id=req_id,
+                        environment=env,
+                        tags=tags,
+                        metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
+                        capture_content=capture_req,
+                    )
+                    return JSONResponse(
+                        status_code=502,
+                        content=build_error_payload(
+                            code="upstream_redirect_blocked",
+                            message="Upstream redirects are not permitted by proxy SSRF policy",
+                            request_id=req_id,
+                            trace_id=trace_id,
+                        ),
+                    )
+
+                if upstream_stream.status_code >= 400:
+                    err_body = await upstream_stream.aread()
+                    resp_headers = _preserve_response_headers(upstream_stream.headers)
+                    media_type = upstream_stream.headers.get("content-type")
+                    status_code = upstream_stream.status_code
+                    latency_ms = (time.perf_counter() - started) * 1000.0
+                    resp_model, _, _, _, err_type = _extract_non_stream_telemetry(
+                        err_body, status_code, model
+                    )
+                    await _record_proxy_event_safe(
+                        project=project,
+                        provider=provider,
+                        model=resp_model,
+                        endpoint=request.url.path,
+                        http_method=request.method,
+                        response_status=status_code,
+                        latency_ms=latency_ms,
+                        prompt=prompt,
+                        response_text=None,
+                        usage=None,
+                        finish_reason=None,
+                        error_type=err_type,
+                        event_id=reservation_id,
+                        trace_id=trace_id,
+                        request_id=req_id,
+                        environment=env,
+                        tags=tags,
+                        metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
+                        capture_content=capture_req,
+                    )
+                    return Response(
+                        content=err_body,
+                        status_code=status_code,
+                        media_type=media_type,
+                        headers=resp_headers,
+                    )
+
+                inspector = _SSEInspector(model)
+                resp_headers = _preserve_response_headers(upstream_stream.headers)
+                media_type = upstream_stream.headers.get("content-type", "text/event-stream")
+                status_code = upstream_stream.status_code
+
+                async def _stream_body() -> AsyncIterator[bytes]:
+                    stream_err: Optional[str] = None
+                    is_cancelled = False
+                    try:
+                        async for chunk in upstream_stream.aiter_raw():
+                            inspector.feed(chunk)
+                            yield chunk
+                        inspector.flush()
+                    except asyncio.CancelledError:
+                        is_cancelled = True
+                        stream_err = "ClientDisconnected"
+                        raise
+                    except Exception as exc:
+                        stream_err = type(exc).__name__
+                        raise
+                    finally:
+                        latency_ms = (time.perf_counter() - started) * 1000.0
+                        try:
+                            await asyncio.shield(upstream_stream.aclose())
+                        except BaseException:
+                            pass
+                        try:
+                            await asyncio.shield(client.aclose())
+                        except BaseException:
+                            pass
+                        final_status = 499 if is_cancelled else (502 if stream_err else status_code)
+                        await asyncio.shield(
+                            _record_proxy_event_safe(
+                                project=project,
+                                provider=provider,
+                                model=inspector.model,
+                                endpoint=request.url.path,
+                                http_method=request.method,
+                                response_status=final_status,
+                                latency_ms=latency_ms,
+                                prompt=prompt,
+                                response_text="".join(inspector.text_parts) if inspector.text_parts else None,
+                                usage=inspector.usage,
+                                finish_reason=inspector.finish_reason,
+                                error_type=stream_err,
+                                event_id=reservation_id,
+                                trace_id=trace_id,
+                                request_id=req_id,
+                                environment=env,
+                                tags=tags,
+                                metadata={
+                                    "streaming": True,
+                                    "upstream_url": target_url,
+                                    "attempts": stream_attempts,
+                                    "cancelled": is_cancelled,
+                                },
+                                capture_content=capture_req,
+                            )
+                        )
+
+                handed_off_stream = True
+                return StreamingResponse(
+                    _stream_body(),
+                    status_code=status_code,
+                    media_type=media_type,
+                    headers=resp_headers,
                 )
-                upstream_stream = await client.send(req, stream=True)
-                if (
-                    upstream_stream.status_code in _RETRYABLE_UPSTREAM_STATUSES
-                    and attempt < max_retries
-                ):
-                    await upstream_stream.aclose()
-                    upstream_stream = None
-                    await asyncio.sleep(0.05 * (2**attempt))
-                    continue
-                break
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
-                last_exc = exc
-                if attempt < max_retries:
-                    await asyncio.sleep(0.05 * (2**attempt))
-                    continue
-                break
-
-        if upstream_stream is None:
-            await client.aclose()
-            latency_ms = (time.perf_counter() - started) * 1000.0
-            is_timeout = isinstance(last_exc, httpx.TimeoutException)
-            err_status = 504 if is_timeout else 502
-            err_type = "TimeoutError" if is_timeout else type(last_exc).__name__ if last_exc else "UpstreamError"
-            await _record_proxy_event_safe(
-                project=project,
-                provider=provider,
-                model=model,
-                endpoint=request.url.path,
-                http_method=request.method,
-                response_status=err_status,
-                latency_ms=latency_ms,
-                prompt=prompt,
-                response_text=None,
-                usage=None,
-                finish_reason=None,
-                error_type=err_type,
-                event_id=reservation_id,
-                trace_id=trace_id,
-                request_id=req_id,
-                environment=env,
-                tags=tags,
-                metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
-                capture_content=capture_req,
-            )
-            return JSONResponse(
-                status_code=err_status,
-                content=build_error_payload(
-                    code="upstream_timeout" if is_timeout else "upstream_unavailable",
-                    message=f"Upstream streaming request failed: {sanitize_error_message(last_exc) if last_exc else 'unavailable'}",
-                    request_id=req_id,
-                    trace_id=trace_id,
-                ),
-            )
-
-        if upstream_stream.status_code in _REDIRECT_STATUSES:
-            await upstream_stream.aclose()
-            await client.aclose()
-            latency_ms = (time.perf_counter() - started) * 1000.0
-            await _record_proxy_event_safe(
-                project=project,
-                provider=provider,
-                model=model,
-                endpoint=request.url.path,
-                http_method=request.method,
-                response_status=502,
-                latency_ms=latency_ms,
-                prompt=prompt,
-                response_text=None,
-                usage=None,
-                finish_reason=None,
-                error_type="UpstreamRedirectBlocked",
-                event_id=reservation_id,
-                trace_id=trace_id,
-                request_id=req_id,
-                environment=env,
-                tags=tags,
-                metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
-                capture_content=capture_req,
-            )
-            return JSONResponse(
-                status_code=502,
-                content=build_error_payload(
-                    code="upstream_redirect_blocked",
-                    message="Upstream redirects are not permitted by proxy SSRF policy",
-                    request_id=req_id,
-                    trace_id=trace_id,
-                ),
-            )
-
-        if upstream_stream.status_code >= 400:
-            err_body = await upstream_stream.aread()
-            resp_headers = _preserve_response_headers(upstream_stream.headers)
-            media_type = upstream_stream.headers.get("content-type")
-            status_code = upstream_stream.status_code
-            await upstream_stream.aclose()
-            await client.aclose()
-            latency_ms = (time.perf_counter() - started) * 1000.0
-            resp_model, _, _, _, err_type = _extract_non_stream_telemetry(
-                err_body, status_code, model
-            )
-            await _record_proxy_event_safe(
-                project=project,
-                provider=provider,
-                model=resp_model,
-                endpoint=request.url.path,
-                http_method=request.method,
-                response_status=status_code,
-                latency_ms=latency_ms,
-                prompt=prompt,
-                response_text=None,
-                usage=None,
-                finish_reason=None,
-                error_type=err_type,
-                event_id=reservation_id,
-                trace_id=trace_id,
-                request_id=req_id,
-                environment=env,
-                tags=tags,
-                metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
-                capture_content=capture_req,
-            )
-            return Response(
-                content=err_body,
-                status_code=status_code,
-                media_type=media_type,
-                headers=resp_headers,
-            )
-
-        inspector = _SSEInspector(model)
-        resp_headers = _preserve_response_headers(upstream_stream.headers)
-        media_type = upstream_stream.headers.get("content-type", "text/event-stream")
-        status_code = upstream_stream.status_code
-
-        async def _stream_body() -> AsyncIterator[bytes]:
-            stream_err: Optional[str] = None
-            try:
-                async for chunk in upstream_stream.aiter_raw():
-                    inspector.feed(chunk)
-                    yield chunk
-                inspector.flush()
-            except Exception as exc:
-                stream_err = type(exc).__name__
-                raise
             finally:
-                latency_ms = (time.perf_counter() - started) * 1000.0
-                try:
-                    await upstream_stream.aclose()
-                finally:
-                    await client.aclose()
-                await _record_proxy_event_safe(
-                    project=project,
-                    provider=provider,
-                    model=inspector.model,
-                    endpoint=request.url.path,
-                    http_method=request.method,
-                    response_status=502 if stream_err else status_code,
-                    latency_ms=latency_ms,
-                    prompt=prompt,
-                    response_text="".join(inspector.text_parts) if inspector.text_parts else None,
-                    usage=inspector.usage,
-                    finish_reason=inspector.finish_reason,
-                    error_type=stream_err,
-                    event_id=reservation_id,
-                    trace_id=trace_id,
-                    request_id=req_id,
-                    environment=env,
-                    tags=tags,
-                    metadata={"streaming": True, "upstream_url": target_url, "attempts": stream_attempts},
-                    capture_content=capture_req,
-                )
+                if not handed_off_stream:
+                    if upstream_stream is not None:
+                        try:
+                            await asyncio.shield(upstream_stream.aclose())
+                        except BaseException:
+                            pass
+                    try:
+                        await asyncio.shield(client.aclose())
+                    except BaseException:
+                        pass
 
-        return StreamingResponse(
-            _stream_body(),
-            status_code=status_code,
-            media_type=media_type,
-            headers=resp_headers,
-        )
+        try:
+            if not is_stream:
+                return await _execute_non_streaming()
+            return await _execute_streaming()
+        except asyncio.CancelledError:
+            if usage_ledger is not None and reservation_id is not None:
+                await asyncio.shield(
+                    asyncio.to_thread(
+                        usage_ledger.release_quota_slot, project.project_id, reservation_id
+                    )
+                )
+            raise
+        except Exception:
+            if usage_ledger is not None and reservation_id is not None:
+                await asyncio.to_thread(
+                    usage_ledger.release_quota_slot, project.project_id, reservation_id
+                )
+            raise
 
     @router.post("/v1/chat/completions")
     async def proxy_default_chat_completions(request: Request) -> Response:

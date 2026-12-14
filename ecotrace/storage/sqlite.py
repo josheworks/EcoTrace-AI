@@ -7,10 +7,11 @@ import os
 import sqlite3
 import threading
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from ecotrace.exceptions import StorageError
+from ecotrace.exceptions import StorageError, TenantConflictError
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.models import (
     ProviderAttempt,
@@ -179,11 +180,33 @@ def _parse_json(value: Any, default: Any) -> Any:
 class SQLiteStorage(BaseStorage):
     """Thread-safe SQLite-backed persistent storage for events, traces, spans, and attempts."""
 
-    def __init__(self, db_path: str = "ecotrace.db") -> None:
+    def __init__(
+        self,
+        db_path: str = "ecotrace.db",
+        *,
+        db: Optional[Any] = None,
+    ) -> None:
         if not isinstance(db_path, str) or not db_path.strip():
             raise StorageError("SQLite db_path must be a non-empty path or ':memory:'.")
         db_path = db_path.strip()
         self._db_path = db_path
+        self._db: Optional[Any] = None
+        self._owns_conn = True
+        if (
+            db is not None
+            and getattr(db, "dialect", None) == "sqlite"
+            and getattr(db, "_sqlite_conn", None) is not None
+        ):
+            self._db = db
+            self._conn = db._sqlite_conn
+            self._lock = db._lock
+            self._owns_conn = False
+            try:
+                self._run_migrations()
+            except sqlite3.Error as exc:
+                raise StorageError(f"Failed to initialize SQLite storage: {exc}") from exc
+            return
+
         self._lock = threading.RLock()
         try:
             if db_path != ":memory:" and not db_path.startswith("file:"):
@@ -197,6 +220,24 @@ class SQLiteStorage(BaseStorage):
             self._run_migrations()
         except sqlite3.Error as exc:
             raise StorageError(f"Failed to initialize SQLite storage: {exc}") from exc
+
+    @contextmanager
+    def _transaction(self, external_conn: Optional[Any] = None) -> Iterator[Any]:
+        """Run on caller's connection (no commit/rollback) or manage our own SQLite transaction."""
+        if external_conn is not None:
+            yield external_conn
+            return
+        if self._db is not None:
+            with self._db.connection() as conn:
+                yield conn
+            return
+        with self._lock:
+            try:
+                yield self._conn
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def _run_migrations(self) -> None:
         """Apply ordered, idempotent schema migrations safely on new or existing DBs."""
@@ -426,14 +467,132 @@ class SQLiteStorage(BaseStorage):
 
     # --- Trace / Span / ProviderAttempt CRUD ---
 
-    def _upsert_trace_row(self, trace: Trace) -> None:
-        self._conn.execute(
+    def _verify_trace_write_ownership(self, trace: Trace, *, conn: Optional[Any] = None) -> None:
+        c = conn or self._conn
+        target_proj = trace.project or "default"
+        row = c.execute(
+            "SELECT project FROM traces WHERE trace_id = ?",
+            (trace.trace_id,),
+        ).fetchone()
+        if row is not None and (row["project"] or "default") != target_proj:
+            raise TenantConflictError(
+                f"Trace {trace.trace_id!r} belongs to another project"
+            )
+        for span in trace.spans:
+            s_row = c.execute(
+                """
+                SELECT s.trace_id, t.project
+                FROM spans s
+                LEFT JOIN traces t ON t.trace_id = s.trace_id
+                WHERE s.span_id = ?
+                """,
+                (span.span_id,),
+            ).fetchone()
+            if s_row is not None:
+                owner_proj = s_row["project"] or "default"
+                if owner_proj != target_proj or s_row["trace_id"] != trace.trace_id:
+                    raise TenantConflictError(
+                        f"Span {span.span_id!r} conflicts with another trace or project"
+                    )
+            for attempt in span.attempts:
+                a_row = c.execute(
+                    """
+                    SELECT a.trace_id, t.project
+                    FROM provider_attempts a
+                    LEFT JOIN traces t ON t.trace_id = a.trace_id
+                    WHERE a.attempt_id = ?
+                    """,
+                    (attempt.attempt_id,),
+                ).fetchone()
+                if a_row is not None:
+                    owner_proj = a_row["project"] or "default"
+                    if owner_proj != target_proj or a_row["trace_id"] != trace.trace_id:
+                        raise TenantConflictError(
+                            f"Attempt {attempt.attempt_id!r} conflicts with another trace or project"
+                        )
+
+    def _verify_span_write_ownership(self, span: Span, *, conn: Optional[Any] = None) -> None:
+        c = conn or self._conn
+        t_row = c.execute(
+            "SELECT project FROM traces WHERE trace_id = ?",
+            (span.trace_id,),
+        ).fetchone()
+        target_proj = (t_row["project"] or "default") if t_row is not None else None
+        s_row = c.execute(
             """
-            INSERT OR REPLACE INTO traces
+            SELECT s.trace_id, t.project
+            FROM spans s
+            LEFT JOIN traces t ON t.trace_id = s.trace_id
+            WHERE s.span_id = ?
+            """,
+            (span.span_id,),
+        ).fetchone()
+        if s_row is not None:
+            existing_proj = s_row["project"] or "default"
+            if s_row["trace_id"] != span.trace_id or (target_proj is not None and existing_proj != target_proj):
+                raise TenantConflictError(
+                    f"Span {span.span_id!r} conflicts with another trace or project"
+                )
+        for attempt in span.attempts:
+            self._verify_attempt_write_ownership(
+                attempt,
+                expected_project=target_proj,
+                expected_trace_id=span.trace_id,
+                conn=c,
+            )
+
+    def _verify_attempt_write_ownership(
+        self,
+        attempt: ProviderAttempt,
+        *,
+        expected_project: Optional[str] = None,
+        expected_trace_id: Optional[str] = None,
+        conn: Optional[Any] = None,
+    ) -> None:
+        c = conn or self._conn
+        trace_id = expected_trace_id or attempt.trace_id
+        target_proj = expected_project
+        if target_proj is None:
+            t_row = c.execute(
+                "SELECT project FROM traces WHERE trace_id = ?",
+                (trace_id,),
+            ).fetchone()
+            target_proj = (t_row["project"] or "default") if t_row is not None else None
+        a_row = c.execute(
+            """
+            SELECT a.trace_id, t.project
+            FROM provider_attempts a
+            LEFT JOIN traces t ON t.trace_id = a.trace_id
+            WHERE a.attempt_id = ?
+            """,
+            (attempt.attempt_id,),
+        ).fetchone()
+        if a_row is not None:
+            existing_proj = a_row["project"] or "default"
+            if a_row["trace_id"] != trace_id or (target_proj is not None and existing_proj != target_proj):
+                raise TenantConflictError(
+                    f"Attempt {attempt.attempt_id!r} conflicts with another trace or project"
+                )
+
+    def _upsert_trace_row(self, trace: Trace, *, conn: Optional[Any] = None) -> None:
+        (conn or self._conn).execute(
+            """
+            INSERT INTO traces
                 (trace_id, session_id, project, name, started_at, ended_at,
                  duration_ms, status, error_type, error_message, metadata,
                  request_event_ids)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trace_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                name = excluded.name,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at,
+                duration_ms = excluded.duration_ms,
+                status = excluded.status,
+                error_type = excluded.error_type,
+                error_message = excluded.error_message,
+                metadata = excluded.metadata,
+                request_event_ids = excluded.request_event_ids
             """,
             (
                 trace.trace_id,
@@ -451,13 +610,24 @@ class SQLiteStorage(BaseStorage):
             ),
         )
 
-    def _upsert_span_row(self, span: Span) -> None:
-        self._conn.execute(
+    def _upsert_span_row(self, span: Span, *, conn: Optional[Any] = None) -> None:
+        (conn or self._conn).execute(
             """
-            INSERT OR REPLACE INTO spans
+            INSERT INTO spans
                 (span_id, trace_id, parent_span_id, name, kind, started_at,
                  ended_at, duration_ms, status, error_type, error_message, metadata)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(span_id) DO UPDATE SET
+                parent_span_id = excluded.parent_span_id,
+                name = excluded.name,
+                kind = excluded.kind,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at,
+                duration_ms = excluded.duration_ms,
+                status = excluded.status,
+                error_type = excluded.error_type,
+                error_message = excluded.error_message,
+                metadata = excluded.metadata
             """,
             (
                 span.span_id,
@@ -475,15 +645,15 @@ class SQLiteStorage(BaseStorage):
             ),
         )
 
-    def _upsert_attempt_row(self, attempt: ProviderAttempt) -> None:
+    def _upsert_attempt_row(self, attempt: ProviderAttempt, *, conn: Optional[Any] = None) -> None:
         prompt_serialized = (
             json.dumps(attempt.prompt, default=str)
             if attempt.prompt is not None
             else None
         )
-        self._conn.execute(
+        (conn or self._conn).execute(
             """
-            INSERT OR REPLACE INTO provider_attempts
+            INSERT INTO provider_attempts
                 (attempt_id, trace_id, span_id, provider, model, attempt_number,
                  started_at, ended_at, latency_ms, ttft_ms, status, error_type,
                  error_message, is_retry, is_fallback, is_streaming,
@@ -492,6 +662,34 @@ class SQLiteStorage(BaseStorage):
                  estimated_output_tokens, estimated_total_tokens, estimated_cost_usd,
                  request_hash, prompt, response, content_captured, metadata)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(attempt_id) DO UPDATE SET
+                provider = excluded.provider,
+                model = excluded.model,
+                attempt_number = excluded.attempt_number,
+                started_at = excluded.started_at,
+                ended_at = excluded.ended_at,
+                latency_ms = excluded.latency_ms,
+                ttft_ms = excluded.ttft_ms,
+                status = excluded.status,
+                error_type = excluded.error_type,
+                error_message = excluded.error_message,
+                is_retry = excluded.is_retry,
+                is_fallback = excluded.is_fallback,
+                is_streaming = excluded.is_streaming,
+                reported_input_tokens = excluded.reported_input_tokens,
+                reported_output_tokens = excluded.reported_output_tokens,
+                reported_total_tokens = excluded.reported_total_tokens,
+                usage_available = excluded.usage_available,
+                usage_source = excluded.usage_source,
+                estimated_input_tokens = excluded.estimated_input_tokens,
+                estimated_output_tokens = excluded.estimated_output_tokens,
+                estimated_total_tokens = excluded.estimated_total_tokens,
+                estimated_cost_usd = excluded.estimated_cost_usd,
+                request_hash = excluded.request_hash,
+                prompt = excluded.prompt,
+                response = excluded.response,
+                content_captured = excluded.content_captured,
+                metadata = excluded.metadata
             """,
             (
                 attempt.attempt_id,
@@ -527,46 +725,63 @@ class SQLiteStorage(BaseStorage):
             ),
         )
 
-    def save_trace(self, trace: Trace) -> None:
+    def save_trace(self, trace: Trace, *, conn: Optional[Any] = None) -> None:
         """Persist a trace and all its spans and provider attempts atomically."""
-        with self._lock:
-            try:
-                self._upsert_trace_row(trace)
+        try:
+            with self._transaction(conn) as tx_conn:
+                self._verify_trace_write_ownership(trace, conn=tx_conn)
+                self._upsert_trace_row(trace, conn=tx_conn)
+                if trace.spans:
+                    keep_span_ids = [s.span_id for s in trace.spans]
+                    ph_sp = ", ".join(["?"] * len(keep_span_ids))
+                    tx_conn.execute(
+                        f"DELETE FROM spans WHERE trace_id = ? AND span_id NOT IN ({ph_sp})",
+                        (trace.trace_id, *keep_span_ids),
+                    )
                 for span in trace.spans:
                     span.trace_id = trace.trace_id
-                    self._upsert_span_row(span)
+                    self._upsert_span_row(span, conn=tx_conn)
+                    if span.attempts:
+                        keep_att_ids = [a.attempt_id for a in span.attempts]
+                        ph_att = ", ".join(["?"] * len(keep_att_ids))
+                        tx_conn.execute(
+                            f"DELETE FROM provider_attempts WHERE span_id = ? AND attempt_id NOT IN ({ph_att})",
+                            (span.span_id, *keep_att_ids),
+                        )
                     for attempt in span.attempts:
                         attempt.trace_id = trace.trace_id
                         attempt.span_id = span.span_id
-                        self._upsert_attempt_row(attempt)
-                self._conn.commit()
-            except sqlite3.Error as exc:
-                self._conn.rollback()
-                raise StorageError(f"Failed to save trace: {exc}") from exc
+                        self._upsert_attempt_row(attempt, conn=tx_conn)
+        except TenantConflictError:
+            raise
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to save trace: {exc}") from exc
 
-    def save_span(self, span: Span) -> None:
+    def save_span(self, span: Span, *, conn: Optional[Any] = None) -> None:
         """Persist a span and its attempts."""
-        with self._lock:
-            try:
-                self._upsert_span_row(span)
+        try:
+            with self._transaction(conn) as tx_conn:
+                self._verify_span_write_ownership(span, conn=tx_conn)
+                self._upsert_span_row(span, conn=tx_conn)
                 for attempt in span.attempts:
                     attempt.trace_id = span.trace_id
                     attempt.span_id = span.span_id
-                    self._upsert_attempt_row(attempt)
-                self._conn.commit()
-            except sqlite3.Error as exc:
-                self._conn.rollback()
-                raise StorageError(f"Failed to save span: {exc}") from exc
+                    self._upsert_attempt_row(attempt, conn=tx_conn)
+        except TenantConflictError:
+            raise
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to save span: {exc}") from exc
 
-    def save_attempt(self, attempt: ProviderAttempt) -> None:
+    def save_attempt(self, attempt: ProviderAttempt, *, conn: Optional[Any] = None) -> None:
         """Persist a single provider attempt."""
-        with self._lock:
-            try:
-                self._upsert_attempt_row(attempt)
-                self._conn.commit()
-            except sqlite3.Error as exc:
-                self._conn.rollback()
-                raise StorageError(f"Failed to save attempt: {exc}") from exc
+        try:
+            with self._transaction(conn) as tx_conn:
+                self._verify_attempt_write_ownership(attempt, conn=tx_conn)
+                self._upsert_attempt_row(attempt, conn=tx_conn)
+        except TenantConflictError:
+            raise
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to save attempt: {exc}") from exc
 
     def _row_to_attempt(self, row: sqlite3.Row) -> ProviderAttempt:
         prompt_raw = row["prompt"]
@@ -849,8 +1064,12 @@ class SQLiteStorage(BaseStorage):
                     "DELETE FROM traces WHERE project = ? AND started_at < ?",
                     (project, c_iso),
                 )
+                cur_e = self._conn.execute(
+                    "DELETE FROM request_events WHERE project = ? AND timestamp < ?",
+                    (project, c_iso),
+                )
                 self._conn.commit()
-                return cur.rowcount
+                return (cur.rowcount or 0) + (cur_e.rowcount or 0)
             except sqlite3.Error as exc:
                 self._conn.rollback()
                 raise StorageError(f"Failed to delete expired traces: {exc}") from exc
@@ -1034,6 +1253,7 @@ class SQLiteStorage(BaseStorage):
                 raise StorageError(f"Failed to compute live signature: {exc}") from exc
 
     def close(self) -> None:
-        """Close the database connection."""
+        """Close the owned database connection."""
         with self._lock:
-            self._conn.close()
+            if self._owns_conn and self._conn is not None:
+                self._conn.close()

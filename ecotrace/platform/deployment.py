@@ -3,19 +3,39 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import queue
 import threading
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from ecotrace.exceptions import ConfigurationError
+from ecotrace.platform.event_store import CloudTelemetryRepository, to_utc_iso
+from ecotrace.storage.database import DatabaseAdapter, _translate_placeholders
+from ecotrace.platform.store import PlatformStore
 from ecotrace.platform.usage import PersistentUsageLedger
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.models import Trace
 from ecotrace.utils.sanitization import sanitize_error_message
+
+_deploy_logger = logging.getLogger("ecotrace.platform.deployment")
+
+
+def _env_alias(ecotrace_name: str, default: Optional[str] = None) -> Optional[str]:
+    """Read `ECOTRACE_*` environment variables with seamless `ADOMO_*` alias fallback."""
+    val = os.environ.get(ecotrace_name)
+    if val is not None:
+        return val
+    if ecotrace_name.startswith("ECOTRACE_"):
+        adomo_name = "ADOMO_" + ecotrace_name[len("ECOTRACE_") :]
+        adomo_val = os.environ.get(adomo_name)
+        if adomo_val is not None:
+            return adomo_val
+    return default
 
 
 @dataclass
@@ -54,6 +74,10 @@ class DeploymentConfig:
     proxy_allowed_upstreams: List[str] = field(default_factory=list)
     proxy_require_https: bool = True
     trusted_proxies: List[str] = field(default_factory=list)
+    retention_interval_seconds: float = 1800.0
+    retention_initial_delay_seconds: float = 5.0
+    pending_reservation_ttl_seconds: int = 600
+    background_detection: bool = False
 
     def __post_init__(self) -> None:
         if self.admin_token == "":
@@ -110,72 +134,85 @@ class DeploymentConfig:
 
     @classmethod
     def from_env(cls) -> "DeploymentConfig":
-        ret_raw = os.environ.get("ECOTRACE_RETENTION_DAYS")
-        raw_origins = os.environ.get("ECOTRACE_CORS_ORIGINS", "")
+        ret_raw = _env_alias("ECOTRACE_RETENTION_DAYS")
+        raw_origins = _env_alias("ECOTRACE_CORS_ORIGINS", "") or ""
         origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
-        req_dash_raw = os.environ.get("ECOTRACE_REQUIRE_DASHBOARD_AUTH")
+        req_dash_raw = _env_alias("ECOTRACE_REQUIRE_DASHBOARD_AUTH")
         req_dash = (
             req_dash_raw.lower() == "true" if req_dash_raw is not None else None
         )
-        raw_upstreams = os.environ.get("ECOTRACE_PROXY_ALLOWED_UPSTREAMS", "")
+        raw_upstreams = _env_alias("ECOTRACE_PROXY_ALLOWED_UPSTREAMS", "") or ""
         allowed_upstreams = [u.strip() for u in raw_upstreams.split(",") if u.strip()]
-        raw_trusted_proxies = os.environ.get("ECOTRACE_TRUSTED_PROXIES", "")
+        raw_trusted_proxies = _env_alias("ECOTRACE_TRUSTED_PROXIES", "") or ""
         trusted_proxies = [p.strip() for p in raw_trusted_proxies.split(",") if p.strip()]
-        raw_def_req = os.environ.get("ECOTRACE_DEFAULT_MAX_LOGICAL_REQUESTS")
-        raw_def_tok = os.environ.get("ECOTRACE_DEFAULT_MAX_REPORTED_TOKENS")
+        raw_def_req = _env_alias("ECOTRACE_DEFAULT_MAX_LOGICAL_REQUESTS")
+        raw_def_tok = _env_alias("ECOTRACE_DEFAULT_MAX_REPORTED_TOKENS")
         return cls(
-            mode=os.environ.get("ECOTRACE_MODE", "self_hosted"),
-            host=os.environ.get("ECOTRACE_HOST", "127.0.0.1"),
-            port=int(os.environ.get("ECOTRACE_PORT", "8000")),
-            storage_backend=os.environ.get("ECOTRACE_STORAGE_BACKEND", "sqlite"),
-            sqlite_path=os.environ.get("ECOTRACE_DB_PATH", "ecotrace.db"),
-            database_url=os.environ.get("ECOTRACE_DATABASE_URL"),
-            admin_token=os.environ.get("ECOTRACE_ADMIN_TOKEN") or None,
+            mode=_env_alias("ECOTRACE_MODE", "self_hosted") or "self_hosted",
+            host=_env_alias("ECOTRACE_HOST", "127.0.0.1") or "127.0.0.1",
+            port=int(_env_alias("ECOTRACE_PORT", "8000") or "8000"),
+            storage_backend=_env_alias("ECOTRACE_STORAGE_BACKEND", "sqlite") or "sqlite",
+            sqlite_path=_env_alias("ECOTRACE_DB_PATH", "ecotrace.db") or "ecotrace.db",
+            database_url=_env_alias("ECOTRACE_DATABASE_URL"),
+            admin_token=_env_alias("ECOTRACE_ADMIN_TOKEN") or None,
             allow_open_registration=(
-                os.environ.get("ECOTRACE_ALLOW_OPEN_REGISTRATION", "false").lower()
+                (_env_alias("ECOTRACE_ALLOW_OPEN_REGISTRATION", "false") or "false").lower()
                 == "true"
             ),
             require_dashboard_auth=req_dash,
             cors_origins=origins,
             cors_allow_credentials=(
-                os.environ.get("ECOTRACE_CORS_ALLOW_CREDENTIALS", "false").lower()
+                (_env_alias("ECOTRACE_CORS_ALLOW_CREDENTIALS", "false") or "false").lower()
                 == "true"
             ),
             retention_days=int(ret_raw) if ret_raw else None,
-            batch_size=int(os.environ.get("ECOTRACE_BATCH_SIZE", "50")),
+            batch_size=int(_env_alias("ECOTRACE_BATCH_SIZE", "50") or "50"),
             flush_interval_seconds=float(
-                os.environ.get("ECOTRACE_FLUSH_INTERVAL", "1.0")
+                _env_alias("ECOTRACE_FLUSH_INTERVAL", "1.0") or "1.0"
             ),
-            max_request_bytes=int(os.environ.get("ECOTRACE_MAX_REQUEST_BYTES", "1048576")),
-            max_batch_size=int(os.environ.get("ECOTRACE_MAX_BATCH_SIZE", "100")),
-            rate_limit_requests=int(os.environ.get("ECOTRACE_RATE_LIMIT_REQUESTS", "120")),
+            max_request_bytes=int(_env_alias("ECOTRACE_MAX_REQUEST_BYTES", "1048576") or "1048576"),
+            max_batch_size=int(_env_alias("ECOTRACE_MAX_BATCH_SIZE", "100") or "100"),
+            rate_limit_requests=int(_env_alias("ECOTRACE_RATE_LIMIT_REQUESTS", "120") or "120"),
             rate_limit_window_seconds=int(
-                os.environ.get("ECOTRACE_RATE_LIMIT_WINDOW_SECONDS", "60")
+                _env_alias("ECOTRACE_RATE_LIMIT_WINDOW_SECONDS", "60") or "60"
             ),
-            rate_limit_backend=os.environ.get("ECOTRACE_RATE_LIMIT_BACKEND", "auto"),
+            rate_limit_backend=_env_alias("ECOTRACE_RATE_LIMIT_BACKEND", "auto") or "auto",
             default_max_logical_requests=int(raw_def_req) if raw_def_req else None,
             default_max_reported_tokens=int(raw_def_tok) if raw_def_tok else None,
             ingestion_timeout_seconds=float(
-                os.environ.get("ECOTRACE_INGESTION_TIMEOUT_SECONDS", "10.0")
+                _env_alias("ECOTRACE_INGESTION_TIMEOUT_SECONDS", "10.0") or "10.0"
             ),
-            workers=int(os.environ.get("ECOTRACE_WORKERS", "1")),
-            log_level=os.environ.get("ECOTRACE_LOG_LEVEL", "INFO"),
+            workers=int(_env_alias("ECOTRACE_WORKERS", "1") or "1"),
+            log_level=_env_alias("ECOTRACE_LOG_LEVEL", "INFO") or "INFO",
             similarity_threshold=float(
-                os.environ.get("ECOTRACE_SIMILARITY_THRESHOLD", "0.65")
+                _env_alias("ECOTRACE_SIMILARITY_THRESHOLD", "0.65") or "0.65"
             ),
-            proxy_upstream_url=os.environ.get("ECOTRACE_PROXY_UPSTREAM_URL") or None,
+            proxy_upstream_url=_env_alias("ECOTRACE_PROXY_UPSTREAM_URL") or None,
             proxy_timeout_seconds=float(
-                os.environ.get("ECOTRACE_PROXY_TIMEOUT_SECONDS", "60.0")
+                _env_alias("ECOTRACE_PROXY_TIMEOUT_SECONDS", "60.0") or "60.0"
             ),
-            proxy_max_retries=max(0, int(os.environ.get("ECOTRACE_PROXY_MAX_RETRIES", "0"))),
+            proxy_max_retries=max(0, int(_env_alias("ECOTRACE_PROXY_MAX_RETRIES", "0") or "0")),
             proxy_capture_content=(
-                os.environ.get("ECOTRACE_PROXY_CAPTURE_CONTENT", "false").lower() == "true"
+                (_env_alias("ECOTRACE_PROXY_CAPTURE_CONTENT", "false") or "false").lower() == "true"
             ),
             proxy_allowed_upstreams=allowed_upstreams,
             proxy_require_https=(
-                os.environ.get("ECOTRACE_PROXY_REQUIRE_HTTPS", "true").lower() == "true"
+                (_env_alias("ECOTRACE_PROXY_REQUIRE_HTTPS", "true") or "true").lower() == "true"
             ),
             trusted_proxies=trusted_proxies,
+            retention_interval_seconds=float(
+                _env_alias("ECOTRACE_RETENTION_INTERVAL_SECONDS", "1800.0") or "1800.0"
+            ),
+            retention_initial_delay_seconds=max(
+                0.0,
+                float(_env_alias("ECOTRACE_RETENTION_INITIAL_DELAY_SECONDS", "5.0") or "5.0"),
+            ),
+            pending_reservation_ttl_seconds=max(
+                60, int(_env_alias("ECOTRACE_PENDING_RESERVATION_TTL_SECONDS", "600") or "600")
+            ),
+            background_detection=(
+                (_env_alias("ECOTRACE_BACKGROUND_DETECTION", "false") or "false").lower() == "true"
+            ),
         )
 
 
@@ -453,3 +490,201 @@ def enforce_retention(
     if callable(delete_fn):
         return int(delete_fn(project=project, cutoff=cutoff))
     return 0
+
+
+class RetentionScheduler:
+    """Periodic retention and stale-reservation reaper (preserves billing/audit records)."""
+
+    def __init__(
+        self,
+        *,
+        platform_store: PlatformStore,
+        repo: CloudTelemetryRepository,
+        storage: BaseStorage,
+        usage_ledger: Optional[PersistentUsageLedger] = None,
+        default_retention_days: Optional[int] = None,
+        interval_seconds: float = 1800.0,
+        initial_delay_seconds: float = 5.0,
+        pending_ttl_seconds: int = 600,
+    ) -> None:
+        self._store = platform_store
+        self._repo = repo
+        self._storage = storage
+        self._ledger = usage_ledger
+        self._default_retention_days = default_retention_days
+        self._interval = max(0.05, float(interval_seconds))
+        self._initial_delay = max(0.0, float(initial_delay_seconds))
+        self._pending_ttl = max(60, int(pending_ttl_seconds))
+        self._stop_event = threading.Event()
+        self._run_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def _try_claim_distributed_sweep(
+        self, ref: datetime, *, respect_cooldown: bool
+    ) -> bool:
+        """Coordinate retention sweeps across workers via PG advisory lock + DB sweep lease."""
+        db = getattr(self._repo, "_db", None)
+        if db is None:
+            return True
+        lock_key = DatabaseAdapter.advisory_lock_key("retention", "scheduler_sweep")
+        cooldown_s = max(0.04, min(self._interval * 0.8, 3600.0))
+        cutoff_iso = to_utc_iso(ref - timedelta(seconds=cooldown_s))
+        now_iso = to_utc_iso(ref)
+        with db.connection() as conn:
+            if hasattr(db, "try_acquire_pg_xact_lock"):
+                if not db.try_acquire_pg_xact_lock(conn, lock_key):
+                    return False
+            else:
+                db.acquire_pg_xact_lock(conn, lock_key)
+            cur = conn.cursor()
+            if respect_cooldown:
+                cur.execute(
+                    _translate_placeholders(
+                        """
+                        SELECT 1 FROM audit_logs
+                        WHERE tenant_id = '__system__'
+                          AND action = 'retention.scheduler_sweep'
+                          AND created_at > ?
+                        LIMIT 1
+                        """,
+                        db.dialect,
+                    ),
+                    (cutoff_iso,),
+                )
+                if cur.fetchone() is not None:
+                    return False
+            cur.execute(
+                _translate_placeholders(
+                    """
+                    INSERT INTO audit_logs
+                        (audit_id, tenant_id, project_id, actor_key_id, action,
+                         resource_type, resource_id, request_id, details_json, created_at)
+                    VALUES (?, '__system__', NULL, NULL, 'retention.scheduler_sweep',
+                            'scheduler', 'adomo-retention-scheduler', NULL, ?, ?)
+                    """,
+                    db.dialect,
+                ),
+                (
+                    f"aud_ret_{uuid.uuid4().hex[:16]}",
+                    f'{{"pid": {os.getpid()}}}',
+                    now_iso,
+                ),
+            )
+            return True
+
+    def run_once(
+        self, *, now: Optional[datetime] = None, force: bool = False
+    ) -> Dict[str, Any]:
+        """Execute one retention + expired-session + stale-pending-quota sweep safely."""
+        ref = now or datetime.now(timezone.utc)
+        summary: Dict[str, Any] = {
+            "skipped": False,
+            "skipped_reason": None,
+            "projects_enforced": 0,
+            "unified_events_deleted": 0,
+            "detections_deleted": 0,
+            "optimization_records_deleted": 0,
+            "legacy_traces_deleted": 0,
+            "pending_reservations_reaped": 0,
+            "sessions_cleaned": 0,
+            "rate_limits_cleaned": 0,
+        }
+        if not self._run_lock.acquire(blocking=False):
+            summary["skipped"] = True
+            summary["skipped_reason"] = "in_process_lock"
+            return summary
+
+        try:
+            try:
+                if not self._try_claim_distributed_sweep(ref, respect_cooldown=not force):
+                    summary["skipped"] = True
+                    summary["skipped_reason"] = "distributed_lock_or_cooldown"
+                    return summary
+            except Exception as exc:
+                _deploy_logger.warning(
+                    "Retention coordination check failed: %s",
+                    sanitize_error_message(exc),
+                )
+                summary["skipped"] = True
+                summary["skipped_reason"] = "coordination_error"
+                return summary
+
+            try:
+                projects = self._store.list_projects()
+                for proj in projects:
+                    eff_days = (
+                        proj.retention_days
+                        if proj.retention_days is not None
+                        else self._default_retention_days
+                    )
+                    if eff_days is None or eff_days <= 0:
+                        continue
+                    summary["projects_enforced"] += 1
+                    breakdown = self._repo.enforce_retention_detailed(
+                        tenant_id=proj.tenant_id,
+                        project_id=proj.project_id,
+                        retention_days=eff_days,
+                        now=ref,
+                    )
+                    summary["unified_events_deleted"] += breakdown["unified_events"]
+                    summary["detections_deleted"] += breakdown["detections"]
+                    summary["optimization_records_deleted"] += breakdown["optimization_records"]
+                    summary["legacy_traces_deleted"] += enforce_retention(
+                        self._storage,
+                        project=proj.project_id,
+                        retention_days=eff_days,
+                        now=ref,
+                    )
+            except Exception as exc:
+                _deploy_logger.warning(
+                    "Scheduled project retention pass failed: %s",
+                    sanitize_error_message(exc),
+                )
+
+            if self._ledger is not None:
+                try:
+                    summary["pending_reservations_reaped"] = self._ledger.reap_stale_pending_reservations(
+                        max_age_seconds=self._pending_ttl,
+                        now=ref,
+                    )
+                except Exception as exc:
+                    _deploy_logger.warning(
+                        "Stale reservation reaper failed: %s",
+                        sanitize_error_message(exc),
+                    )
+
+            try:
+                sec_clean = self._repo.cleanup_expired_security_state(now=ref)
+                summary["sessions_cleaned"] = sec_clean["dashboard_sessions"]
+                summary["rate_limits_cleaned"] = sec_clean["rate_limit_buckets"]
+            except Exception as exc:
+                _deploy_logger.warning(
+                    "Expired session/rate-limit cleanup failed: %s",
+                    sanitize_error_message(exc),
+                )
+            return summary
+        finally:
+            self._run_lock.release()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="adomo-retention-scheduler", daemon=True
+        )
+        self._thread.start()
+
+    def _loop(self) -> None:
+        first_wait = min(self._interval, self._initial_delay)
+        if first_wait > 0 and self._stop_event.wait(first_wait):
+            return
+        self.run_once()
+        while not self._stop_event.wait(self._interval):
+            self.run_once()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        self._thread = None

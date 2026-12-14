@@ -167,13 +167,13 @@ class TestLivePostgresIntegration(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             round1 = list(pool.map(_boot_adapter, range(4)))
         for versions in round1:
-            self.assertEqual(versions, [100, 101, 102, 103, 104])
+            self.assertEqual(versions, [100, 101, 102, 103, 104, 105, 106, 107])
 
         # Round 2: Repeated concurrent migration startup against already-initialized schema
         with ThreadPoolExecutor(max_workers=4) as pool:
             round2 = list(pool.map(_boot_adapter, range(4)))
         for versions in round2:
-            self.assertEqual(versions, [100, 101, 102, 103, 104])
+            self.assertEqual(versions, [100, 101, 102, 103, 104, 105, 106, 107])
 
         # PostgresStorage CRUD, error rollback, and broken-connection recovery
         pg = PostgresStorage(self.dsn)
@@ -550,6 +550,22 @@ class TestLivePostgresIntegration(unittest.TestCase):
 
             # Verify native PostgreSQL PERCENTILE_CONT path ran cleanly
             self.assertTrue(app.state.analytics_engine._pg_percentile_supported)
+
+            # Verify Migration 107 latency composite index & modulo parameter typing on live PostgreSQL
+            strat_rows = app.state.analytics_engine._fetch_cloud_latency_rows(
+                "tenant_id = ? AND project_id = ?",
+                [org_a["organization"]["org_id"], org_a["project"]["project_id"]],
+                total_count=25_000,
+            )
+            self.assertGreater(len(strat_rows), 0)
+            explain_rows = app.state.db.fetchall(
+                """
+                EXPLAIN SELECT latency_ms FROM unified_events
+                WHERE tenant_id = ? AND project_id = ? AND latency_ms IS NOT NULL AND latency_ms >= 0
+                """,
+                [org_a["organization"]["org_id"], org_a["project"]["project_id"]],
+            )
+            self.assertGreater(len(explain_rows), 0)
 
             # Consistency across /analytics, /overview, and /usage
             self.assertEqual(an["observed"]["total_requests"], 22)

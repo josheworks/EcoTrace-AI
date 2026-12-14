@@ -21,6 +21,9 @@ _analytics_logger = logging.getLogger("ecotrace.platform.analytics")
 VALID_TIME_RANGES = ("1h", "24h", "7d", "30d", "all", "custom")
 P95_MIN_SAMPLES = 5
 P99_MIN_SAMPLES = 20
+MAX_DAILY_TREND_BUCKETS = 366
+MAX_HOURLY_TREND_BUCKETS = 500
+MAX_LATENCY_MERGE_SAMPLES = 20_000
 
 _EFF_HASH_SQL = "COALESCE(NULLIF(normalized_prompt_hash, ''), NULLIF(prompt_hash, ''))"
 
@@ -217,18 +220,53 @@ class CloudAnalyticsEngine:
         return rep_usd, rep_usd, costed_events, uncosted_events
 
     def _fetch_cloud_latency_rows(
-        self, where: str, params: List[Any]
+        self,
+        where: str,
+        params: List[Any],
+        *,
+        total_count: int = 0,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> List[Tuple[str, str, float]]:
-        """Fetch raw `(provider, model, latency_ms)` samples only when combining with legacy latencies."""
-        rows = self._db.fetchall(
-            f"""
-            SELECT provider, model, latency_ms
-            FROM unified_events
-            WHERE {where} AND latency_ms IS NOT NULL AND latency_ms >= 0
-            ORDER BY latency_ms ASC
-            """,
-            params,
-        )
+        """Fetch raw or rank-stratified `(provider, model, latency_ms)` samples when combining with legacy latencies."""
+        scoped_where = where
+        scoped_params = list(params)
+        if provider is not None:
+            scoped_where = f"{scoped_where} AND provider = ?"
+            scoped_params.append(provider)
+        if model is not None:
+            scoped_where = f"{scoped_where} AND model = ?"
+            scoped_params.append(model)
+
+        if total_count > MAX_LATENCY_MERGE_SAMPLES:
+            stride = max(2, (total_count + MAX_LATENCY_MERGE_SAMPLES - 1) // MAX_LATENCY_MERGE_SAMPLES)
+            cast_type = "BIGINT" if self._db.dialect == "postgres" else "INTEGER"
+            rows = self._db.fetchall(
+                f"""
+                SELECT provider, model, latency_ms
+                FROM (
+                    SELECT
+                        provider,
+                        model,
+                        latency_ms,
+                        ROW_NUMBER() OVER (ORDER BY latency_ms ASC) AS rn
+                    FROM unified_events
+                    WHERE {scoped_where} AND latency_ms IS NOT NULL AND latency_ms >= 0
+                ) ranked_lat
+                WHERE ((rn - 1) % CAST(? AS {cast_type})) = 0
+                """,
+                [*scoped_params, stride],
+            )
+        else:
+            rows = self._db.fetchall(
+                f"""
+                SELECT provider, model, latency_ms
+                FROM unified_events
+                WHERE {scoped_where} AND latency_ms IS NOT NULL AND latency_ms >= 0
+                ORDER BY latency_ms ASC
+                """,
+                scoped_params,
+            )
         return [
             (str(r["provider"]), str(r["model"]), float(r["latency_ms"]))
             for r in rows
@@ -616,6 +654,8 @@ class CloudAnalyticsEngine:
                     "latency_sample_count": mlat["sample_count"],
                     "p95_meaningful": mlat["p95_meaningful"],
                     "p99_meaningful": mlat["p99_meaningful"],
+                    "latency_sampled": False,
+                    "percentiles_estimated": False,
                     "duplicate_requests": m_dups,
                     "duplicate_count": m_dups,
                     "duplicate_rate_pct": m_dup_rate,
@@ -672,6 +712,8 @@ class CloudAnalyticsEngine:
                     "latency_sample_count": plat["sample_count"],
                     "p95_meaningful": plat["p95_meaningful"],
                     "p99_meaningful": plat["p99_meaningful"],
+                    "latency_sampled": False,
+                    "percentiles_estimated": False,
                     "duplicate_requests": p_dups,
                     "duplicate_rate_pct": round((p_dups / reqs) * 100.0, 2) if reqs > 0 else 0.0,
                 }
@@ -713,107 +755,7 @@ class CloudAnalyticsEngine:
             for p in proj_rows
         ]
 
-        # 6. Daily & Weekly & Hourly trends with exact unique vs repeated requests & mixed cost
-        day_model_rows = self._db.fetchall(
-            f"""
-            WITH ranked AS (
-                SELECT
-                    timestamp,
-                    model,
-                    input_tokens,
-                    output_tokens,
-                    total_tokens,
-                    total_cost,
-                    latency_ms,
-                    CASE
-                        WHEN {_EFF_HASH_SQL} IS NULL THEN 1
-                        ELSE ROW_NUMBER() OVER (
-                            PARTITION BY {_EFF_HASH_SQL}
-                            ORDER BY timestamp ASC, event_id ASC
-                        )
-                    END AS occ_rn
-                FROM unified_events
-                WHERE {where}
-            )
-            SELECT
-                SUBSTR(timestamp, 1, 10) AS day,
-                model,
-                COUNT(*) AS requests,
-                SUM(CASE WHEN occ_rn = 1 THEN 1 ELSE 0 END) AS unique_requests,
-                SUM(CASE WHEN occ_rn > 1 THEN 1 ELSE 0 END) AS repeated_requests,
-                SUM(input_tokens) AS input_tokens,
-                SUM(output_tokens) AS output_tokens,
-                SUM(total_tokens) AS total_tokens,
-                SUM(total_cost) AS reported_cost,
-                COUNT(total_cost) AS events_with_reported_cost,
-                SUM(CASE WHEN total_cost IS NULL AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN input_tokens ELSE 0 END) AS uncosted_input_tokens,
-                SUM(CASE WHEN total_cost IS NULL AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN output_tokens ELSE 0 END) AS uncosted_output_tokens,
-                SUM(CASE WHEN total_cost IS NULL AND (input_tokens IS NULL OR output_tokens IS NULL) THEN 1 ELSE 0 END) AS uncosted_missing_tokens_events,
-                SUM(CASE WHEN latency_ms >= 0 THEN latency_ms ELSE 0 END) AS sum_latency_ms,
-                COUNT(CASE WHEN latency_ms >= 0 THEN 1 ELSE NULL END) AS lat_count
-            FROM ranked
-            GROUP BY SUBSTR(timestamp, 1, 10), model
-            ORDER BY day ASC
-            """,
-            params,
-        )
-
-        day_buckets: Dict[str, Dict[str, Any]] = {}
-        for dmr in day_model_rows:
-            day = str(dmr["day"])
-            b = day_buckets.setdefault(
-                day,
-                {
-                    "date": day,
-                    "requests": 0,
-                    "unique_requests": 0,
-                    "repeated_requests": 0,
-                    "input_tokens": None,
-                    "output_tokens": None,
-                    "total_tokens": None,
-                    "reported_cost_usd": None,
-                    "estimated_cost_usd": None,
-                    "sum_latency_ms": 0.0,
-                    "lat_count": 0,
-                },
-            )
-            reqs = int(dmr["requests"])
-            b["requests"] += reqs
-            b["unique_requests"] += int(dmr["unique_requests"] or 0)
-            b["repeated_requests"] += int(dmr["repeated_requests"] or 0)
-            if dmr["input_tokens"] is not None:
-                b["input_tokens"] = (b["input_tokens"] or 0) + int(dmr["input_tokens"])
-            if dmr["output_tokens"] is not None:
-                b["output_tokens"] = (b["output_tokens"] or 0) + int(dmr["output_tokens"])
-            if dmr["total_tokens"] is not None:
-                b["total_tokens"] = (b["total_tokens"] or 0) + int(dmr["total_tokens"])
-            b["sum_latency_ms"] += float(dmr["sum_latency_ms"] or 0.0)
-            b["lat_count"] += int(dmr["lat_count"] or 0)
-
-            rep_c, est_c, _, _ = self._compute_mixed_cost_from_agg(
-                model=str(dmr["model"]),
-                requests=reqs,
-                reported_cost=dmr["reported_cost"],
-                events_with_reported_cost=int(dmr["events_with_reported_cost"] or 0),
-                uncosted_input_tokens=int(dmr["uncosted_input_tokens"] or 0),
-                uncosted_output_tokens=int(dmr["uncosted_output_tokens"] or 0),
-                uncosted_missing_tokens_events=int(dmr["uncosted_missing_tokens_events"] or 0),
-            )
-            if rep_c is not None:
-                b["reported_cost_usd"] = round((b["reported_cost_usd"] or 0.0) + rep_c, 6)
-            if est_c is not None:
-                b["estimated_cost_usd"] = round((b["estimated_cost_usd"] or 0.0) + est_c, 6)
-
-        daily_trends: List[Dict[str, Any]] = []
-        for day in sorted(day_buckets.keys()):
-            b = day_buckets[day]
-            lc = b.pop("lat_count")
-            sl = b.pop("sum_latency_ms")
-            b["latency_sample_count"] = lc
-            b["avg_latency_ms"] = round(sl / lc, 2) if lc > 0 else None
-            daily_trends.append(b)
-
-        # Hourly trends for short windows (1h, 24h) or general hourly chart support
+        # 6. Single-pass Hourly + Daily + Weekly trends with exact unique vs repeated requests & mixed cost
         hour_rows = self._db.fetchall(
             f"""
             WITH ranked AS (
@@ -857,9 +799,15 @@ class CloudAnalyticsEngine:
             """,
             params,
         )
+
+        day_model_agg: Dict[Tuple[str, str], Dict[str, Any]] = {}
         hour_buckets: Dict[str, Dict[str, Any]] = {}
         for hmr in hour_rows:
-            hp = str(hmr["hour_prefix"]).replace("T", " ") + ":00"
+            raw_hour_prefix = str(hmr["hour_prefix"])
+            day = raw_hour_prefix[:10]
+            mod = str(hmr["model"])
+            hp = raw_hour_prefix.replace("T", " ") + ":00"
+
             hb = hour_buckets.setdefault(
                 hp,
                 {
@@ -877,30 +825,132 @@ class CloudAnalyticsEngine:
                 },
             )
             reqs = int(hmr["requests"])
+            uniq = int(hmr["unique_requests"] or 0)
+            reps = int(hmr["repeated_requests"] or 0)
+            ev_rep_cost = int(hmr["events_with_reported_cost"] or 0)
+            u_in = int(hmr["uncosted_input_tokens"] or 0)
+            u_out = int(hmr["uncosted_output_tokens"] or 0)
+            u_miss = int(hmr["uncosted_missing_tokens_events"] or 0)
+            s_lat = float(hmr["sum_latency_ms"] or 0.0)
+            l_cnt = int(hmr["lat_count"] or 0)
+
             hb["requests"] += reqs
-            hb["unique_requests"] += int(hmr["unique_requests"] or 0)
-            hb["repeated_requests"] += int(hmr["repeated_requests"] or 0)
+            hb["unique_requests"] += uniq
+            hb["repeated_requests"] += reps
             if hmr["input_tokens"] is not None:
                 hb["input_tokens"] = (hb["input_tokens"] or 0) + int(hmr["input_tokens"])
             if hmr["output_tokens"] is not None:
                 hb["output_tokens"] = (hb["output_tokens"] or 0) + int(hmr["output_tokens"])
             if hmr["total_tokens"] is not None:
                 hb["total_tokens"] = (hb["total_tokens"] or 0) + int(hmr["total_tokens"])
-            hb["sum_latency_ms"] += float(hmr["sum_latency_ms"] or 0.0)
-            hb["lat_count"] += int(hmr["lat_count"] or 0)
+            hb["sum_latency_ms"] += s_lat
+            hb["lat_count"] += l_cnt
+
             rep_c, est_c, _, _ = self._compute_mixed_cost_from_agg(
-                model=str(hmr["model"]),
+                model=mod,
                 requests=reqs,
                 reported_cost=hmr["reported_cost"],
-                events_with_reported_cost=int(hmr["events_with_reported_cost"] or 0),
-                uncosted_input_tokens=int(hmr["uncosted_input_tokens"] or 0),
-                uncosted_output_tokens=int(hmr["uncosted_output_tokens"] or 0),
-                uncosted_missing_tokens_events=int(hmr["uncosted_missing_tokens_events"] or 0),
+                events_with_reported_cost=ev_rep_cost,
+                uncosted_input_tokens=u_in,
+                uncosted_output_tokens=u_out,
+                uncosted_missing_tokens_events=u_miss,
             )
             if rep_c is not None:
                 hb["reported_cost_usd"] = round((hb["reported_cost_usd"] or 0.0) + rep_c, 6)
             if est_c is not None:
                 hb["estimated_cost_usd"] = round((hb["estimated_cost_usd"] or 0.0) + est_c, 6)
+
+            dma = day_model_agg.setdefault(
+                (day, mod),
+                {
+                    "day": day,
+                    "model": mod,
+                    "requests": 0,
+                    "unique_requests": 0,
+                    "repeated_requests": 0,
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "reported_cost": None,
+                    "events_with_reported_cost": 0,
+                    "uncosted_input_tokens": 0,
+                    "uncosted_output_tokens": 0,
+                    "uncosted_missing_tokens_events": 0,
+                    "sum_latency_ms": 0.0,
+                    "lat_count": 0,
+                },
+            )
+            dma["requests"] += reqs
+            dma["unique_requests"] += uniq
+            dma["repeated_requests"] += reps
+            if hmr["input_tokens"] is not None:
+                dma["input_tokens"] = (dma["input_tokens"] or 0) + int(hmr["input_tokens"])
+            if hmr["output_tokens"] is not None:
+                dma["output_tokens"] = (dma["output_tokens"] or 0) + int(hmr["output_tokens"])
+            if hmr["total_tokens"] is not None:
+                dma["total_tokens"] = (dma["total_tokens"] or 0) + int(hmr["total_tokens"])
+            if hmr["reported_cost"] is not None:
+                dma["reported_cost"] = (dma["reported_cost"] or 0.0) + float(hmr["reported_cost"])
+            dma["events_with_reported_cost"] += ev_rep_cost
+            dma["uncosted_input_tokens"] += u_in
+            dma["uncosted_output_tokens"] += u_out
+            dma["uncosted_missing_tokens_events"] += u_miss
+            dma["sum_latency_ms"] += s_lat
+            dma["lat_count"] += l_cnt
+
+        day_buckets: Dict[str, Dict[str, Any]] = {}
+        for (day, mod), dmr in day_model_agg.items():
+            b = day_buckets.setdefault(
+                day,
+                {
+                    "date": day,
+                    "requests": 0,
+                    "unique_requests": 0,
+                    "repeated_requests": 0,
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "total_tokens": None,
+                    "reported_cost_usd": None,
+                    "estimated_cost_usd": None,
+                    "sum_latency_ms": 0.0,
+                    "lat_count": 0,
+                },
+            )
+            reqs = dmr["requests"]
+            b["requests"] += reqs
+            b["unique_requests"] += dmr["unique_requests"]
+            b["repeated_requests"] += dmr["repeated_requests"]
+            if dmr["input_tokens"] is not None:
+                b["input_tokens"] = (b["input_tokens"] or 0) + dmr["input_tokens"]
+            if dmr["output_tokens"] is not None:
+                b["output_tokens"] = (b["output_tokens"] or 0) + dmr["output_tokens"]
+            if dmr["total_tokens"] is not None:
+                b["total_tokens"] = (b["total_tokens"] or 0) + dmr["total_tokens"]
+            b["sum_latency_ms"] += dmr["sum_latency_ms"]
+            b["lat_count"] += dmr["lat_count"]
+
+            rep_c, est_c, _, _ = self._compute_mixed_cost_from_agg(
+                model=mod,
+                requests=reqs,
+                reported_cost=dmr["reported_cost"],
+                events_with_reported_cost=dmr["events_with_reported_cost"],
+                uncosted_input_tokens=dmr["uncosted_input_tokens"],
+                uncosted_output_tokens=dmr["uncosted_output_tokens"],
+                uncosted_missing_tokens_events=dmr["uncosted_missing_tokens_events"],
+            )
+            if rep_c is not None:
+                b["reported_cost_usd"] = round((b["reported_cost_usd"] or 0.0) + rep_c, 6)
+            if est_c is not None:
+                b["estimated_cost_usd"] = round((b["estimated_cost_usd"] or 0.0) + est_c, 6)
+
+        daily_trends: List[Dict[str, Any]] = []
+        for day in sorted(day_buckets.keys()):
+            b = day_buckets[day]
+            lc = b.pop("lat_count")
+            sl = b.pop("sum_latency_ms")
+            b["latency_sample_count"] = lc
+            b["avg_latency_ms"] = round(sl / lc, 2) if lc > 0 else None
+            daily_trends.append(b)
 
         hourly_trends: List[Dict[str, Any]] = []
         for hp in sorted(hour_buckets.keys()):
@@ -912,6 +962,12 @@ class CloudAnalyticsEngine:
             hourly_trends.append(hb)
 
         weekly_trends = self._aggregate_weekly_trends(daily_trends)
+        daily_trends_truncated = len(daily_trends) > MAX_DAILY_TREND_BUCKETS
+        if daily_trends_truncated:
+            daily_trends = daily_trends[-MAX_DAILY_TREND_BUCKETS:]
+        hourly_trends_truncated = len(hourly_trends) > MAX_HOURLY_TREND_BUCKETS
+        if hourly_trends_truncated:
+            hourly_trends = hourly_trends[-MAX_HOURLY_TREND_BUCKETS:]
 
         # 7. Duplicate & Repeated-Request Analytics (SQL-computed over filtered window)
         dup_row = self._db.fetchone(
@@ -1137,6 +1193,8 @@ class CloudAnalyticsEngine:
             "daily_trends": daily_trends,
             "hourly_trends": hourly_trends,
             "weekly_trends": weekly_trends,
+            "daily_trends_truncated": daily_trends_truncated,
+            "hourly_trends_truncated": hourly_trends_truncated,
         }
 
     def _find_matching_cloud_ids(
@@ -1548,13 +1606,45 @@ class CloudAnalyticsEngine:
         recomputed_prov_lats: Dict[str, Dict[str, Any]] = {}
         recomputed_mod_lats: Dict[Tuple[str, str], Dict[str, Any]] = {}
         lat_dist = dict(cloud["latency_distribution"])
+        lat_dist.setdefault("sampled_merge", False)
+        lat_dist.setdefault("percentiles_estimated", False)
+        obs.setdefault("latency_percentiles_estimated", False)
+
+        pre_prov_lat = {p["provider"]: p for p in cloud.get("provider_usage", [])}
+        pre_mod_lat = {(m["provider"], m["model"]): m for m in cloud.get("model_usage", [])}
+
         if legacy_lat_triples:
+            cloud_lat_cnt = int(obs.get("latency_sample_count") or 0)
+            cloud_lat_avg = obs.get("avg_latency_ms")
+            cloud_lat_min = obs.get("min_latency_ms")
+            cloud_lat_max = obs.get("max_latency_ms")
             cloud_lat_triples: List[Tuple[str, str, float]] = []
-            if obs["latency_sample_count"] > 0 and cloud_where is not None and cloud_params is not None:
-                cloud_lat_triples = self._fetch_cloud_latency_rows(cloud_where, cloud_params)
+            if cloud_lat_cnt > 0 and cloud_where is not None and cloud_params is not None:
+                cloud_lat_triples = self._fetch_cloud_latency_rows(
+                    cloud_where, cloud_params, total_count=cloud_lat_cnt
+                )
             combined_triples = cloud_lat_triples + legacy_lat_triples
             all_lats = sorted(val for _, _, val in combined_triples)
             lat_dist = compute_latency_distribution(all_lats)
+            sampled_global = cloud_lat_cnt > MAX_LATENCY_MERGE_SAMPLES
+            if sampled_global:
+                leg_vals = [v for _, _, v in legacy_lat_triples]
+                exact_count = cloud_lat_cnt + len(leg_vals)
+                cloud_sum = float(cloud_lat_avg) * cloud_lat_cnt if cloud_lat_avg is not None else 0.0
+                lat_dist["sample_count"] = exact_count
+                lat_dist["avg_ms"] = round((cloud_sum + sum(leg_vals)) / exact_count, 2)
+                cands_min = [v for v in (cloud_lat_min, min(leg_vals)) if v is not None]
+                cands_max = [v for v in (cloud_lat_max, max(leg_vals)) if v is not None]
+                lat_dist["min_ms"] = round(min(cands_min), 2) if cands_min else lat_dist["min_ms"]
+                lat_dist["max_ms"] = round(max(cands_max), 2) if cands_max else lat_dist["max_ms"]
+                lat_dist["p95_meaningful"] = exact_count >= P95_MIN_SAMPLES
+                lat_dist["p99_meaningful"] = exact_count >= P99_MIN_SAMPLES
+                lat_dist["sampled_merge"] = True
+                lat_dist["percentiles_estimated"] = True
+            else:
+                lat_dist["sampled_merge"] = False
+                lat_dist["percentiles_estimated"] = False
+
             obs["avg_latency_ms"] = lat_dist["avg_ms"]
             obs["p50_latency_ms"] = lat_dist["p50_ms"]
             obs["p95_latency_ms"] = lat_dist["p95_ms"]
@@ -1564,20 +1654,96 @@ class CloudAnalyticsEngine:
             obs["latency_sample_count"] = lat_dist["sample_count"]
             obs["p95_meaningful"] = lat_dist["p95_meaningful"]
             obs["p99_meaningful"] = lat_dist["p99_meaningful"]
+            obs["latency_percentiles_estimated"] = bool(lat_dist["percentiles_estimated"])
 
-            prov_buckets: Dict[str, List[float]] = defaultdict(list)
-            mod_buckets: Dict[Tuple[str, str], List[float]] = defaultdict(list)
-            for prov, mod, val in combined_triples:
-                prov_buckets[prov].append(val)
-                mod_buckets[(prov, mod)].append(val)
-            recomputed_prov_lats = {
-                prov: compute_latency_distribution(sorted(vals))
-                for prov, vals in prov_buckets.items()
-            }
-            recomputed_mod_lats = {
-                key: compute_latency_distribution(sorted(vals))
-                for key, vals in mod_buckets.items()
-            }
+            cloud_prov_vals: Dict[str, List[float]] = defaultdict(list)
+            cloud_mod_vals: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+            for prov, mod, val in cloud_lat_triples:
+                cloud_prov_vals[prov].append(val)
+                cloud_mod_vals[(prov, mod)].append(val)
+
+            leg_prov_vals: Dict[str, List[float]] = defaultdict(list)
+            leg_mod_vals: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+            for prov, mod, val in legacy_lat_triples:
+                leg_prov_vals[prov].append(val)
+                leg_mod_vals[(prov, mod)].append(val)
+
+            def _merge_bucket_latency(
+                pre_entry: Optional[Dict[str, Any]],
+                leg_vals: List[float],
+                fallback_cloud_vals: List[float],
+                *,
+                provider_filter: str,
+                model_filter: Optional[str] = None,
+            ) -> Dict[str, Any]:
+                pre_n = int(pre_entry.get("latency_sample_count") or 0) if pre_entry else 0
+                pre_avg = pre_entry.get("avg_latency_ms") if pre_entry else None
+                pre_min = pre_entry.get("min_latency_ms") if pre_entry else None
+                pre_max = pre_entry.get("max_latency_ms") if pre_entry else None
+
+                if pre_n == 0:
+                    dist = compute_latency_distribution(sorted(leg_vals))
+                    dist["latency_sampled"] = False
+                    dist["percentiles_estimated"] = False
+                    return dist
+
+                if not sampled_global:
+                    dist = compute_latency_distribution(sorted(fallback_cloud_vals + leg_vals))
+                    dist["latency_sampled"] = False
+                    dist["percentiles_estimated"] = False
+                    return dist
+
+                scoped_rows: List[Tuple[str, str, float]] = []
+                if cloud_where is not None and cloud_params is not None:
+                    scoped_rows = self._fetch_cloud_latency_rows(
+                        cloud_where,
+                        cloud_params,
+                        total_count=pre_n,
+                        provider=provider_filter,
+                        model=model_filter,
+                    )
+
+                if pre_n <= MAX_LATENCY_MERGE_SAMPLES and len(scoped_rows) == pre_n:
+                    dist = compute_latency_distribution(
+                        sorted([v for _, _, v in scoped_rows] + leg_vals)
+                    )
+                    dist["latency_sampled"] = False
+                    dist["percentiles_estimated"] = False
+                    return dist
+
+                cloud_sample_vals = (
+                    [v for _, _, v in scoped_rows] if scoped_rows else list(fallback_cloud_vals)
+                )
+                dist = compute_latency_distribution(sorted(cloud_sample_vals + leg_vals))
+                exact_n = pre_n + len(leg_vals)
+                cloud_sum = float(pre_avg) * pre_n if pre_avg is not None else 0.0
+                dist["sample_count"] = exact_n
+                dist["avg_ms"] = round((cloud_sum + sum(leg_vals)) / exact_n, 2)
+                cands_min = [v for v in (pre_min, min(leg_vals)) if v is not None]
+                cands_max = [v for v in (pre_max, max(leg_vals)) if v is not None]
+                dist["min_ms"] = round(min(cands_min), 2) if cands_min else dist["min_ms"]
+                dist["max_ms"] = round(max(cands_max), 2) if cands_max else dist["max_ms"]
+                dist["p95_meaningful"] = exact_n >= P95_MIN_SAMPLES
+                dist["p99_meaningful"] = exact_n >= P99_MIN_SAMPLES
+                dist["latency_sampled"] = True
+                dist["percentiles_estimated"] = True
+                return dist
+
+            for prov, leg_vals in leg_prov_vals.items():
+                recomputed_prov_lats[prov] = _merge_bucket_latency(
+                    pre_prov_lat.get(prov),
+                    leg_vals,
+                    cloud_prov_vals.get(prov, []),
+                    provider_filter=prov,
+                )
+            for (prov, mod), leg_vals in leg_mod_vals.items():
+                recomputed_mod_lats[(prov, mod)] = _merge_bucket_latency(
+                    pre_mod_lat.get((prov, mod)),
+                    leg_vals,
+                    cloud_mod_vals.get((prov, mod), []),
+                    provider_filter=prov,
+                    model_filter=mod,
+                )
 
         # Recompute duplicate_rate_pct across expanded total_requests
         dup_reqs = int(dup.get("duplicate_requests") or 0)
@@ -1617,6 +1783,8 @@ class CloudAnalyticsEngine:
                     "latency_sample_count": 0,
                     "p95_meaningful": False,
                     "p99_meaningful": False,
+                    "latency_sampled": False,
+                    "percentiles_estimated": False,
                     "duplicate_requests": 0,
                     "duplicate_rate_pct": 0.0,
                 },
@@ -1663,6 +1831,8 @@ class CloudAnalyticsEngine:
                     "latency_sample_count": 0,
                     "p95_meaningful": False,
                     "p99_meaningful": False,
+                    "latency_sampled": False,
+                    "percentiles_estimated": False,
                     "duplicate_requests": 0,
                     "duplicate_count": 0,
                     "duplicate_rate_pct": 0.0,
@@ -1744,6 +1914,8 @@ class CloudAnalyticsEngine:
                 pb["latency_sample_count"] = plat["sample_count"]
                 pb["p95_meaningful"] = plat["p95_meaningful"]
                 pb["p99_meaningful"] = plat["p99_meaningful"]
+                pb["latency_sampled"] = bool(plat.get("latency_sampled", False))
+                pb["percentiles_estimated"] = bool(plat.get("percentiles_estimated", False))
 
         for key, mlat in recomputed_mod_lats.items():
             if key in mod_map:
@@ -1757,6 +1929,8 @@ class CloudAnalyticsEngine:
                 mb["latency_sample_count"] = mlat["sample_count"]
                 mb["p95_meaningful"] = mlat["p95_meaningful"]
                 mb["p99_meaningful"] = mlat["p99_meaningful"]
+                mb["latency_sampled"] = bool(mlat.get("latency_sampled", False))
+                mb["percentiles_estimated"] = bool(mlat.get("percentiles_estimated", False))
 
         for b_map, lat_adds in ((day_map, day_lat_adds), (hour_map, hour_lat_adds)):
             for bk, vals in lat_adds.items():
@@ -1771,6 +1945,14 @@ class CloudAnalyticsEngine:
         daily_trends = [day_map[k] for k in sorted(day_map.keys())]
         hourly_trends = [hour_map[k] for k in sorted(hour_map.keys())]
 
+        weekly_trends = self._aggregate_weekly_trends(daily_trends)
+        daily_trends_truncated = len(daily_trends) > MAX_DAILY_TREND_BUCKETS
+        if daily_trends_truncated:
+            daily_trends = daily_trends[-MAX_DAILY_TREND_BUCKETS:]
+        hourly_trends_truncated = len(hourly_trends) > MAX_HOURLY_TREND_BUCKETS
+        if hourly_trends_truncated:
+            hourly_trends = hourly_trends[-MAX_HOURLY_TREND_BUCKETS:]
+
         cloud = dict(cloud)
         cloud["observed"] = obs
         cloud["latency_distribution"] = lat_dist
@@ -1780,7 +1962,9 @@ class CloudAnalyticsEngine:
         cloud["model_usage"] = sorted(mod_map.values(), key=lambda x: x["requests"], reverse=True)
         cloud["daily_trends"] = daily_trends
         cloud["hourly_trends"] = hourly_trends
-        cloud["weekly_trends"] = self._aggregate_weekly_trends(daily_trends)
+        cloud["weekly_trends"] = weekly_trends
+        cloud["daily_trends_truncated"] = daily_trends_truncated
+        cloud["hourly_trends_truncated"] = hourly_trends_truncated
         return cloud
 
     @staticmethod
@@ -1848,6 +2032,8 @@ class CloudAnalyticsEngine:
                 "p95_latency_ms": p["p95_latency_ms"],
                 "p99_meaningful": p["p99_meaningful"],
                 "p99_latency_ms": p["p99_latency_ms"],
+                "latency_sampled": bool(p.get("latency_sampled", False)),
+                "percentiles_estimated": bool(p.get("percentiles_estimated", False)),
                 "failure_rate_pct": p["error_rate_pct"],
                 "cost_usd": p["estimated_cost_usd"],
             }
@@ -1875,6 +2061,8 @@ class CloudAnalyticsEngine:
                     "p95_latency_ms": m["p95_latency_ms"],
                     "p99_meaningful": m["p99_meaningful"],
                     "p99_latency_ms": m["p99_latency_ms"],
+                    "latency_sampled": bool(m.get("latency_sampled", False)),
+                    "percentiles_estimated": bool(m.get("percentiles_estimated", False)),
                     "failure_rate_pct": m["error_rate_pct"],
                     "cost_usd": m["estimated_cost_usd"],
                 }

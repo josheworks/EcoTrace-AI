@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import logging
+import os
+import threading
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from ecotrace.analysis.workload import AnalyticsFilter, WorkloadAnalyticsEngine
 from ecotrace.events.validation import check_tenant_payload_mismatch
-from ecotrace.exceptions import StorageError, ValidationError
+from ecotrace.exceptions import StorageError, TenantConflictError, ValidationError
 from ecotrace.impact.cost import CostCalculator
 from ecotrace.optimization.advisor import OptimizationAdvisor
 from ecotrace.platform.analytics import CloudAnalyticsEngine, VALID_TIME_RANGES
@@ -39,6 +42,15 @@ from ecotrace.storage.models import (
 from ecotrace.utils.sanitization import redact_secrets, sanitize_error_message
 
 _api_logger = logging.getLogger("ecotrace.platform.api")
+_DASHBOARD_SESSION_COOKIE = "adomo_session"
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return fwd_proto == "https"
 
 
 def _extract_bearer_token(
@@ -195,6 +207,7 @@ def create_platform_router(
     default_quota_policy: Optional[QuotaPolicy] = None,
     max_batch_size: int = 100,
     ingestion_timeout_seconds: float = 10.0,
+    rate_limiter: Optional[Any] = None,
 ) -> APIRouter:
     """Create the `/api/v1` FastAPI router with strict tenant & project isolation."""
     router = APIRouter()
@@ -213,25 +226,152 @@ def create_platform_router(
         required_scope: str,
     ) -> Callable[..., APIKeyRecord]:
         def _dep(
+            request: Request,
             authorization: Optional[str] = Header(None),
             x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+            x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
         ) -> APIKeyRecord:
             raw = _extract_bearer_token(authorization, x_api_key)
-            if not raw:
-                raise HTTPException(status_code=401, detail="Missing API key")
-            record = platform_store.verify_api_key(raw)
-            if record is None:
-                raise HTTPException(status_code=401, detail="Invalid, expired, or revoked API key")
-            if not record.has_scope(required_scope):
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"API key lacks required scope: {required_scope}",
-                )
-            return record
+            if raw:
+                record = platform_store.verify_api_key(raw)
+                if record is None:
+                    raise HTTPException(status_code=401, detail="Invalid, expired, or revoked API key")
+                if not record.has_scope(required_scope):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"API key lacks required scope: {required_scope}",
+                    )
+                return record
+
+            sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
+            if sess_cookie:
+                verified = platform_store.verify_dashboard_session(sess_cookie)
+                if verified is None:
+                    raise HTTPException(
+                        status_code=401, detail="Invalid, expired, or revoked dashboard session"
+                    )
+                sess, record = verified
+                if request.method.upper() in _STATE_CHANGING_METHODS:
+                    if not x_csrf_token or not hmac.compare_digest(
+                        x_csrf_token.strip(), sess.csrf_token
+                    ):
+                        raise HTTPException(
+                            status_code=403,
+                            detail="Missing or invalid CSRF token",
+                        )
+                if not record.has_scope(required_scope):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Session lacks required scope: {required_scope}",
+                    )
+                return record
+
+            raise HTTPException(status_code=401, detail="Missing API key")
 
         return _dep
 
+    @router.post("/auth/session")
+    async def create_dashboard_session(
+        request: Request,
+        response: Response,
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        """Exchange a dashboard-scoped API key once for an HttpOnly server session + CSRF token."""
+        body = payload if isinstance(payload, dict) else {}
+        raw = _extract_bearer_token(authorization, x_api_key)
+        if not raw and isinstance(body.get("api_key"), str):
+            raw = body["api_key"].strip()
+        if not raw:
+            raise HTTPException(status_code=401, detail="Missing API key")
+        record = platform_store.verify_api_key(raw)
+        if record is None:
+            raise HTTPException(status_code=401, detail="Invalid, expired, or revoked API key")
+        if not record.has_scope("dashboard"):
+            raise HTTPException(
+                status_code=403,
+                detail="API key lacks required scope: dashboard",
+            )
+        raw_sess, sess = platform_store.create_dashboard_session(record)
+        cookie_max_age = max(1, int((sess.expires_at - sess.created_at).total_seconds()))
+        response.set_cookie(
+            key=_DASHBOARD_SESSION_COOKIE,
+            value=raw_sess,
+            max_age=cookie_max_age,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+        platform_store.record_audit_log(
+            tenant_id=record.tenant_id,
+            project_id=record.project_id,
+            actor_key_id=record.key_id,
+            action="dashboard_session.created",
+            resource_type="dashboard_session",
+            resource_id=sess.session_id,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        return {
+            "authenticated": True,
+            "session_id": sess.session_id,
+            "csrf_token": sess.csrf_token,
+            "tenant_id": record.tenant_id,
+            "project_id": record.project_id,
+            "scopes": list(record.scopes),
+            "expires_at": sess.expires_at.isoformat(),
+        }
+
+    @router.get("/auth/session")
+    async def get_dashboard_session(request: Request, response: Response) -> Dict[str, Any]:
+        """Check whether an active HttpOnly dashboard session exists and return its non-secret metadata + CSRF token."""
+        sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
+        if not sess_cookie:
+            return {"authenticated": False}
+        verified = platform_store.verify_dashboard_session(sess_cookie)
+        if verified is None:
+            response.delete_cookie(key=_DASHBOARD_SESSION_COOKIE, path="/")
+            return {"authenticated": False}
+        sess, record = verified
+        return {
+            "authenticated": True,
+            "session_id": sess.session_id,
+            "csrf_token": sess.csrf_token,
+            "tenant_id": record.tenant_id,
+            "project_id": record.project_id,
+            "scopes": list(record.scopes),
+            "expires_at": sess.expires_at.isoformat(),
+        }
+
+    @router.delete("/auth/session")
+    async def delete_dashboard_session(
+        request: Request,
+        response: Response,
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        """Revoke the active HttpOnly dashboard session and clear the session cookie."""
+        sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
+        if sess_cookie:
+            verified = platform_store.verify_dashboard_session(sess_cookie)
+            if verified is not None:
+                sess, _rec = verified
+                raw_key = _extract_bearer_token(authorization, x_api_key)
+                if not raw_key:
+                    if not x_csrf_token or not hmac.compare_digest(
+                        x_csrf_token.strip(), sess.csrf_token
+                    ):
+                        raise HTTPException(
+                            status_code=403, detail="Missing or invalid CSRF token"
+                        )
+            platform_store.revoke_dashboard_session(sess_cookie)
+        response.delete_cookie(key=_DASHBOARD_SESSION_COOKIE, path="/")
+        return {"authenticated": False, "revoked": True}
+
     def _require_admin_registration(
+        authorization: Optional[str] = Header(None),
         x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
     ) -> None:
         if effective_admin_token is None:
@@ -241,8 +381,11 @@ def create_platform_router(
                     detail="Project registration is disabled until ECOTRACE_ADMIN_TOKEN is configured",
                 )
             return
-        if not x_admin_token or not hmac.compare_digest(
-            x_admin_token, effective_admin_token
+        token = x_admin_token.strip() if x_admin_token else None
+        if not token and authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        if not token or not hmac.compare_digest(
+            token, effective_admin_token
         ):
             raise HTTPException(status_code=403, detail="Invalid admin token")
 
@@ -305,20 +448,69 @@ def create_platform_router(
             )
         return _resolve_project(auth, q_proj or b_proj)
 
-    # --- Health ---
+    # --- Health & Readiness ---
+
+    def _collect_health_checks() -> tuple[bool, bool, Dict[str, Any]]:
+        db_ok = platform_store.db.ping()
+        legacy_ok = True
+        try:
+            storage.count_traces()
+        except Exception:
+            legacy_ok = False
+        migrations_ok = False
+        applied_versions: List[int] = []
+        if db_ok:
+            try:
+                applied_versions = platform_store.db.get_applied_versions()
+                migrations_ok = 107 in applied_versions
+            except Exception:
+                migrations_ok = False
+        rl_degraded = bool(getattr(rate_limiter, "degraded", False))
+        checks: Dict[str, Any] = {
+            "database": "ok" if db_ok else "unavailable",
+            "legacy_storage": "ok" if legacy_ok else "unavailable",
+            "migrations": "ok" if migrations_ok else "pending",
+            "applied_migrations": applied_versions,
+            "rate_limiter": "degraded_memory_fallback" if rl_degraded else "ok",
+        }
+        if rl_degraded and getattr(rate_limiter, "last_error", None):
+            checks["rate_limiter_fallback_count"] = int(
+                getattr(rate_limiter, "fallback_count", 0)
+            )
+        healthy = bool(db_ok and legacy_ok)
+        ready = bool(db_ok and legacy_ok and migrations_ok)
+        return healthy, ready, checks
 
     @router.get("/health")
     async def api_health() -> JSONResponse:
-        """Cloud API health check verifying database connectivity."""
-        db_ok = platform_store.db.ping()
-        status = "healthy" if db_ok else "degraded"
-        code = 200 if db_ok else 503
+        """Cloud API health check verifying database, legacy storage, and rate limiter status."""
+        healthy, _ready, checks = _collect_health_checks()
+        rl_degraded = checks.get("rate_limiter") != "ok"
+        status = "healthy" if (healthy and not rl_degraded) else ("degraded" if healthy else "unavailable")
+        code = 200 if healthy else 503
         return JSONResponse(
             status_code=code,
             content={
                 "status": status,
-                "database": "ok" if db_ok else "unavailable",
+                "database": checks["database"],
+                "legacy_storage": checks["legacy_storage"],
+                "rate_limiter": checks["rate_limiter"],
                 "dialect": platform_store.db.dialect,
+                "checks": checks,
+                "version": "0.1.2",
+            },
+        )
+
+    @router.get("/ready")
+    async def api_ready() -> JSONResponse:
+        """Production readiness check verifying primary DB, legacy storage, and schema migrations."""
+        _healthy, ready, checks = _collect_health_checks()
+        return JSONResponse(
+            status_code=200 if ready else 503,
+            content={
+                "status": "ready" if ready else "not_ready",
+                "dialect": platform_store.db.dialect,
+                "checks": checks,
                 "version": "0.1.2",
             },
         )
@@ -784,12 +976,15 @@ def create_platform_router(
         req_id = getattr(request.state, "request_id", None)
         trace_id = getattr(request.state, "trace_id", None)
 
+        timeout_ms = max(100, int(float(ingestion_timeout_seconds) * 1000))
+
         def _run() -> Any:
             return eff_pipeline.process_raw_event_with_quota(
                 payload,
                 project=project,
                 default_policy=default_quota_policy,
                 usage_ledger=usage_ledger,
+                statement_timeout_ms=timeout_ms,
             )
 
         try:
@@ -846,6 +1041,8 @@ def create_platform_router(
             )
 
         project = _resolve_project(auth)
+        cancel_event = threading.Event()
+        timeout_ms = max(100, int(float(ingestion_timeout_seconds) * 1000))
 
         def _process_batch() -> Dict[str, Any]:
             accepted = 0
@@ -854,6 +1051,8 @@ def create_platform_router(
             results: List[Dict[str, Any]] = []
 
             for idx, item in enumerate(events_in):
+                if cancel_event.is_set():
+                    break
                 if not isinstance(item, dict):
                     errors.append({"index": idx, "code": "validation_error", "message": "Item must be an object"})
                     continue
@@ -869,6 +1068,7 @@ def create_platform_router(
                         project=project,
                         default_policy=default_quota_policy,
                         usage_ledger=usage_ledger,
+                        statement_timeout_ms=timeout_ms,
                     )
                     if res.quota_exceeded:
                         errors.append(
@@ -916,6 +1116,7 @@ def create_platform_router(
                 status_code=503, detail="Database error during batch ingestion"
             ) from exc
         except asyncio.TimeoutError as exc:
+            cancel_event.set()
             raise HTTPException(status_code=408, detail="Batch ingestion timed out") from exc
 
         if summary["accepted_count"] == 0 and summary["duplicate_count"] == 0 and summary["rejected_count"] > 0:
@@ -1198,6 +1399,7 @@ def create_platform_router(
         project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
+        include_content: bool = Query(False),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         scoped_proj = _enforce_project_scope(auth, project_id)
@@ -1223,7 +1425,8 @@ def create_platform_router(
             "total": total,
             "limit": limit,
             "offset": offset,
-            "events": [e.to_dict(include_content=True) for e in events],
+            "content_included": include_content,
+            "events": [e.to_dict(include_content=include_content) for e in events],
         }
 
     @router.get("/detections")
@@ -1335,6 +1538,8 @@ def create_platform_router(
         auth: APIKeyRecord = Depends(_authenticate("ingest")),
     ) -> Any:
         """Ingest a Trace payload strictly bound to the authenticated project."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
         requested_proj = payload.get("project")
         if requested_proj is not None and requested_proj != auth.project_id:
             raise HTTPException(
@@ -1342,56 +1547,105 @@ def create_platform_router(
                 detail="Cannot ingest telemetry into another project",
             )
 
+        def _validate_attempt_number(raw_val: Any, default_num: int) -> int:
+            if raw_val is None:
+                return default_num
+            if isinstance(raw_val, bool):
+                raise HTTPException(status_code=422, detail="attempt_number must be a positive integer")
+            if isinstance(raw_val, str):
+                raw_val = raw_val.strip()
+                if not raw_val:
+                    raise HTTPException(status_code=422, detail="attempt_number must be a positive integer")
+            try:
+                if isinstance(raw_val, float):
+                    raise ValueError("float not allowed")
+                val = int(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422, detail="attempt_number must be a positive integer"
+                ) from exc
+            if val < 1:
+                raise HTTPException(
+                    status_code=422, detail="attempt_number must be >= 1"
+                )
+            return val
+
+        def _validate_opt_float(raw_val: Any, field_name: str) -> Optional[float]:
+            if raw_val is None:
+                return None
+            if isinstance(raw_val, bool):
+                raise HTTPException(status_code=422, detail=f"{field_name} must be numeric")
+            try:
+                fval = float(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=f"{field_name} must be numeric") from exc
+            if fval < 0:
+                raise HTTPException(status_code=422, detail=f"{field_name} must be non-negative")
+            return fval
+
         project = _resolve_project(auth)
         trace_id = str(payload.get("trace_id") or "")
         spans_in = payload.get("spans", [])
+        if not isinstance(spans_in, list):
+            raise HTTPException(status_code=422, detail="spans must be a list")
         spans: List[Span] = []
         for s_raw in spans_in:
+            if not isinstance(s_raw, dict):
+                raise HTTPException(status_code=422, detail="Each span must be a JSON object")
+            attempts_in = s_raw.get("attempts", [])
+            if not isinstance(attempts_in, list):
+                raise HTTPException(status_code=422, detail="attempts must be a list")
             atts: List[ProviderAttempt] = []
-            for a_raw in s_raw.get("attempts", []):
-                atts.append(
-                    ProviderAttempt(
-                        provider=str(a_raw.get("provider", "generic")),
-                        model=str(a_raw.get("model", "unknown")),
-                        attempt_number=int(a_raw.get("attempt_number", len(atts) + 1)),
-                        started_at=_parse_iso_dt(a_raw.get("started_at")),
-                        ended_at=_parse_iso_dt(a_raw.get("ended_at")) if a_raw.get("ended_at") else None,
-                        latency_ms=a_raw.get("latency_ms"),
-                        ttft_ms=a_raw.get("ttft_ms"),
-                        status=str(a_raw.get("status", TelemetryStatus.SUCCESS.value)),
-                        error_type=a_raw.get("error_type"),
-                        error_message=redact_secrets(a_raw.get("error_message")),
-                        is_retry=bool(a_raw.get("is_retry", False)),
-                        is_fallback=bool(a_raw.get("is_fallback", False)),
-                        reported_input_tokens=a_raw.get("reported_input_tokens"),
-                        reported_output_tokens=a_raw.get("reported_output_tokens"),
-                        reported_total_tokens=a_raw.get("reported_total_tokens"),
-                        usage_available=bool(a_raw.get("usage_available", False)),
-                        usage_source=str(a_raw.get("usage_source", UsageSource.UNAVAILABLE.value)),
-                        request_hash=a_raw.get("request_hash"),
-                        metadata=redact_secrets(a_raw.get("metadata") or {}),
-                    )
-                )
-            spans.append(
-                Span(
-                    name=str(s_raw.get("name", "span")),
-                    kind=str(s_raw.get("kind", "custom")),
-                    started_at=_parse_iso_dt(s_raw.get("started_at")),
-                    ended_at=_parse_iso_dt(s_raw.get("ended_at")) if s_raw.get("ended_at") else None,
-                    duration_ms=s_raw.get("duration_ms"),
-                    status=str(s_raw.get("status", TelemetryStatus.SUCCESS.value)),
-                    metadata=redact_secrets(s_raw.get("metadata") or {}),
-                    attempts=atts,
-                )
-            )
+            for a_raw in attempts_in:
+                if not isinstance(a_raw, dict):
+                    raise HTTPException(status_code=422, detail="Each attempt must be a JSON object")
+                att_kwargs: Dict[str, Any] = {
+                    "provider": str(a_raw.get("provider", "generic")),
+                    "model": str(a_raw.get("model", "unknown")),
+                    "attempt_number": _validate_attempt_number(
+                        a_raw.get("attempt_number"), len(atts) + 1
+                    ),
+                    "started_at": _parse_iso_dt(a_raw.get("started_at"), strict=True),
+                    "ended_at": _parse_iso_dt(a_raw.get("ended_at"), strict=True) if a_raw.get("ended_at") else None,
+                    "latency_ms": _validate_opt_float(a_raw.get("latency_ms"), "latency_ms"),
+                    "ttft_ms": _validate_opt_float(a_raw.get("ttft_ms"), "ttft_ms"),
+                    "status": str(a_raw.get("status", TelemetryStatus.SUCCESS.value)),
+                    "error_type": a_raw.get("error_type"),
+                    "error_message": redact_secrets(a_raw.get("error_message")),
+                    "is_retry": bool(a_raw.get("is_retry", False)),
+                    "is_fallback": bool(a_raw.get("is_fallback", False)),
+                    "reported_input_tokens": a_raw.get("reported_input_tokens"),
+                    "reported_output_tokens": a_raw.get("reported_output_tokens"),
+                    "reported_total_tokens": a_raw.get("reported_total_tokens"),
+                    "usage_available": bool(a_raw.get("usage_available", False)),
+                    "usage_source": str(a_raw.get("usage_source", UsageSource.UNAVAILABLE.value)),
+                    "request_hash": a_raw.get("request_hash"),
+                    "metadata": redact_secrets(a_raw.get("metadata") or {}),
+                }
+                if a_raw.get("attempt_id"):
+                    att_kwargs["attempt_id"] = str(a_raw["attempt_id"])
+                atts.append(ProviderAttempt(**att_kwargs))
+            span_kwargs: Dict[str, Any] = {
+                "name": str(s_raw.get("name", "span")),
+                "kind": str(s_raw.get("kind", "custom")),
+                "started_at": _parse_iso_dt(s_raw.get("started_at"), strict=True),
+                "ended_at": _parse_iso_dt(s_raw.get("ended_at"), strict=True) if s_raw.get("ended_at") else None,
+                "duration_ms": _validate_opt_float(s_raw.get("duration_ms"), "duration_ms"),
+                "status": str(s_raw.get("status", TelemetryStatus.SUCCESS.value)),
+                "metadata": redact_secrets(s_raw.get("metadata") or {}),
+                "attempts": atts,
+            }
+            if s_raw.get("span_id"):
+                span_kwargs["span_id"] = str(s_raw["span_id"])
+            spans.append(Span(**span_kwargs))
 
         trace_kwargs: Dict[str, Any] = {
             "name": str(payload.get("name", "ai_request")),
             "project": auth.project_id,
             "session_id": payload.get("session_id"),
-            "started_at": _parse_iso_dt(payload.get("started_at")),
-            "ended_at": _parse_iso_dt(payload.get("ended_at")) if payload.get("ended_at") else None,
-            "duration_ms": payload.get("duration_ms"),
+            "started_at": _parse_iso_dt(payload.get("started_at"), strict=True),
+            "ended_at": _parse_iso_dt(payload.get("ended_at"), strict=True) if payload.get("ended_at") else None,
+            "duration_ms": _validate_opt_float(payload.get("duration_ms"), "duration_ms"),
             "status": str(payload.get("status", TelemetryStatus.SUCCESS.value)),
             "metadata": redact_secrets(payload.get("metadata") or {}),
             "spans": spans,
@@ -1400,9 +1654,36 @@ def create_platform_router(
             trace_kwargs["trace_id"] = trace_id
         trace = Trace(**trace_kwargs)
 
+        def _can_share_tx_conn() -> bool:
+            if getattr(storage, "_db", None) is getattr(usage_ledger, "_db", None):
+                return True
+            ledger_db = getattr(usage_ledger, "_db", None)
+            if getattr(ledger_db, "dialect", None) == "sqlite":
+                s_path = getattr(storage, "_db_path", None)
+                l_path = getattr(ledger_db, "_db_path", None)
+                if (
+                    isinstance(s_path, str)
+                    and isinstance(l_path, str)
+                    and s_path != ":memory:"
+                    and l_path != ":memory:"
+                    and os.path.abspath(s_path) == os.path.abspath(l_path)
+                ):
+                    return True
+            return False
+
+        def _save_trace_on_storage(tx_conn: Any = None) -> None:
+            if (
+                tx_conn is not None
+                and _can_share_tx_conn()
+                and "conn" in inspect.signature(storage.save_trace).parameters
+            ):
+                storage.save_trace(trace, conn=tx_conn)  # type: ignore[call-arg]
+            else:
+                storage.save_trace(trace)
+
         def _save_trace_atomic() -> tuple[str, Any]:
             if usage_ledger is None:
-                storage.save_trace(trace)
+                _save_trace_on_storage()
                 return ("ok", None)
             policy = usage_ledger.resolve_effective_quota(project, default_quota_policy)
             with usage_ledger.atomic_project_transaction(project.project_id) as conn:
@@ -1418,12 +1699,14 @@ def create_platform_router(
                             "quota_exceeded",
                             q_status.reason or "Project usage quota exceeded",
                         )
-                storage.save_trace(trace)
+                _save_trace_on_storage(conn)
                 inserted = usage_ledger.record_trace_ingestion(trace, conn=conn)
                 return ("ok", inserted)
 
         try:
             kind, outcome = await asyncio.to_thread(_save_trace_atomic)
+        except TenantConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except StorageError as exc:
             raise HTTPException(
                 status_code=503, detail="Database error during trace ingestion"
@@ -1703,13 +1986,15 @@ def create_platform_router(
     @router.get("/recommendations")
     async def get_project_recommendations(
         project_id: Optional[str] = Query(None),
+        limit: int = Query(1000, ge=1, le=5000),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         scoped_proj = _enforce_project_scope(auth, project_id)
-        traces = storage.get_traces(project=scoped_proj, limit=5000)
+        total_traces = storage.count_traces(project=scoped_proj)
+        traces = storage.get_traces(project=scoped_proj, limit=limit)
         seen_ids = {t.trace_id for t in traces}
-        events, _ = repo.query_events(
-            tenant_id=auth.tenant_id, project_id=scoped_proj, limit=1000
+        events, total_events = repo.query_events(
+            tenant_id=auth.tenant_id, project_id=scoped_proj, limit=limit
         )
         for ev in events:
             projected = ev.to_trace()
@@ -1795,51 +2080,79 @@ def create_platform_router(
             "analysis_status": analysis_status,
             "observation_summary": observation_summary,
             "guidance": guidance,
+            "sample_bounded": (total_traces > limit) or (total_events > limit),
+            "sample_limit": limit,
+            "total_traces": total_traces,
+            "total_events": total_events,
         }
 
     @router.get("/export")
     async def export_project_data(
         project_id: Optional[str] = Query(None),
+        limit: int = Query(500, ge=1, le=5000),
+        offset: int = Query(0, ge=0),
+        include_content: bool = Query(False),
         auth: APIKeyRecord = Depends(_authenticate("dashboard")),
     ) -> Dict[str, Any]:
         scoped_proj = _enforce_project_scope(auth, project_id)
-        traces = storage.get_traces(project=scoped_proj, limit=10000)
-        events, _ = repo.query_events(
-            tenant_id=auth.tenant_id, project_id=scoped_proj, limit=10000
+        total_traces = storage.count_traces(project=scoped_proj)
+        traces = storage.get_traces(project=scoped_proj, limit=limit, offset=offset)
+        events, total_events = repo.query_events(
+            tenant_id=auth.tenant_id, project_id=scoped_proj, limit=limit, offset=offset
         )
         return {
             "tenant_id": auth.tenant_id,
             "project_id": scoped_proj,
             "exported_at": datetime.now(timezone.utc).isoformat(),
+            "limit": limit,
+            "offset": offset,
+            "content_included": include_content,
+            "total_traces": total_traces,
+            "total_events": total_events,
+            "has_more": (offset + len(traces) < total_traces) or (offset + len(events) < total_events),
             "trace_count": len(traces),
             "traces": [t.to_dict() for t in traces],
             "event_count": len(events),
-            "events": [e.to_dict(include_content=True) for e in events],
+            "events": [e.to_dict(include_content=include_content) for e in events],
         }
 
     @router.delete("/data")
     async def delete_project_data(
         request: Request,
+        project_id: Optional[str] = Query(None),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
-        deleted = storage.delete_project_data(auth.project_id)
+        target_project = _resolve_project(auth, project_id)
+        deleted = storage.delete_project_data(target_project.project_id)
         deleted += repo.delete_project_telemetry(
-            tenant_id=auth.tenant_id, project_id=auth.project_id
+            tenant_id=auth.tenant_id, project_id=target_project.project_id
         )
+        sdk_counters_cleared = 0
+        if usage_ledger is not None:
+            sdk_counters_cleared = usage_ledger.reset_sdk_event_counter(
+                target_project.project_id
+            )
         platform_store.record_audit_log(
             tenant_id=auth.tenant_id,
-            project_id=auth.project_id,
+            project_id=target_project.project_id,
             actor_key_id=auth.key_id,
             action="project.data_deleted",
             resource_type="telemetry",
-            resource_id=auth.project_id,
+            resource_id=target_project.project_id,
             request_id=getattr(request.state, "request_id", None),
-            details={"deleted_records": deleted},
+            details={
+                "deleted_records": deleted,
+                "sdk_counters_cleared": sdk_counters_cleared,
+                "preserved_records": ["usage_ledger", "audit_logs"],
+            },
         )
         return {
             "tenant_id": auth.tenant_id,
-            "project_id": auth.project_id,
+            "project_id": target_project.project_id,
             "deleted_records": deleted,
+            "sdk_counters_cleared": sdk_counters_cleared,
+            "preserved_records": ["usage_ledger", "audit_logs"],
+            "policy": "telemetry_purged_billing_quota_audit_preserved",
         }
 
     @router.post("/retention/enforce")
@@ -1849,7 +2162,7 @@ def create_platform_router(
         payload: Optional[Dict[str, Any]] = Body(default=None),
         auth: APIKeyRecord = Depends(_authenticate("admin")),
     ) -> Dict[str, Any]:
-        """Enforce retention window for the selected project and record an audit log."""
+        """Enforce retention window across cloud and legacy telemetry while preserving billing/audit records."""
         if payload is not None and not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
         body = payload or {}
@@ -1865,10 +2178,26 @@ def create_platform_router(
             }
         if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
             raise HTTPException(status_code=422, detail="retention_days must be a positive integer")
-        deleted = repo.enforce_retention(
+        now_utc = datetime.now(timezone.utc)
+        cutoff = now_utc - timedelta(days=days)
+        breakdown = repo.enforce_retention_detailed(
             tenant_id=auth.tenant_id,
             project_id=project.project_id,
             retention_days=days,
+            now=now_utc,
+        )
+        del_legacy_fn = getattr(storage, "delete_traces_before", None)
+        legacy_deleted = (
+            int(del_legacy_fn(project=project.project_id, cutoff=cutoff))
+            if callable(del_legacy_fn)
+            else 0
+        )
+        breakdown["legacy_traces"] = legacy_deleted
+        deleted_total = (
+            breakdown["unified_events"]
+            + breakdown["detections"]
+            + breakdown["optimization_records"]
+            + legacy_deleted
         )
         platform_store.record_audit_log(
             tenant_id=auth.tenant_id,
@@ -1878,13 +2207,20 @@ def create_platform_router(
             resource_type="telemetry",
             resource_id=project.project_id,
             request_id=getattr(request.state, "request_id", None),
-            details={"retention_days": days, "deleted_events": deleted},
+            details={
+                "retention_days": days,
+                "deleted_events": deleted_total,
+                "deleted_breakdown": breakdown,
+                "preserved_records": ["usage_ledger", "audit_logs", "verified_optimizations"],
+            },
         )
         return {
             "tenant_id": auth.tenant_id,
             "project_id": project.project_id,
             "retention_days": days,
-            "deleted_events": deleted,
+            "deleted_events": deleted_total,
+            "deleted_breakdown": breakdown,
+            "preserved_records": ["usage_ledger", "audit_logs", "verified_optimizations"],
             "status": "enforced",
         }
 

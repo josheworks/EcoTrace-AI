@@ -5,7 +5,7 @@ services:
     plan: starter
     buildCommand: pip install ".[postgres]"
     startCommand: uvicorn ecotrace.dashboard.app:create_asgi_app --factory --host 0.0.0.0 --port $PORT --workers ${ECOTRACE_WORKERS:-1}
-    healthCheckPath: /api/v1/health
+    healthCheckPath: /api/v1/ready
     envVars:
       - key: ECOTRACE_MODE
         value: saas
@@ -27,6 +27,12 @@ services:
         value: "2"
       - key: ECOTRACE_RATE_LIMIT_BACKEND
         value: database
+      - key: ECOTRACE_BACKGROUND_DETECTION
+        value: "true"
+      - key: ECOTRACE_RETENTION_INTERVAL_SECONDS
+        value: "1800"
+      - key: ECOTRACE_RETENTION_INITIAL_DELAY_SECONDS
+        value: "5"
       # Render's managed reverse proxy connects from internal private/CGNAT space.
       # _safe_client_ip() walks X-Forwarded-For right-to-left and stops at the first
       # untrusted hop, rejecting client-spoofed headers. Narrow to exact LB CIDRs if known.

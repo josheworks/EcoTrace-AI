@@ -6,6 +6,8 @@ managing hierarchical Traces/Spans/ProviderAttempts, and running workload analys
 
 from __future__ import annotations
 
+import atexit
+import weakref
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from ecotrace.analysis.report import WorkloadAnalyzer, WorkloadReport
@@ -50,6 +52,15 @@ from ecotrace.tracking.session import Session
 from ecotrace.tracking.tracker import Tracker
 from ecotrace.transport import CloudEventExporter
 from ecotrace.utils.sanitization import redact_secrets, sanitize_content
+
+
+def _atexit_close_client(client_ref: "weakref.ref[EcoTrace]") -> None:
+    inst = client_ref()
+    if inst is not None:
+        try:
+            inst.close(timeout=2.0)
+        except Exception:
+            pass
 
 
 class EcoTrace:
@@ -131,6 +142,7 @@ class EcoTrace:
         )
         self._cost_calculator = cost_calculator
 
+        self._closed = False
         self._exporter: Optional[CloudEventExporter] = None
         if self._config.endpoint and self._config.enabled:
             if not self._config.api_key:
@@ -151,6 +163,7 @@ class EcoTrace:
                     "cloud.export", RuntimeError(msg)
                 ),
             )
+            atexit.register(_atexit_close_client, weakref.ref(self))
 
         self._registry = ProviderRegistry()
         for _prov in (
@@ -611,11 +624,14 @@ class EcoTrace:
         """Clear all stored events and traces."""
         self._storage.clear()
 
-    def close(self) -> None:
-        """Flush cloud exporter (if active) and close underlying storage resources."""
+    def close(self, timeout: float = 5.0) -> None:
+        """Flush cloud exporter (if active) within bounded `timeout` and close underlying storage resources."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         if self._exporter is not None:
             try:
-                self._exporter.close()
+                self._exporter.close(timeout=timeout)
             except Exception:
                 pass
         close_fn = getattr(self._storage, "close", None)

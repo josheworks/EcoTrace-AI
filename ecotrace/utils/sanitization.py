@@ -14,20 +14,23 @@ _DEFAULT_SECRET_PATTERNS: List[Pattern[str]] = [
     re.compile(r"gsk_[a-zA-Z0-9_-]{20,}"),  # Groq API keys
     re.compile(r"AIzaSy[a-zA-Z0-9_-]{20,}"),  # Google/Gemini API keys
     re.compile(r"hf_[a-zA-Z0-9]{16,}"),  # HuggingFace tokens
-    re.compile(r"et_live_[a-zA-Z0-9_-]{16,}"),  # EcoTrace Cloud API keys
+    re.compile(r"et_live_[a-zA-Z0-9_-]{16,}"),  # EcoTrace/ADOMO Cloud API keys
+    re.compile(r"adomo_sess_[a-zA-Z0-9_-]{16,}"),  # ADOMO dashboard session tokens
     re.compile(r"eco_[a-zA-Z0-9_-]{16,}"),  # EcoTrace API keys
     re.compile(r"AKIA[0-9A-Z]{16}"),  # AWS Access Key IDs
     re.compile(r"Bearer\s+[a-zA-Z0-9._~+/-]+=*", re.IGNORECASE),  # Bearer tokens
-    re.compile(r"(?im)^(authorization|x-api-key|x-goog-api-key)\s*:\s*[^\r\n]+"),  # Raw headers
+    re.compile(r"(?im)^(authorization|x-api-key|x-goog-api-key|x-csrf-token|cookie)\s*:\s*[^\r\n]+"),  # Raw headers
     re.compile(r"(?<=://)[^:@/\s]+:[^@/\s]+(?=@)"),  # URL embedded user:password
     # Inline key=value or key: value assignments for credentials/env vars
     re.compile(
         r"(?i)\b("
         r"OPENAI_API_KEY|GROQ_API_KEY|OPENROUTER_API_KEY|GEMINI_API_KEY|"
         r"ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY|ECOTRACE_ADMIN_TOKEN|ECOTRACE_API_KEY|"
+        r"ADOMO_ADMIN_TOKEN|ADOMO_API_KEY|ADOMO_DATABASE_URL|ECOTRACE_DATABASE_URL|"
         r"api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|private[_-]?key|"
-        r"auth[_-]?token|access[_-]?token|refresh[_-]?token|password|passwd|secret"
-        r")\b(\s*[=:]\s*)(?:\"[^\r\n\"]+\"|'[^\r\n']+'|[^\s,;\"'\)\]}]+)"
+        r"auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|csrf[_-]?token|"
+        r"token|password|passwd|secret"
+        r")\b(\s*[=:]\s*)(?:\"[^\r\n\"]+\"|'[^\r\n']+'|[^\s,;\"'\)\]}&]+)"
     ),
 ]
 

@@ -71,6 +71,11 @@ class CloudTelemetryRepository:
             else None
         )
         resp_text = event.response if event.content_captured else None
+        sys_hash = (
+            str(event.prompt_metadata.get("system_prompt_hash"))
+            if isinstance(event.prompt_metadata, dict) and event.prompt_metadata.get("system_prompt_hash")
+            else None
+        )
         sql = """
             INSERT INTO unified_events (
                 id, event_id, schema_version, tenant_id, project_id,
@@ -78,7 +83,7 @@ class CloudTelemetryRepository:
                 timestamp, endpoint, http_method, request_status, latency_ms,
                 input_tokens, output_tokens, total_tokens,
                 input_cost, output_cost, total_cost, currency,
-                prompt_hash, normalized_prompt_hash, prompt_metadata_json,
+                prompt_hash, normalized_prompt_hash, system_prompt_hash, prompt_metadata_json,
                 response_status, error_type, finish_reason,
                 environment, tags_json, metadata_json,
                 content_captured, prompt_json, response_text, created_at
@@ -88,7 +93,7 @@ class CloudTelemetryRepository:
                 ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?,
-                ?, ?, ?,
+                ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?
@@ -120,6 +125,7 @@ class CloudTelemetryRepository:
             event.currency,
             event.prompt_hash,
             event.normalized_prompt_hash,
+            sys_hash,
             json.dumps(event.prompt_metadata, default=str),
             event.response_status,
             event.error_type,
@@ -617,10 +623,59 @@ class CloudTelemetryRepository:
         retention_days: int,
         now: Optional[datetime] = None,
     ) -> int:
-        if retention_days <= 0:
-            return 0
-        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
-        return self._db.execute(
-            "DELETE FROM unified_events WHERE tenant_id = ? AND project_id = ? AND timestamp < ?",
-            (tenant_id, project_id, to_utc_iso(cutoff)),
+        breakdown = self.enforce_retention_detailed(
+            tenant_id=tenant_id,
+            project_id=project_id,
+            retention_days=retention_days,
+            now=now,
         )
+        return int(breakdown["unified_events"])
+
+    def enforce_retention_detailed(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        retention_days: int,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, int]:
+        """Purge expired cloud telemetry, detections, and unverified proposals while preserving billing/audit records."""
+        if retention_days <= 0:
+            return {"unified_events": 0, "detections": 0, "optimization_records": 0}
+        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+        cutoff_iso = to_utc_iso(cutoff)
+        del_events = self._db.execute(
+            "DELETE FROM unified_events WHERE tenant_id = ? AND project_id = ? AND timestamp < ?",
+            (tenant_id, project_id, cutoff_iso),
+        )
+        del_detections = self._db.execute(
+            "DELETE FROM detections WHERE tenant_id = ? AND project_id = ? AND updated_at < ?",
+            (tenant_id, project_id, cutoff_iso),
+        )
+        del_unverified_opt = self._db.execute(
+            "DELETE FROM optimization_records WHERE tenant_id = ? AND project_id = ? AND verified = 0 AND created_at < ?",
+            (tenant_id, project_id, cutoff_iso),
+        )
+        return {
+            "unified_events": int(del_events),
+            "detections": int(del_detections),
+            "optimization_records": int(del_unverified_opt),
+        }
+
+    def cleanup_expired_security_state(self, *, now: Optional[datetime] = None) -> Dict[str, int]:
+        """Remove expired/revoked dashboard sessions and stale rate-limit windows."""
+        ref = now or datetime.now(timezone.utc)
+        now_iso = to_utc_iso(ref)
+        stale_rl_iso = to_utc_iso(ref - timedelta(days=1))
+        sess_deleted = self._db.execute(
+            "DELETE FROM dashboard_sessions WHERE expires_at < ? OR revoked = 1",
+            (now_iso,),
+        )
+        rl_deleted = self._db.execute(
+            "DELETE FROM rate_limit_buckets WHERE updated_at < ?",
+            (stale_rl_iso,),
+        )
+        return {
+            "dashboard_sessions": int(sess_deleted),
+            "rate_limit_buckets": int(rl_deleted),
+        }

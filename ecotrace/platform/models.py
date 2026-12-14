@@ -197,3 +197,31 @@ class AuditLogEntry:
             "details": self.details,
             "created_at": self.created_at.isoformat(),
         }
+
+
+@dataclass
+class DashboardSession:
+    """Server-side authenticated dashboard session bound to an active API key & CSRF token."""
+
+    key_id: str
+    tenant_id: str
+    project_id: str
+    session_token_hash: str
+    csrf_token: str
+    expires_at: datetime
+    session_id: str = field(default_factory=lambda: f"sess_{uuid.uuid4().hex[:16]}")
+    created_at: datetime = field(default_factory=_utc_now)
+    revoked: bool = False
+
+    @property
+    def is_expired(self) -> bool:
+        exp = (
+            self.expires_at
+            if self.expires_at.tzinfo is not None
+            else self.expires_at.replace(tzinfo=timezone.utc)
+        )
+        return datetime.now(timezone.utc) >= exp
+
+    @property
+    def is_active(self) -> bool:
+        return not self.revoked and not self.is_expired

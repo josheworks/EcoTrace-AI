@@ -7,7 +7,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterator, List, Optional
 
 from ecotrace.events.schema import IntegrationSource, UnifiedEvent
@@ -296,7 +296,9 @@ class PersistentUsageLedger:
             yield
 
     @contextmanager
-    def atomic_project_transaction(self, project_id: str) -> Iterator[Any]:
+    def atomic_project_transaction(
+        self, project_id: str, *, statement_timeout_ms: Optional[int] = None
+    ) -> Iterator[Any]:
         """Serialize cross-worker quota checks and writes in a single DB transaction.
 
         Holds an in-process project RLock for thread safety AND a transaction-scoped
@@ -308,6 +310,8 @@ class PersistentUsageLedger:
         with self.project_guard(key):
             with self._db.connection() as conn:
                 self._db.acquire_pg_xact_lock(conn, lock_key)
+                if statement_timeout_ms is not None:
+                    self._db.set_pg_statement_timeout(conn, statement_timeout_ms)
                 yield conn
 
     @staticmethod
@@ -716,6 +720,32 @@ class PersistentUsageLedger:
                 )
         except Exception:
             pass
+
+    def reset_sdk_event_counter(self, project_id: str) -> int:
+        """Reset diagnostic raw SDK event counter when project telemetry is purged."""
+        with self._lock:
+            return self._db.execute(
+                "DELETE FROM sdk_event_counters WHERE project_id = ?",
+                (project_id or "default",),
+            )
+
+    def reap_stale_pending_reservations(
+        self, *, max_age_seconds: int = 600, now: Optional[datetime] = None
+    ) -> int:
+        """Cancel stale pending proxy reservations older than `max_age_seconds` so quota slots never leak."""
+        cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=max(60, int(max_age_seconds)))
+        cutoff_iso = to_utc_iso(cutoff)
+        now_iso = to_utc_iso(now or datetime.now(timezone.utc))
+        with self._lock:
+            return self._db.execute(
+                """
+                UPDATE usage_ledger
+                SET status = 'cancelled',
+                    recorded_at = ?
+                WHERE status = 'pending' AND trace_started_at < ?
+                """,
+                (now_iso, cutoff_iso),
+            )
 
     def close(self) -> None:
         with self._lock:

@@ -14,9 +14,10 @@ EcoTrace includes a ready-to-use `render.yaml` blueprint for Render:
    ```bash
    ecotrace serve --host 0.0.0.0 --port 8000 --workers 2
    ```
-4. Health check endpoint: `GET /api/v1/health` (verifies database connectivity, returns `200` or `503`).
-5. Migrations run automatically and idempotently on startup (`schema_migrations` versions `100`, `101`, `102`, `103`).
-6. Multi-worker rate limiting & proxy headers:
+4. Health & readiness endpoints: `GET /api/v1/health` (DB, legacy storage, rate-limiter degradation check) and `GET /api/v1/ready` (adds applied schema migration verification, returns `200` or `503`).
+5. Migrations run automatically and idempotently on startup (`schema_migrations` versions `100`, `101`, `102`, `103`, `104`, `105`, `106`, `107`).
+6. All `ECOTRACE_*` settings and SDK variables also accept matching `ADOMO_*` environment variable aliases (`ECOTRACE_*` takes precedence when both are set).
+7. Multi-worker rate limiting & proxy headers:
    - `render.yaml` configures `ECOTRACE_RATE_LIMIT_BACKEND=database` (using `rate_limit_buckets` in PostgreSQL) so `ECOTRACE_WORKERS=2` shares rate-limit counters across workers.
    - `ECOTRACE_TRUSTED_PROXIES` is configured for Render's internal reverse-proxy CIDRs (`10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10`); `_safe_client_ip()` walks `X-Forwarded-For` right-to-left and ignores spoofed client headers.
    - **Single-worker limitation:** If you set `ECOTRACE_RATE_LIMIT_BACKEND=memory` or use `ECOTRACE_STORAGE_BACKEND=sqlite`, run with `ECOTRACE_WORKERS=1` to avoid per-process rate-limit splitting and SQLite write contention.
@@ -75,6 +76,6 @@ EcoTrace includes a ready-to-use `render.yaml` blueprint for Render:
 | `ECOTRACE_PROXY_ALLOWED_UPSTREAMS` | — | Optional comma-separated allowlist of upstream hosts/URLs |
 
 ## Data Retention & Privacy Policy
-- Content capture is **disabled by default** (`capture_content=False` in SDK, `capture_content_allowed=False` on projects).
-- Provider authorization headers, cookies, API keys (`et_live_*`, `eco_*`, `sk-*`, `gsk_*`, `AIzaSy*`), and bearer tokens are stripped or redacted prior to persistence.
-- Tenant data deletion (`DELETE /api/v1/data`) and retention enforcement (`CloudTelemetryRepository.enforce_retention` / `enforce_retention`) permanently delete records strictly within `(tenant_id, project_id)`.
+- Content capture is **disabled by default** (`capture_content=False` in SDK, `capture_content_allowed=False` on projects), and `GET /api/v1/events` and `GET /api/v1/export` omit captured prompt/response payloads unless `include_content=true` is explicitly requested.
+- Provider authorization headers, `Cookie`, `Forwarded`, `X-Forwarded-*`, API keys (`et_live_*`, `eco_*`, `sk-*`, `gsk_*`, `AIzaSy*`), and bearer tokens are stripped or redacted prior to persistence and upstream proxy forwarding.
+- Tenant telemetry deletion (`DELETE /api/v1/data`) and scheduled retention (`RetentionScheduler` / `POST /api/v1/retention/enforce`) purge expired cloud/legacy telemetry strictly within `(tenant_id, project_id)` while preserving billing/quota (`usage_ledger`), verified optimization records, and `audit_logs`.

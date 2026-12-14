@@ -82,6 +82,9 @@ class DatabaseRateLimiter:
         self.window_seconds = max(1, window_seconds)
         self._lock = threading.Lock()
         self._ops = 0
+        self.degraded = False
+        self.fallback_count = 0
+        self.last_error: Optional[str] = None
         self._fallback = RateLimiter(limit=self.limit, window_seconds=self.window_seconds)
 
     def check(self, key: str) -> Tuple[bool, int, int]:
@@ -124,13 +127,32 @@ class DatabaseRateLimiter:
                         ),
                         (window_start - (self.window_seconds * 2),),
                     )
+            with self._lock:
+                if self.degraded:
+                    self.degraded = False
+                    self.last_error = None
+                    _logger.info(
+                        json.dumps({"event": "rate_limiter_recovered", "backend": "database"})
+                    )
             if count > self.limit:
                 return False, 0, reset_after
             return True, max(0, self.limit - count), reset_after
         except Exception as exc:
-            _logger.warning(
-                "DatabaseRateLimiter fallback to local memory limiter: %s",
-                sanitize_error_message(exc),
+            err_safe = sanitize_error_message(exc)
+            with self._lock:
+                self.degraded = True
+                self.fallback_count += 1
+                self.last_error = err_safe
+                fb_cnt = self.fallback_count
+            _logger.error(
+                json.dumps(
+                    {
+                        "event": "rate_limiter_degraded",
+                        "backend": "memory_fallback",
+                        "fallback_count": fb_cnt,
+                        "error": err_safe,
+                    }
+                )
             )
             return self._fallback.check(key)
 
@@ -159,17 +181,23 @@ def build_error_payload(
 
 _IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 
-_DASHBOARD_CSP = (
-    "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-    "font-src 'self' https://fonts.gstatic.com; "
-    "img-src 'self' data:; "
-    "connect-src 'self'; "
-    "frame-ancestors 'none'; "
-    "base-uri 'self'; "
-    "form-action 'self'"
-)
+def build_dashboard_csp(*, script_sha256: Optional[str] = None) -> str:
+    """Build strict dashboard CSP with zero `'unsafe-inline'` in `script-src`."""
+    hash_src = f" 'sha256-{script_sha256}'" if script_sha256 else ""
+    return (
+        "default-src 'self'; "
+        f"script-src 'self'{hash_src} https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+
+
+_DASHBOARD_CSP = build_dashboard_csp()
 
 
 def _parse_trusted_networks(
@@ -214,6 +242,33 @@ def _safe_client_ip(
         if not any(hop_ip in net for net in trusted_networks):
             return str(hop_ip)
     return peer
+
+
+_AUTH_REQUIRED_WRITE_PREFIXES = (
+    "/api/v1/ingest/",
+    "/api/v1/telemetry/",
+    "/api/v1/proxy/",
+    "/api/v1/retention/",
+    "/v1/",
+    "/proxy/",
+)
+
+
+def _has_auth_material(request: Request) -> bool:
+    """Return True if request carries API key, admin token, bearer auth, or dashboard session cookie."""
+    if (
+        request.headers.get("x-api-key")
+        or request.headers.get("x-ecotrace-key")
+        or request.headers.get("x-adomo-key")
+        or request.headers.get("x-admin-token")
+    ):
+        return True
+    auth_h = (request.headers.get("authorization") or "").strip()
+    if auth_h.lower().startswith("bearer ") and len(auth_h) > 7:
+        return True
+    if request.cookies.get("adomo_session"):
+        return True
+    return False
 
 
 def _apply_security_headers(headers: Any, path: str) -> None:
@@ -282,23 +337,7 @@ def install_security_handlers(
             or request.url.path.startswith("/proxy/")
         )
 
-        if request.method in ("POST", "PUT", "PATCH") and protected_path:
-            body = await request.body()
-            if len(body) > max_request_bytes:
-                resp_413 = JSONResponse(
-                    status_code=413,
-                    content=build_error_payload(
-                        code="payload_too_large",
-                        message=f"Request body exceeds limit of {max_request_bytes} bytes",
-                        request_id=req_id,
-                        trace_id=trace_id,
-                    ),
-                    headers={"X-Request-ID": req_id, "X-Trace-ID": trace_id},
-                )
-                _apply_security_headers(resp_413.headers, request.url.path)
-                return resp_413
-
-        # Rate limit /api/v1 and proxy endpoints (excluding /api/v1/health)
+        # Rate limit /api/v1 and proxy endpoints BEFORE streaming/buffering request body
         rate_headers: Dict[str, str] = {}
         if (
             rate_limiter is not None
@@ -309,6 +348,8 @@ def install_security_handlers(
                 request.headers.get("x-api-key")
                 or request.headers.get("x-ecotrace-key")
                 or request.headers.get("x-adomo-key")
+                or request.headers.get("x-admin-token")
+                or request.cookies.get("adomo_session")
                 or ""
             )
             if not raw_key:
@@ -346,6 +387,54 @@ def install_security_handlers(
                 )
                 _apply_security_headers(resp_429.headers, request.url.path)
                 return resp_429
+
+        # Fail fast on unauthenticated write requests before streaming/buffering payload
+        if (
+            request.method in ("POST", "PUT", "PATCH")
+            and request.url.path.startswith(_AUTH_REQUIRED_WRITE_PREFIXES)
+            and not _has_auth_material(request)
+        ):
+            resp_401 = JSONResponse(
+                status_code=401,
+                content=build_error_payload(
+                    code="unauthorized",
+                    message="Authentication required",
+                    request_id=req_id,
+                    trace_id=trace_id,
+                ),
+                headers={
+                    "X-Request-ID": req_id,
+                    "X-Trace-ID": trace_id,
+                    **rate_headers,
+                },
+            )
+            _apply_security_headers(resp_401.headers, request.url.path)
+            return resp_401
+
+        if request.method in ("POST", "PUT", "PATCH") and protected_path:
+            buf = bytearray()
+            total_bytes = 0
+            async for chunk in request.stream():
+                total_bytes += len(chunk)
+                if total_bytes > max_request_bytes:
+                    resp_413 = JSONResponse(
+                        status_code=413,
+                        content=build_error_payload(
+                            code="payload_too_large",
+                            message=f"Request body exceeds limit of {max_request_bytes} bytes",
+                            request_id=req_id,
+                            trace_id=trace_id,
+                        ),
+                        headers={
+                            "X-Request-ID": req_id,
+                            "X-Trace-ID": trace_id,
+                            **rate_headers,
+                        },
+                    )
+                    _apply_security_headers(resp_413.headers, request.url.path)
+                    return resp_413
+                buf.extend(chunk)
+            request._body = bytes(buf)
 
         response = await call_next(request)
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -386,7 +475,7 @@ def install_security_handlers(
             429: "rate_limit_exceeded",
             503: "service_unavailable",
         }
-        return JSONResponse(
+        resp = JSONResponse(
             status_code=exc.status_code,
             content=build_error_payload(
                 code=code_map.get(exc.status_code, "http_error"),
@@ -396,6 +485,8 @@ def install_security_handlers(
             ),
             headers=getattr(exc, "headers", None) or {},
         )
+        _apply_security_headers(resp.headers, request.url.path)
+        return resp
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
@@ -403,16 +494,26 @@ def install_security_handlers(
     ) -> JSONResponse:
         req_id = getattr(request.state, "request_id", None)
         trace_id = getattr(request.state, "trace_id", None)
-        return JSONResponse(
+        safe_details = [
+            {
+                "loc": err.get("loc"),
+                "msg": sanitize_error_message(str(err.get("msg", "Invalid field"))),
+                "type": err.get("type"),
+            }
+            for err in exc.errors()
+        ]
+        resp = JSONResponse(
             status_code=422,
             content=build_error_payload(
                 code="validation_error",
                 message="Malformed request payload",
                 request_id=req_id,
                 trace_id=trace_id,
-                details=exc.errors(),
+                details=safe_details,
             ),
         )
+        _apply_security_headers(resp.headers, request.url.path)
+        return resp
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(

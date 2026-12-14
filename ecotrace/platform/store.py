@@ -14,6 +14,7 @@ from ecotrace.exceptions import StorageError
 from ecotrace.platform.models import (
     APIKeyRecord,
     AuditLogEntry,
+    DashboardSession,
     Organization,
     Project,
     User,
@@ -475,12 +476,14 @@ class PlatformStore:
         if not hmac.compare_digest(record.key_hash, candidate_hash):
             return None
         now = datetime.now(timezone.utc)
-        now_iso = now.isoformat()
-        self._db.execute(
-            "UPDATE api_keys SET last_used_at = ? WHERE key_id = ?",
-            (now_iso, record.key_id),
-        )
-        record.last_used_at = now
+        last_used = record.last_used_at
+        if last_used is None or (now - last_used).total_seconds() >= 300.0:
+            now_iso = now.isoformat()
+            self._db.execute(
+                "UPDATE api_keys SET last_used_at = ? WHERE key_id = ?",
+                (now_iso, record.key_id),
+            )
+            record.last_used_at = now
         return record
 
     def list_api_keys(
@@ -532,6 +535,8 @@ class PlatformStore:
                 "UPDATE api_keys SET revoked = 1, revoked_at = ? WHERE key_id = ? AND project_id = ?",
                 (now_iso, key_id, project_id),
             )
+        if affected > 0:
+            self.revoke_sessions_for_key(key_id)
         return affected > 0
 
     def rotate_api_key(
@@ -570,6 +575,108 @@ class PlatformStore:
         if revoke_old:
             self.revoke_api_key(old.key_id, project_id=project_id, tenant_id=tenant_id)
         return raw_new, rec_new
+
+    # --- Server-Side Dashboard Sessions (HttpOnly + CSRF) ---
+
+    def create_dashboard_session(
+        self,
+        key_record: APIKeyRecord,
+        *,
+        ttl_hours: int = 12,
+    ) -> Tuple[str, DashboardSession]:
+        """Create a hashed server-side session token + CSRF secret bound to an active key."""
+        raw_session_token = f"adomo_sess_{secrets.token_urlsafe(32)}"
+        token_hash = hash_api_key(raw_session_token)
+        csrf_token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        # Opportunistically prune expired/revoked sessions for this key so rows stay bounded
+        self._db.execute(
+            "DELETE FROM dashboard_sessions WHERE key_id = ? AND (revoked = 1 OR expires_at < ?)",
+            (key_record.key_id, now.isoformat()),
+        )
+        expires_at = now + timedelta(hours=max(1, ttl_hours))
+        if key_record.expires_at is not None:
+            key_exp = (
+                key_record.expires_at
+                if key_record.expires_at.tzinfo is not None
+                else key_record.expires_at.replace(tzinfo=timezone.utc)
+            )
+            if key_exp < expires_at:
+                expires_at = key_exp
+        sess = DashboardSession(
+            key_id=key_record.key_id,
+            tenant_id=key_record.tenant_id,
+            project_id=key_record.project_id,
+            session_token_hash=token_hash,
+            csrf_token=csrf_token,
+            created_at=now,
+            expires_at=expires_at,
+        )
+        self._db.execute(
+            """
+            INSERT INTO dashboard_sessions (
+                session_id, session_token_hash, key_id, tenant_id, project_id,
+                csrf_token, created_at, expires_at, revoked
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                sess.session_id,
+                sess.session_token_hash,
+                sess.key_id,
+                sess.tenant_id,
+                sess.project_id,
+                sess.csrf_token,
+                sess.created_at.isoformat(),
+                sess.expires_at.isoformat(),
+            ),
+        )
+        return raw_session_token, sess
+
+    def verify_dashboard_session(
+        self, raw_session_token: str
+    ) -> Optional[Tuple[DashboardSession, APIKeyRecord]]:
+        """Verify an HttpOnly session token and ensure its backing API key remains active."""
+        if not raw_session_token or not raw_session_token.startswith("adomo_sess_"):
+            return None
+        row = self._db.fetchone(
+            "SELECT * FROM dashboard_sessions WHERE session_token_hash = ?",
+            (hash_api_key(raw_session_token),),
+        )
+        if row is None:
+            return None
+        sess = DashboardSession(
+            session_id=row["session_id"],
+            session_token_hash=row["session_token_hash"],
+            key_id=row["key_id"],
+            tenant_id=row["tenant_id"],
+            project_id=row["project_id"],
+            csrf_token=row["csrf_token"],
+            created_at=_parse_dt(row["created_at"]) or datetime.now(timezone.utc),
+            expires_at=_parse_dt(row["expires_at"]) or datetime.now(timezone.utc),
+            revoked=bool(row["revoked"]),
+        )
+        if not sess.is_active:
+            return None
+        key_rec = self.get_api_key(sess.key_id, project_id=sess.project_id, tenant_id=sess.tenant_id)
+        if key_rec is None or not key_rec.is_active:
+            self.revoke_dashboard_session(raw_session_token)
+            return None
+        return sess, key_rec
+
+    def revoke_dashboard_session(self, raw_session_token: str) -> bool:
+        if not raw_session_token:
+            return False
+        affected = self._db.execute(
+            "UPDATE dashboard_sessions SET revoked = 1 WHERE session_token_hash = ?",
+            (hash_api_key(raw_session_token),),
+        )
+        return affected > 0
+
+    def revoke_sessions_for_key(self, key_id: str) -> int:
+        return self._db.execute(
+            "UPDATE dashboard_sessions SET revoked = 1 WHERE key_id = ?",
+            (key_id,),
+        )
 
     # --- Audit Logs ---
 

@@ -21,6 +21,11 @@ class StorageError(EcoTraceError):
     pass
 
 
+class TenantConflictError(StorageError):
+    """Raised when a write collides with an identifier owned by another project/tenant."""
+    pass
+
+
 class ValidationError(EcoTraceError):
     """Raised when input validation fails."""
     pass

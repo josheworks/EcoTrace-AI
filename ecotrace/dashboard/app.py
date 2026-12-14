@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import hmac
 import json
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
@@ -27,11 +30,14 @@ from ecotrace.platform import (
     create_proxy_router,
 )
 from ecotrace.platform.analytics import CloudAnalyticsEngine
+from ecotrace.platform.deployment import RetentionScheduler
+from ecotrace.platform.event_store import CloudTelemetryRepository
 from ecotrace.platform.pipeline import CloudDetectionEngine, DetectionConfig, EventProcessingPipeline
-from ecotrace.platform.security import DatabaseRateLimiter, RateLimiter, install_security_handlers
+from ecotrace.platform.security import DatabaseRateLimiter, RateLimiter, build_dashboard_csp, install_security_handlers
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.database import DatabaseAdapter
 from ecotrace.storage.postgres import PostgresStorage
+from ecotrace.storage.sqlite import SQLiteStorage
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -89,11 +95,14 @@ def create_app(
             shared_db = DatabaseAdapter(backend="sqlite", db_path=effective_db_path)
 
     effective_storage = storage
-    if effective_storage is None and cfg.storage_backend == "postgres":
-        assert cfg.database_url is not None
-        effective_storage = PostgresStorage(
-            cfg.database_url, connect_fn=pg_connect_fn
-        )
+    if effective_storage is None:
+        if cfg.storage_backend == "postgres":
+            assert cfg.database_url is not None
+            effective_storage = PostgresStorage(
+                cfg.database_url, connect_fn=pg_connect_fn, db=shared_db
+            )
+        else:
+            effective_storage = SQLiteStorage(db_path=effective_db_path, db=shared_db)
 
     service = DashboardService(storage=effective_storage, db_path=effective_db_path)
     platform_store = PlatformStore(db_path=effective_db_path, db=shared_db)
@@ -108,6 +117,7 @@ def create_app(
         cost_calculator=service.cost_calculator,
         detection_engine=detection_engine,
         usage_ledger=usage_ledger,
+        background_detection=cfg.background_detection,
     )
     analytics_engine = CloudAnalyticsEngine(
         shared_db, cost_calculator=service.cost_calculator
@@ -139,11 +149,24 @@ def create_app(
             window_seconds=cfg.rate_limit_window_seconds,
         )
 
+    retention_scheduler = RetentionScheduler(
+        platform_store=platform_store,
+        repo=CloudTelemetryRepository(shared_db),
+        storage=service.storage,
+        usage_ledger=usage_ledger,
+        default_retention_days=cfg.retention_days,
+        interval_seconds=cfg.retention_interval_seconds,
+        initial_delay_seconds=cfg.retention_initial_delay_seconds,
+        pending_ttl_seconds=cfg.pending_reservation_ttl_seconds,
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        retention_scheduler.start()
         try:
             yield
         finally:
+            retention_scheduler.stop()
             pipeline.stop()
             service.close()
             usage_ledger.close()
@@ -163,6 +186,7 @@ def create_app(
     app.state.db = shared_db
     app.state.pipeline = pipeline
     app.state.analytics_engine = analytics_engine
+    app.state.retention_scheduler = retention_scheduler
     app.state.deployment_config = cfg
 
     install_security_handlers(
@@ -181,7 +205,12 @@ def create_app(
             "Authorization",
             "Content-Type",
             "X-API-Key",
+            "X-EcoTrace-Key",
+            "X-Adomo-Key",
+            "X-CSRF-Token",
             "X-Admin-Token",
+            "X-Upstream-Authorization",
+            "X-Provider-API-Key",
             "X-Request-ID",
             "X-Trace-ID",
         ],
@@ -204,11 +233,20 @@ def create_app(
             "api": "/api/",
         }
 
-    # Health Check Route
+    # Health & Readiness Check Routes
     @app.get("/health")
     async def health() -> Dict[str, str]:
-        """Health check endpoint returning system status."""
+        """Liveness health check endpoint returning process status."""
         return {"status": "healthy"}
+
+    @app.get("/ready")
+    async def ready() -> JSONResponse:
+        """Readiness check verifying primary database pool connectivity."""
+        db_ok = shared_db.ping()
+        return JSONResponse(
+            status_code=200 if db_ok else 503,
+            content={"status": "ready" if db_ok else "unavailable", "dialect": shared_db.dialect},
+        )
 
     # Dashboard HTML routes (accessible at /ecotrace/ and /ecotrace)
     @app.get("/ecotrace", response_class=HTMLResponse)
@@ -229,7 +267,15 @@ def create_app(
             runtime_auth_json,
             1,
         )
-        return HTMLResponse(content=content)
+        m_script = re.search(r"<script>(.*?)</script>", content, flags=re.DOTALL)
+        csp_val = build_dashboard_csp(
+            script_sha256=(
+                base64.b64encode(hashlib.sha256(m_script.group(1).encode("utf-8")).digest()).decode("ascii")
+                if m_script
+                else None
+            )
+        )
+        return HTMLResponse(content=content, headers={"Content-Security-Policy": csp_val})
 
     # Optional admin guard for global /api/* dashboard routes in multi-tenant/SaaS mode
     def _require_dashboard_access(
@@ -441,6 +487,7 @@ def create_app(
         default_quota_policy=default_quota_policy,
         max_batch_size=cfg.max_batch_size,
         ingestion_timeout_seconds=cfg.ingestion_timeout_seconds,
+        rate_limiter=effective_rate_limiter,
     )
     app.include_router(platform_router, prefix="/api/v1")
     proxy_router = create_proxy_router(
