@@ -19,7 +19,7 @@ _DEFAULT_SECRET_PATTERNS: List[Pattern[str]] = [
     re.compile(r"eco_[a-zA-Z0-9_-]{16,}"),  # EcoTrace API keys
     re.compile(r"AKIA[0-9A-Z]{16}"),  # AWS Access Key IDs
     re.compile(r"Bearer\s+[a-zA-Z0-9._~+/-]+=*", re.IGNORECASE),  # Bearer tokens
-    re.compile(r"(?im)^(authorization|x-api-key|x-goog-api-key|x-csrf-token|cookie)\s*:\s*[^\r\n]+"),  # Raw headers
+    re.compile(r"(?im)^(authorization|x-api-key|x-ecotrace-key|x-adomo-key|x-admin-token|x-goog-api-key|x-csrf-token|cookie)\s*:\s*[^\r\n]+"),  # Raw headers
     re.compile(r"(?<=://)[^:@/\s]+:[^/\s]+?(?=@[^@/\s'\")\]>]+(?=[/?#\s'\")\]>]|$))"),  # URL embedded user:password (supports literal '@' in password)
     # Inline key=value or key: value assignments for credentials/env vars
     re.compile(

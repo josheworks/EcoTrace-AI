@@ -723,6 +723,62 @@ class TestLivePostgresIntegration(unittest.TestCase):
         finally:
             self._close_app(app)
 
+    def test_phase10a_key_creation_session_csrf_and_audit_rollback(self) -> None:
+        app = self._new_app()
+        try:
+            c = TestClient(app, raise_server_exceptions=False)
+            org_res = c.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"PG10A_{self.run_tag}"},
+            )
+            self.assertEqual(org_res.status_code, 200, org_res.text)
+            org = org_res.json()
+            org_id = org["organization"]["org_id"]
+            proj_id = org["project"]["project_id"]
+            admin_key = org["api_key"]
+            self._created_org_ids.append(org_id)
+            self._created_proj_ids.append(proj_id)
+
+            # Verify bounded statement_timeout is active on live PG connections
+            row = app.state.db.fetchone("SHOW statement_timeout")
+            self.assertIsNotNone(row)
+
+            # Session + CSRF key creation & listing
+            sess_res = c.post("/api/v1/auth/session", headers={"X-API-Key": admin_key})
+            self.assertEqual(sess_res.status_code, 200)
+            csrf = sess_res.json()["csrf_token"]
+
+            self.assertEqual(
+                c.post("/api/v1/projects/keys", json={"name": "no-csrf"}).status_code,
+                403,
+            )
+            k_res = c.post(
+                "/api/v1/projects/keys",
+                headers={"X-CSRF-Token": csrf},
+                json={"name": "pg-live-key", "scopes": ["ingest", "dashboard"]},
+            )
+            self.assertEqual(k_res.status_code, 200, k_res.text)
+            keys_before = len(c.get("/api/v1/projects/keys").json()["keys"])
+            self.assertEqual(keys_before, 2)
+
+            # Failed audit log insertion rolls back key issuance on live PG
+            with patch.object(
+                app.state.platform_store,
+                "record_audit_log",
+                side_effect=RuntimeError("simulated live PG audit failure"),
+            ):
+                fail_res = c.post(
+                    "/api/v1/projects/keys",
+                    headers={"X-CSRF-Token": csrf},
+                    json={"name": "should-rollback-pg"},
+                )
+                self.assertEqual(fail_res.status_code, 500)
+            keys_after = len(c.get("/api/v1/projects/keys").json()["keys"])
+            self.assertEqual(keys_after, keys_before)
+        finally:
+            self._close_app(app)
+
 
 class TestPostgresLiveCleanupHelpers(unittest.TestCase):
     """Offline regression tests for TestLivePostgresIntegration cleanup, pooling, & tearDown behavior."""

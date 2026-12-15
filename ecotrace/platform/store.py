@@ -7,8 +7,9 @@ import hmac
 import json
 import secrets
 import uuid
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ecotrace.exceptions import StorageError
 from ecotrace.platform.models import (
@@ -20,7 +21,7 @@ from ecotrace.platform.models import (
     User,
 )
 from ecotrace.storage.database import DatabaseAdapter
-from ecotrace.utils.sanitization import redact_secrets
+from ecotrace.utils.sanitization import redact_secrets, sanitize_error_message
 
 ACCEPTED_KEY_PREFIXES = ("et_live_", "eco_")
 ALLOWED_SCOPES = frozenset({"ingest", "write", "dashboard", "read", "admin"})
@@ -58,6 +59,27 @@ class PlatformStore:
     def db(self) -> DatabaseAdapter:
         return self._db
 
+    @contextmanager
+    def transaction(
+        self, *, statement_timeout_ms: Optional[int] = None
+    ) -> Iterator[Any]:
+        """Run multi-step platform mutations in a single atomic DB transaction."""
+        with self._db.transaction(statement_timeout_ms=statement_timeout_ms) as conn:
+            yield conn
+
+    def _exec(self, sql: str, params: Sequence[Any] = (), *, conn: Any = None) -> int:
+        if conn is not None:
+            return self._db.execute(sql, params, conn=conn)
+        return self._db.execute(sql, params)
+
+    def _fetchone(self, sql: str, params: Sequence[Any] = (), *, conn: Any = None) -> Any:
+        if conn is not None:
+            return self._db.fetchone(sql, params, conn=conn)
+        return self._db.fetchone(sql, params)
+
+    def _tx(self, conn: Any) -> Any:
+        return nullcontext(conn) if conn is not None else self._db.transaction()
+
     # --- Organizations (Tenants) ---
 
     def create_organization(
@@ -67,6 +89,7 @@ class PlatformStore:
         org_id: Optional[str] = None,
         slug: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        conn: Any = None,
     ) -> Organization:
         clean_name = name.strip()
         if not clean_name:
@@ -80,7 +103,7 @@ class PlatformStore:
             metadata=redact_secrets(metadata or {}),
         )
         try:
-            self._db.execute(
+            self._exec(
                 """
                 INSERT INTO organizations (org_id, name, slug, created_at, metadata)
                 VALUES (?, ?, ?, ?, ?)
@@ -92,10 +115,15 @@ class PlatformStore:
                     org.created_at.isoformat(),
                     json.dumps(org.metadata, default=str),
                 ),
+                conn=conn,
             )
             return org
+        except StorageError:
+            raise
         except Exception as exc:
-            raise StorageError(f"Failed to create organization: {exc}") from exc
+            raise StorageError(
+                f"Failed to create organization: {sanitize_error_message(exc)}"
+            ) from exc
 
     def _row_to_org(self, row: Any) -> Organization:
         meta = json.loads(row["metadata"]) if row["metadata"] else {}
@@ -107,20 +135,25 @@ class PlatformStore:
             metadata=meta if isinstance(meta, dict) else {},
         )
 
-    def get_organization(self, org_id: str) -> Optional[Organization]:
-        row = self._db.fetchone(
-            "SELECT * FROM organizations WHERE org_id = ?", (org_id,)
+    def get_organization(
+        self, org_id: str, *, conn: Any = None
+    ) -> Optional[Organization]:
+        row = self._fetchone(
+            "SELECT * FROM organizations WHERE org_id = ?", (org_id,), conn=conn
         )
         return self._row_to_org(row) if row is not None else None
 
-    def ensure_organization(self, org_id: str, name: Optional[str] = None) -> Organization:
-        existing = self.get_organization(org_id)
+    def ensure_organization(
+        self, org_id: str, name: Optional[str] = None, *, conn: Any = None
+    ) -> Organization:
+        existing = self.get_organization(org_id, conn=conn)
         if existing is not None:
             return existing
         return self.create_organization(
             name=name or f"Tenant {org_id}",
             org_id=org_id,
             slug=f"org-{org_id[-8:].lower()}-{uuid.uuid4().hex[:4]}",
+            conn=conn,
         )
 
     def list_organizations(self) -> List[Organization]:
@@ -136,9 +169,8 @@ class PlatformStore:
         *,
         name: str = "",
         role: str = "member",
+        conn: Any = None,
     ) -> User:
-        if self.get_organization(org_id) is None:
-            raise StorageError(f"Unknown organization: {org_id}")
         user = User(
             email=email.strip().lower(),
             org_id=org_id,
@@ -146,23 +178,31 @@ class PlatformStore:
             role=role,
         )
         try:
-            self._db.execute(
-                """
-                INSERT INTO users (user_id, org_id, email, name, role, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user.user_id,
-                    user.org_id,
-                    user.email,
-                    user.name,
-                    user.role,
-                    user.created_at.isoformat(),
-                ),
-            )
+            with self._tx(conn) as tx_conn:
+                if self.get_organization(org_id, conn=tx_conn) is None:
+                    raise StorageError(f"Unknown organization: {org_id}")
+                self._exec(
+                    """
+                    INSERT INTO users (user_id, org_id, email, name, role, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user.user_id,
+                        user.org_id,
+                        user.email,
+                        user.name,
+                        user.role,
+                        user.created_at.isoformat(),
+                    ),
+                    conn=tx_conn,
+                )
             return user
+        except StorageError:
+            raise
         except Exception as exc:
-            raise StorageError(f"Failed to create user: {exc}") from exc
+            raise StorageError(
+                f"Failed to create user: {sanitize_error_message(exc)}"
+            ) from exc
 
     def list_users(self, org_id: str) -> List[User]:
         rows = self._db.fetchall(
@@ -197,6 +237,7 @@ class PlatformStore:
         max_logical_requests: Optional[int] = None,
         max_reported_tokens: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        conn: Any = None,
     ) -> Project:
         """Create and persist a new tenant-scoped project."""
         for label, qval in (
@@ -207,57 +248,65 @@ class PlatformStore:
                 if isinstance(qval, bool) or not isinstance(qval, int) or qval <= 0:
                     raise StorageError(f"{label} must be a positive integer or None")
 
-        effective_tenant = tenant_id
-        if effective_tenant is None:
-            # Create a dedicated isolated organization per top-level registration so tenants never share org_id
-            org = self.create_organization(name=f"{name.strip()} Org")
-            effective_tenant = org.org_id
-        else:
-            self.ensure_organization(effective_tenant)
-
-        kwargs: Dict[str, Any] = {
-            "name": name,
-            "tenant_id": effective_tenant,
-            "slug": slug or "",
-            "owner_id": owner_id,
-            "environment": environment,
-            "retention_days": retention_days,
-            "capture_content_allowed": capture_content_allowed,
-            "max_logical_requests": max_logical_requests,
-            "max_reported_tokens": max_reported_tokens,
-            "metadata": redact_secrets(metadata or {}),
-        }
-        if project_id is not None:
-            kwargs["project_id"] = project_id
-        proj = Project(**kwargs)
-
         try:
-            self._db.execute(
-                """
-                INSERT INTO projects
-                    (project_id, tenant_id, name, slug, owner_id, environment,
-                     retention_days, capture_content_allowed,
-                     max_logical_requests, max_reported_tokens, created_at, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    proj.project_id,
-                    proj.tenant_id,
-                    proj.name,
-                    proj.slug,
-                    proj.owner_id,
-                    proj.environment,
-                    proj.retention_days,
-                    1 if proj.capture_content_allowed else 0,
-                    proj.max_logical_requests,
-                    proj.max_reported_tokens,
-                    proj.created_at.isoformat(),
-                    json.dumps(proj.metadata, default=str),
-                ),
-            )
-            return proj
+            with self._tx(conn) as tx_conn:
+                effective_tenant = tenant_id
+                if effective_tenant is None:
+                    # Create a dedicated isolated organization per top-level registration so tenants never share org_id
+                    org = self.create_organization(
+                        name=f"{name.strip()} Org", conn=tx_conn
+                    )
+                    effective_tenant = org.org_id
+                else:
+                    self.ensure_organization(effective_tenant, conn=tx_conn)
+
+                kwargs: Dict[str, Any] = {
+                    "name": name,
+                    "tenant_id": effective_tenant,
+                    "slug": slug or "",
+                    "owner_id": owner_id,
+                    "environment": environment,
+                    "retention_days": retention_days,
+                    "capture_content_allowed": capture_content_allowed,
+                    "max_logical_requests": max_logical_requests,
+                    "max_reported_tokens": max_reported_tokens,
+                    "metadata": redact_secrets(metadata or {}),
+                }
+                if project_id is not None:
+                    kwargs["project_id"] = project_id
+                proj = Project(**kwargs)
+
+                self._exec(
+                    """
+                    INSERT INTO projects
+                        (project_id, tenant_id, name, slug, owner_id, environment,
+                         retention_days, capture_content_allowed,
+                         max_logical_requests, max_reported_tokens, created_at, metadata)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        proj.project_id,
+                        proj.tenant_id,
+                        proj.name,
+                        proj.slug,
+                        proj.owner_id,
+                        proj.environment,
+                        proj.retention_days,
+                        1 if proj.capture_content_allowed else 0,
+                        proj.max_logical_requests,
+                        proj.max_reported_tokens,
+                        proj.created_at.isoformat(),
+                        json.dumps(proj.metadata, default=str),
+                    ),
+                    conn=tx_conn,
+                )
+                return proj
+        except StorageError:
+            raise
         except Exception as exc:
-            raise StorageError(f"Failed to create project: {exc}") from exc
+            raise StorageError(
+                f"Failed to create project: {sanitize_error_message(exc)}"
+            ) from exc
 
     def _row_to_project(self, row: Any) -> Project:
         meta = json.loads(row["metadata"]) if row["metadata"] else {}
@@ -280,17 +329,19 @@ class PlatformStore:
         )
 
     def get_project(
-        self, project_id: str, *, tenant_id: Optional[str] = None
+        self, project_id: str, *, tenant_id: Optional[str] = None, conn: Any = None
     ) -> Optional[Project]:
         if tenant_id is not None:
-            row = self._db.fetchone(
+            row = self._fetchone(
                 "SELECT * FROM projects WHERE project_id = ? AND tenant_id = ?",
                 (project_id, tenant_id),
+                conn=conn,
             )
         else:
-            row = self._db.fetchone(
+            row = self._fetchone(
                 "SELECT * FROM projects WHERE project_id = ?",
                 (project_id,),
+                conn=conn,
             )
         return self._row_to_project(row) if row is not None else None
 
@@ -325,6 +376,7 @@ class PlatformStore:
         environment: Optional[str] = None,
         max_logical_requests: Any = _UNSET,
         max_reported_tokens: Any = _UNSET,
+        conn: Any = None,
     ) -> Optional[Project]:
         """Update retention, content capture, environment, or quota policy within strict tenant scope."""
         assignments: List[str] = []
@@ -360,16 +412,18 @@ class PlatformStore:
                 params.append(qval)
 
         if not assignments:
-            return self.get_project(project_id, tenant_id=tenant_id)
+            return self.get_project(project_id, tenant_id=tenant_id, conn=conn)
 
         params.extend([project_id, tenant_id])
-        affected = self._db.execute(
-            f"UPDATE projects SET {', '.join(assignments)} WHERE project_id = ? AND tenant_id = ?",
-            params,
-        )
-        if affected == 0:
-            return None
-        return self.get_project(project_id, tenant_id=tenant_id)
+        with self._tx(conn) as tx_conn:
+            affected = self._exec(
+                f"UPDATE projects SET {', '.join(assignments)} WHERE project_id = ? AND tenant_id = ?",
+                params,
+                conn=tx_conn,
+            )
+            if affected == 0:
+                return None
+            return self.get_project(project_id, tenant_id=tenant_id, conn=tx_conn)
 
     # --- API Keys ---
 
@@ -383,12 +437,9 @@ class PlatformStore:
         expires_in_days: Optional[int] = None,
         expires_at: Optional[datetime] = None,
         rotated_from_key_id: Optional[str] = None,
+        conn: Any = None,
     ) -> Tuple[str, APIKeyRecord]:
         """Generate a cryptographically secure API key for a project; returns `(raw_secret, record)`."""
-        proj = self.get_project(project_id)
-        if proj is None:
-            raise StorageError(f"Unknown project: {project_id}")
-
         if key_prefix not in ACCEPTED_KEY_PREFIXES:
             raise StorageError(
                 f"Unsupported key prefix {key_prefix!r}; expected one of {ACCEPTED_KEY_PREFIXES}"
@@ -402,45 +453,55 @@ class PlatformStore:
         if effective_exp is None and expires_in_days is not None:
             effective_exp = datetime.now(timezone.utc) + timedelta(days=expires_in_days)
 
-        record = APIKeyRecord(
-            tenant_id=proj.tenant_id,
-            project_id=project_id,
-            name=name,
-            key_prefix=prefix_display,
-            key_hash=key_hash,
-            scopes=list(scopes),
-            expires_at=effective_exp,
-            rotated_from_key_id=rotated_from_key_id,
-        )
-
         try:
-            self._db.execute(
-                """
-                INSERT INTO api_keys
-                    (key_id, tenant_id, project_id, name, key_prefix, key_hash,
-                     scopes, revoked, expires_at, rotated_from_key_id, revoked_at,
-                     created_at, last_used_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.key_id,
-                    record.tenant_id,
-                    record.project_id,
-                    record.name,
-                    record.key_prefix,
-                    record.key_hash,
-                    json.dumps(record.scopes),
-                    0,
-                    record.expires_at.isoformat() if record.expires_at else None,
-                    record.rotated_from_key_id,
-                    None,
-                    record.created_at.isoformat(),
-                    None,
-                ),
-            )
-            return raw_key, record
+            with self._tx(conn) as tx_conn:
+                proj = self.get_project(project_id, conn=tx_conn)
+                if proj is None:
+                    raise StorageError(f"Unknown project: {project_id}")
+
+                record = APIKeyRecord(
+                    tenant_id=proj.tenant_id,
+                    project_id=project_id,
+                    name=name,
+                    key_prefix=prefix_display,
+                    key_hash=key_hash,
+                    scopes=list(scopes),
+                    expires_at=effective_exp,
+                    rotated_from_key_id=rotated_from_key_id,
+                )
+
+                self._exec(
+                    """
+                    INSERT INTO api_keys
+                        (key_id, tenant_id, project_id, name, key_prefix, key_hash,
+                         scopes, revoked, expires_at, rotated_from_key_id, revoked_at,
+                         created_at, last_used_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.key_id,
+                        record.tenant_id,
+                        record.project_id,
+                        record.name,
+                        record.key_prefix,
+                        record.key_hash,
+                        json.dumps(record.scopes),
+                        0,
+                        record.expires_at.isoformat() if record.expires_at else None,
+                        record.rotated_from_key_id,
+                        None,
+                        record.created_at.isoformat(),
+                        None,
+                    ),
+                    conn=tx_conn,
+                )
+                return raw_key, record
+        except StorageError:
+            raise
         except Exception as exc:
-            raise StorageError(f"Failed to issue API key: {exc}") from exc
+            raise StorageError(
+                f"Failed to issue API key: {sanitize_error_message(exc)}"
+            ) from exc
 
     def _row_to_key(self, row: Any) -> APIKeyRecord:
         scopes = json.loads(row["scopes"]) if row["scopes"] else []
@@ -502,17 +563,24 @@ class PlatformStore:
         return [self._row_to_key(r) for r in rows]
 
     def get_api_key(
-        self, key_id: str, *, project_id: str, tenant_id: Optional[str] = None
+        self,
+        key_id: str,
+        *,
+        project_id: str,
+        tenant_id: Optional[str] = None,
+        conn: Any = None,
     ) -> Optional[APIKeyRecord]:
         if tenant_id is not None:
-            row = self._db.fetchone(
+            row = self._fetchone(
                 "SELECT * FROM api_keys WHERE key_id = ? AND project_id = ? AND tenant_id = ?",
                 (key_id, project_id, tenant_id),
+                conn=conn,
             )
         else:
-            row = self._db.fetchone(
+            row = self._fetchone(
                 "SELECT * FROM api_keys WHERE key_id = ? AND project_id = ?",
                 (key_id, project_id),
+                conn=conn,
             )
         return self._row_to_key(row) if row is not None else None
 
@@ -522,22 +590,26 @@ class PlatformStore:
         project_id: str,
         *,
         tenant_id: Optional[str] = None,
+        conn: Any = None,
     ) -> bool:
         """Revoke an API key only if it belongs to `project_id` (and `tenant_id` if given)."""
         now_iso = datetime.now(timezone.utc).isoformat()
-        if tenant_id is not None:
-            affected = self._db.execute(
-                "UPDATE api_keys SET revoked = 1, revoked_at = ? WHERE key_id = ? AND project_id = ? AND tenant_id = ?",
-                (now_iso, key_id, project_id, tenant_id),
-            )
-        else:
-            affected = self._db.execute(
-                "UPDATE api_keys SET revoked = 1, revoked_at = ? WHERE key_id = ? AND project_id = ?",
-                (now_iso, key_id, project_id),
-            )
-        if affected > 0:
-            self.revoke_sessions_for_key(key_id)
-        return affected > 0
+        with self._tx(conn) as tx_conn:
+            if tenant_id is not None:
+                affected = self._exec(
+                    "UPDATE api_keys SET revoked = 1, revoked_at = ? WHERE key_id = ? AND project_id = ? AND tenant_id = ?",
+                    (now_iso, key_id, project_id, tenant_id),
+                    conn=tx_conn,
+                )
+            else:
+                affected = self._exec(
+                    "UPDATE api_keys SET revoked = 1, revoked_at = ? WHERE key_id = ? AND project_id = ?",
+                    (now_iso, key_id, project_id),
+                    conn=tx_conn,
+                )
+            if affected > 0:
+                self.revoke_sessions_for_key(key_id, conn=tx_conn)
+            return affected > 0
 
     def rotate_api_key(
         self,
@@ -548,6 +620,7 @@ class PlatformStore:
         revoke_old: bool = True,
         expires_in_days: Optional[int] = None,
         key_prefix: str = "et_live_",
+        conn: Any = None,
     ) -> Optional[Tuple[str, APIKeyRecord]]:
         """Issue a replacement key preserving scopes/name and optionally revoking the old key."""
         if expires_in_days is not None:
@@ -561,20 +634,26 @@ class PlatformStore:
             raise StorageError(
                 f"Unsupported key prefix {key_prefix!r}; expected one of {ACCEPTED_KEY_PREFIXES}"
             )
-        old = self.get_api_key(key_id, project_id=project_id, tenant_id=tenant_id)
-        if old is None or old.revoked:
-            return None
-        raw_new, rec_new = self.issue_api_key(
-            project_id=project_id,
-            name=f"{old.name} (rotated)",
-            scopes=old.scopes,
-            key_prefix=key_prefix,
-            expires_in_days=expires_in_days,
-            rotated_from_key_id=old.key_id,
-        )
-        if revoke_old:
-            self.revoke_api_key(old.key_id, project_id=project_id, tenant_id=tenant_id)
-        return raw_new, rec_new
+        with self._tx(conn) as tx_conn:
+            old = self.get_api_key(
+                key_id, project_id=project_id, tenant_id=tenant_id, conn=tx_conn
+            )
+            if old is None or old.revoked:
+                return None
+            raw_new, rec_new = self.issue_api_key(
+                project_id=project_id,
+                name=f"{old.name} (rotated)",
+                scopes=old.scopes,
+                key_prefix=key_prefix,
+                expires_in_days=expires_in_days,
+                rotated_from_key_id=old.key_id,
+                conn=tx_conn,
+            )
+            if revoke_old:
+                self.revoke_api_key(
+                    old.key_id, project_id=project_id, tenant_id=tenant_id, conn=tx_conn
+                )
+            return raw_new, rec_new
 
     # --- Server-Side Dashboard Sessions (HttpOnly + CSRF) ---
 
@@ -583,17 +662,13 @@ class PlatformStore:
         key_record: APIKeyRecord,
         *,
         ttl_hours: int = 12,
+        conn: Any = None,
     ) -> Tuple[str, DashboardSession]:
         """Create a hashed server-side session token + CSRF secret bound to an active key."""
         raw_session_token = f"adomo_sess_{secrets.token_urlsafe(32)}"
         token_hash = hash_api_key(raw_session_token)
         csrf_token = secrets.token_urlsafe(32)
         now = datetime.now(timezone.utc)
-        # Opportunistically prune expired/revoked sessions for this key so rows stay bounded
-        self._db.execute(
-            "DELETE FROM dashboard_sessions WHERE key_id = ? AND (revoked = 1 OR expires_at < ?)",
-            (key_record.key_id, now.isoformat()),
-        )
         expires_at = now + timedelta(hours=max(1, ttl_hours))
         if key_record.expires_at is not None:
             key_exp = (
@@ -612,24 +687,32 @@ class PlatformStore:
             created_at=now,
             expires_at=expires_at,
         )
-        self._db.execute(
-            """
-            INSERT INTO dashboard_sessions (
-                session_id, session_token_hash, key_id, tenant_id, project_id,
-                csrf_token, created_at, expires_at, revoked
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-            """,
-            (
-                sess.session_id,
-                sess.session_token_hash,
-                sess.key_id,
-                sess.tenant_id,
-                sess.project_id,
-                sess.csrf_token,
-                sess.created_at.isoformat(),
-                sess.expires_at.isoformat(),
-            ),
-        )
+        with self._tx(conn) as tx_conn:
+            # Opportunistically prune expired/revoked sessions for this key so rows stay bounded
+            self._exec(
+                "DELETE FROM dashboard_sessions WHERE key_id = ? AND (revoked = 1 OR expires_at < ?)",
+                (key_record.key_id, now.isoformat()),
+                conn=tx_conn,
+            )
+            self._exec(
+                """
+                INSERT INTO dashboard_sessions (
+                    session_id, session_token_hash, key_id, tenant_id, project_id,
+                    csrf_token, created_at, expires_at, revoked
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    sess.session_id,
+                    sess.session_token_hash,
+                    sess.key_id,
+                    sess.tenant_id,
+                    sess.project_id,
+                    sess.csrf_token,
+                    sess.created_at.isoformat(),
+                    sess.expires_at.isoformat(),
+                ),
+                conn=tx_conn,
+            )
         return raw_session_token, sess
 
     def verify_dashboard_session(
@@ -672,10 +755,11 @@ class PlatformStore:
         )
         return affected > 0
 
-    def revoke_sessions_for_key(self, key_id: str) -> int:
-        return self._db.execute(
+    def revoke_sessions_for_key(self, key_id: str, *, conn: Any = None) -> int:
+        return self._exec(
             "UPDATE dashboard_sessions SET revoked = 1 WHERE key_id = ?",
             (key_id,),
+            conn=conn,
         )
 
     # --- Audit Logs ---
@@ -691,6 +775,7 @@ class PlatformStore:
         actor_key_id: Optional[str] = None,
         request_id: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
+        conn: Any = None,
     ) -> AuditLogEntry:
         entry = AuditLogEntry(
             tenant_id=tenant_id,
@@ -702,7 +787,7 @@ class PlatformStore:
             request_id=request_id,
             details=redact_secrets(details or {}),
         )
-        self._db.execute(
+        self._exec(
             """
             INSERT INTO audit_logs
                 (audit_id, tenant_id, project_id, actor_key_id, action,
@@ -721,6 +806,7 @@ class PlatformStore:
                 json.dumps(entry.details, default=str),
                 entry.created_at.isoformat(),
             ),
+            conn=conn,
         )
         return entry
 

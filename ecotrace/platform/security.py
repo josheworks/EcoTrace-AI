@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import logging
 import threading
 import time
+import traceback
 import uuid
 from collections import defaultdict, deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
@@ -363,7 +365,12 @@ def install_security_handlers(
                 bucket_id = "key:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
             else:
                 bucket_id = "ip:" + _safe_client_ip(request, trusted_networks)
-            allowed, remaining, reset_after = rate_limiter.check(bucket_id)
+            if isinstance(rate_limiter, DatabaseRateLimiter):
+                allowed, remaining, reset_after = await asyncio.to_thread(
+                    rate_limiter.check, bucket_id
+                )
+            else:
+                allowed, remaining, reset_after = rate_limiter.check(bucket_id)
             rate_headers = {
                 "X-RateLimit-Limit": str(rate_limiter.limit),
                 "X-RateLimit-Remaining": str(remaining),
@@ -521,13 +528,17 @@ def install_security_handlers(
     ) -> JSONResponse:
         req_id = getattr(request.state, "request_id", None)
         trace_id = getattr(request.state, "trace_id", None)
+        raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        safe_tb = sanitize_error_message(raw_tb)
         _logger.error(
             json.dumps(
                 {
                     "event": "unhandled_error",
+                    "method": request.method,
                     "path": request.url.path,
                     "error_type": type(exc).__name__,
                     "message": sanitize_error_message(exc),
+                    "traceback": safe_tb,
                     "request_id": req_id,
                     "trace_id": trace_id,
                 }

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ecotrace.exceptions import StorageError
+from ecotrace.utils.sanitization import sanitize_error_message
 
 
 def _translate_placeholders(sql: str, dialect: str) -> str:
@@ -83,15 +84,60 @@ def normalize_postgres_dsn(dsn: str) -> str:
     return f"{scheme_prefix}{normalized_userinfo}@{hostport}{suffix}"
 
 
-def _default_pg_connect(dsn: str) -> Any:
+_PG_DEFAULT_STATEMENT_TIMEOUT_MS = 15_000
+
+
+def _configure_pg_session_timeout(conn: Any, timeout_ms: int) -> None:
+    """Apply a bounded session-level statement_timeout on newly opened PostgreSQL connections."""
+    safe_ms = max(100, min(300_000, int(timeout_ms)))
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute(f"SET statement_timeout = {safe_ms}")
+        commit_fn = getattr(conn, "commit", None)
+        if callable(commit_fn):
+            commit_fn()
+    except Exception:
+        rollback_fn = getattr(conn, "rollback", None)
+        if callable(rollback_fn):
+            try:
+                rollback_fn()
+            except Exception:
+                pass
+    finally:
+        if cur is not None:
+            close_fn = getattr(cur, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+
+def _default_pg_connect(
+    dsn: str, *, statement_timeout_ms: Optional[int] = _PG_DEFAULT_STATEMENT_TIMEOUT_MS
+) -> Any:
     normalized_dsn = normalize_postgres_dsn(dsn)
     for mod_name in ("psycopg", "psycopg2"):
         try:
             mod = __import__(mod_name)
             try:
-                return mod.connect(normalized_dsn, connect_timeout=10)
+                conn = mod.connect(
+                    normalized_dsn,
+                    connect_timeout=10,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=3,
+                )
             except TypeError:
-                return mod.connect(normalized_dsn)
+                try:
+                    conn = mod.connect(normalized_dsn, connect_timeout=10)
+                except TypeError:
+                    conn = mod.connect(normalized_dsn)
+            if statement_timeout_ms is not None and statement_timeout_ms > 0:
+                _configure_pg_session_timeout(conn, statement_timeout_ms)
+            return conn
         except ImportError:
             continue
     raise StorageError(
@@ -115,6 +161,8 @@ _NON_TRANSIENT_SQL_MARKERS = (
 _TRANSIENT_PG_CONN_MARKERS = (
     "connection is closed",
     "connection closed",
+    "connection has been closed",
+    "ssl connection has been closed",
     "server closed the connection",
     "terminating connection",
     "broken pipe",
@@ -123,6 +171,7 @@ _TRANSIENT_PG_CONN_MARKERS = (
     "reset by peer",
     "not connected",
     "bad connection",
+    "connection timed out",
     "consumed",
 )
 
@@ -196,6 +245,7 @@ class DatabaseAdapter:
         pool_timeout: float = 10.0,
         pool_pre_ping_interval: float = 5.0,
         pool_max_age_seconds: float = 1800.0,
+        statement_timeout_ms: Optional[int] = _PG_DEFAULT_STATEMENT_TIMEOUT_MS,
         run_migrations: bool = True,
     ) -> None:
         self.dialect = backend.strip().lower()
@@ -204,7 +254,14 @@ class DatabaseAdapter:
 
         self._db_path = db_path
         self._dsn = normalize_postgres_dsn(dsn) if (self.dialect == "postgres" and dsn) else dsn
-        self._connect_fn = connect_fn or _default_pg_connect
+        self._statement_timeout_ms: Optional[int] = (
+            max(100, min(300_000, int(statement_timeout_ms)))
+            if (statement_timeout_ms is not None and int(statement_timeout_ms) > 0)
+            else None
+        )
+        self._connect_fn = connect_fn or (
+            lambda d: _default_pg_connect(d, statement_timeout_ms=self._statement_timeout_ms)
+        )
         self._pool_size = max(1, pool_size)
         self._max_overflow = max(0, max_overflow)
         self._pool_timeout = max(0.1, float(pool_timeout))
@@ -228,7 +285,9 @@ class DatabaseAdapter:
                 conn.execute("PRAGMA foreign_keys=ON;")
                 self._sqlite_conn = conn
             except sqlite3.Error as exc:
-                raise StorageError(f"Failed to initialize SQLite database: {exc}") from exc
+                raise StorageError(
+                    f"Failed to initialize SQLite database: {sanitize_error_message(exc)}"
+                ) from exc
         else:
             if not self._dsn:
                 raise StorageError("PostgreSQL DSN is required when backend='postgres'")
@@ -240,7 +299,9 @@ class DatabaseAdapter:
                 conn = self._connect_fn(self._dsn)
                 self._pg_pool.put((conn, now_m, now_m))
             except Exception as exc:
-                raise StorageError(f"Failed to connect to PostgreSQL: {exc}") from exc
+                raise StorageError(
+                    f"Failed to connect to PostgreSQL: {sanitize_error_message(exc)}"
+                ) from exc
 
         if run_migrations:
             try:
@@ -259,7 +320,18 @@ class DatabaseAdapter:
         except Exception:
             pass
 
+    @staticmethod
+    def _close_cursor_quietly(cur: Any) -> None:
+        if cur is not None:
+            close_fn = getattr(cur, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def _ping_pg_conn(self, conn: Any) -> bool:
+        cur = None
         try:
             cur = conn.cursor()
             cur.execute("SELECT 1")
@@ -272,6 +344,8 @@ class DatabaseAdapter:
             return True
         except Exception:
             return False
+        finally:
+            self._close_cursor_quietly(cur)
 
     @staticmethod
     def _pg_conn_unusable(conn: Any) -> bool:
@@ -279,8 +353,8 @@ class DatabaseAdapter:
             return True
         info = getattr(conn, "info", None)
         tx_status = getattr(info, "transaction_status", None) if info is not None else None
-        # psycopg TransactionStatus.INERROR == 3 or UNKNOWN == 4
-        if tx_status is not None and int(tx_status) in (3, 4):
+        # psycopg TransactionStatus: 0=IDLE, 1=ACTIVE, 2=INTRANS, 3=INERROR, 4=UNKNOWN
+        if tx_status is not None and int(tx_status) in (1, 2, 3, 4):
             return True
         return False
 
@@ -296,7 +370,7 @@ class DatabaseAdapter:
                 try:
                     yield self._sqlite_conn
                     self._sqlite_conn.commit()
-                except Exception:
+                except BaseException:
                     try:
                         self._sqlite_conn.rollback()
                     except Exception:
@@ -341,7 +415,7 @@ class DatabaseAdapter:
                     conn = cand
                     created_at = cand_created
                     break
-            except Exception:
+            except BaseException:
                 self._pg_semaphore.release()
                 raise
 
@@ -350,7 +424,7 @@ class DatabaseAdapter:
                 yield conn
                 conn.commit()
                 healthy = True
-            except Exception:
+            except BaseException:
                 rollback_fn = getattr(conn, "rollback", None)
                 if callable(rollback_fn):
                     try:
@@ -374,41 +448,101 @@ class DatabaseAdapter:
                 finally:
                     self._pg_semaphore.release()
 
-    def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
-        translated = _translate_placeholders(sql, self.dialect)
-        with self.connection() as conn:
-            cur = conn.cursor()
-            cur.execute(translated, tuple(params))
-            rc = getattr(cur, "rowcount", 0)
-            return max(0, int(rc)) if rc is not None else 0
+    @contextmanager
+    def transaction(
+        self, *, statement_timeout_ms: Optional[int] = None
+    ) -> Iterator[Any]:
+        """Acquire a pre-verified connection for an atomic multi-statement transaction."""
+        with self.connection(_force_ping=(self.dialect == "postgres")) as conn:
+            eff_timeout = (
+                statement_timeout_ms
+                if statement_timeout_ms is not None
+                else self._statement_timeout_ms
+            )
+            if self.dialect == "postgres" and eff_timeout is not None and eff_timeout > 0:
+                self.set_pg_statement_timeout(conn, eff_timeout)
+            yield conn
 
-    def fetchone(self, sql: str, params: Sequence[Any] = ()) -> Any:
+    def execute(
+        self, sql: str, params: Sequence[Any] = (), *, conn: Any = None
+    ) -> int:
         translated = _translate_placeholders(sql, self.dialect)
+        if conn is not None:
+            cur = None
+            try:
+                cur = conn.cursor()
+                cur.execute(translated, tuple(params))
+                rc = getattr(cur, "rowcount", 0)
+                return max(0, int(rc)) if rc is not None else 0
+            finally:
+                self._close_cursor_quietly(cur)
+        with self.connection() as c:
+            cur = None
+            try:
+                cur = c.cursor()
+                cur.execute(translated, tuple(params))
+                rc = getattr(cur, "rowcount", 0)
+                return max(0, int(rc)) if rc is not None else 0
+            finally:
+                self._close_cursor_quietly(cur)
+
+    def fetchone(
+        self, sql: str, params: Sequence[Any] = (), *, conn: Any = None
+    ) -> Any:
+        translated = _translate_placeholders(sql, self.dialect)
+        if conn is not None:
+            cur = None
+            try:
+                cur = conn.cursor()
+                cur.execute(translated, tuple(params))
+                row = cur.fetchone()
+                return _wrap_row(cur, row)
+            finally:
+                self._close_cursor_quietly(cur)
         can_retry = self.dialect == "postgres" and _is_safe_readonly_sql(sql)
         attempts = 2 if can_retry else 1
         for attempt in range(attempts):
             try:
-                with self.connection(_force_ping=(attempt > 0)) as conn:
-                    cur = conn.cursor()
-                    cur.execute(translated, tuple(params))
-                    row = cur.fetchone()
-                    return _wrap_row(cur, row)
+                with self.connection(_force_ping=(attempt > 0)) as c:
+                    cur = None
+                    try:
+                        cur = c.cursor()
+                        cur.execute(translated, tuple(params))
+                        row = cur.fetchone()
+                        return _wrap_row(cur, row)
+                    finally:
+                        self._close_cursor_quietly(cur)
             except Exception as exc:
                 if can_retry and attempt == 0 and _is_transient_pg_error(exc):
                     continue
                 raise
 
-    def fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[Any]:
+    def fetchall(
+        self, sql: str, params: Sequence[Any] = (), *, conn: Any = None
+    ) -> List[Any]:
         translated = _translate_placeholders(sql, self.dialect)
+        if conn is not None:
+            cur = None
+            try:
+                cur = conn.cursor()
+                cur.execute(translated, tuple(params))
+                rows = cur.fetchall()
+                return [_wrap_row(cur, r) for r in rows]
+            finally:
+                self._close_cursor_quietly(cur)
         can_retry = self.dialect == "postgres" and _is_safe_readonly_sql(sql)
         attempts = 2 if can_retry else 1
         for attempt in range(attempts):
             try:
-                with self.connection(_force_ping=(attempt > 0)) as conn:
-                    cur = conn.cursor()
-                    cur.execute(translated, tuple(params))
-                    rows = cur.fetchall()
-                    return [_wrap_row(cur, r) for r in rows]
+                with self.connection(_force_ping=(attempt > 0)) as c:
+                    cur = None
+                    try:
+                        cur = c.cursor()
+                        cur.execute(translated, tuple(params))
+                        rows = cur.fetchall()
+                        return [_wrap_row(cur, r) for r in rows]
+                    finally:
+                        self._close_cursor_quietly(cur)
             except Exception as exc:
                 if can_retry and attempt == 0 and _is_transient_pg_error(exc):
                     continue
