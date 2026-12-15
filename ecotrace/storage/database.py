@@ -243,7 +243,14 @@ class DatabaseAdapter:
                 raise StorageError(f"Failed to connect to PostgreSQL: {exc}") from exc
 
         if run_migrations:
-            self.run_migrations()
+            try:
+                self.run_migrations()
+            except BaseException:
+                try:
+                    self.close()
+                except Exception:
+                    pass
+                raise
 
     @staticmethod
     def _close_quietly(conn: Any) -> None:
@@ -429,6 +436,174 @@ class DatabaseAdapter:
         )
         return cur.fetchone() is not None
 
+    def _preflight_validate_existing_users_table(self, conn: Any) -> None:
+        """Fail fast before Migration 100 if an unrelated/incompatible `users` table already exists."""
+        required_cols = ("user_id", "org_id", "email", "name", "role", "created_at")
+        cur = conn.cursor()
+
+        if self.dialect == "sqlite":
+            row = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                ("users",),
+            ).fetchone()
+            if row is None:
+                return
+            pragma_rows = cur.execute("PRAGMA table_info(users)").fetchall()
+            cols_info = {
+                str(r[1]): (str(r[2] or "").upper(), int(r[5] or 0))
+                for r in pragma_rows
+            }
+            issues: List[str] = []
+            missing = [c for c in required_cols if c not in cols_info]
+            if missing:
+                issues.append(f"missing required columns: {', '.join(missing)}")
+            pk_cols = [
+                col_name
+                for col_name, (_ctype, pk_ord) in sorted(
+                    cols_info.items(), key=lambda kv: kv[1][1]
+                )
+                if pk_ord > 0
+            ]
+            if pk_cols != ["user_id"]:
+                issues.append(f"primary key is {pk_cols or ['<none>']}, expected ['user_id']")
+            for key_col in ("user_id", "org_id"):
+                if key_col in cols_info:
+                    ctype = cols_info[key_col][0]
+                    if ctype and any(bad in ctype for bad in ("UUID", "INT", "BOOL", "DATE", "TIME")):
+                        issues.append(f"column '{key_col}' has incompatible type {ctype!r}")
+            if issues:
+                raise StorageError(
+                    "Migration 100 aborted: incompatible pre-existing 'users' table detected "
+                    f"({'; '.join(issues)}). ADOMO Cloud expects users(user_id TEXT PRIMARY KEY, "
+                    "org_id TEXT NOT NULL, email TEXT NOT NULL, name TEXT, role TEXT, created_at TEXT). "
+                    "Use an isolated clean database or schema rather than modifying existing tables."
+                )
+            return
+
+        # PostgreSQL path (with savepoint-guarded fallback ONLY for SQLite-backed DBAPI test doubles)
+        pg_double_fallback = False
+        exists = False
+        try:
+            cur.execute("SAVEPOINT sp_preflight_users_exists")
+            cur.execute(
+                _translate_placeholders(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema = current_schema() AND table_name = ?",
+                    self.dialect,
+                ),
+                ("users",),
+            )
+            exists = cur.fetchone() is not None
+            cur.execute("RELEASE SAVEPOINT sp_preflight_users_exists")
+        except Exception as exc:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_preflight_users_exists")
+            except Exception:
+                pass
+            msg = str(exc).lower()
+            if "no such table" in msg or "no such function" in msg:
+                pg_double_fallback = True
+            else:
+                raise
+
+        if pg_double_fallback:
+            cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+            )
+            row = cur.fetchone()
+            if row is None:
+                return
+            cur.execute("PRAGMA table_info(users)")
+            pragma_rows = cur.fetchall()
+            cols_info = {
+                str(r[1]): (str(r[2] or "").upper(), int(r[5] or 0))
+                for r in pragma_rows
+            }
+            issues = []
+            missing = [c for c in required_cols if c not in cols_info]
+            if missing:
+                issues.append(f"missing required columns: {', '.join(missing)}")
+            pk_cols = [
+                col_name
+                for col_name, (_ctype, pk_ord) in sorted(
+                    cols_info.items(), key=lambda kv: kv[1][1]
+                )
+                if pk_ord > 0
+            ]
+            if pk_cols != ["user_id"]:
+                issues.append(f"primary key is {pk_cols or ['<none>']}, expected ['user_id']")
+            if issues:
+                raise StorageError(
+                    "Migration 100 aborted: incompatible pre-existing 'users' table detected "
+                    f"({'; '.join(issues)}). Use an isolated clean database or schema rather than modifying existing tables."
+                )
+            return
+
+        if not exists:
+            return
+
+        issues = []
+        missing = [c for c in required_cols if not self._column_exists(conn, "users", c)]
+        if missing:
+            issues.append(f"missing required columns: {', '.join(missing)}")
+
+        for key_col in ("user_id", "org_id"):
+            if key_col not in missing:
+                try:
+                    cur.execute("SAVEPOINT sp_preflight_users_type")
+                    cur.execute(
+                        _translate_placeholders(
+                            "SELECT data_type FROM information_schema.columns "
+                            "WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
+                            self.dialect,
+                        ),
+                        ("users", key_col),
+                    )
+                    t_row = cur.fetchone()
+                    cur.execute("RELEASE SAVEPOINT sp_preflight_users_type")
+                    if t_row is not None and t_row[0] is not None:
+                        dtype = str(t_row[0]).lower()
+                        if dtype not in ("text", "character varying"):
+                            issues.append(f"column '{key_col}' has incompatible type {dtype!r}")
+                except Exception:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_preflight_users_type")
+                    except Exception:
+                        pass
+
+        try:
+            cur.execute("SAVEPOINT sp_preflight_users_pk")
+            cur.execute(
+                """
+                SELECT a.attname
+                FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+                WHERE n.nspname = current_schema()
+                  AND c.relname = 'users'
+                  AND i.indisprimary
+                ORDER BY array_position(i.indkey, a.attnum)
+                """
+            )
+            pk_cols = [str(r[0]) for r in cur.fetchall()]
+            cur.execute("RELEASE SAVEPOINT sp_preflight_users_pk")
+            if pk_cols != ["user_id"]:
+                issues.append(f"primary key is {pk_cols or ['<none>']}, expected ['user_id']")
+        except Exception:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_preflight_users_pk")
+            except Exception:
+                pass
+
+        if issues:
+            raise StorageError(
+                "Migration 100 aborted: incompatible pre-existing 'users' table detected "
+                f"({'; '.join(issues)}). ADOMO Cloud expects users(user_id TEXT PRIMARY KEY, "
+                "org_id TEXT NOT NULL, email TEXT NOT NULL, name TEXT, role TEXT, created_at TEXT). "
+                "Use an isolated clean database or schema rather than modifying existing tables."
+            )
+
     def _safe_add_column(self, conn: Any, table: str, column: str, col_def: str) -> None:
         if not self._column_exists(conn, table, column):
             cur = conn.cursor()
@@ -514,17 +689,39 @@ class DatabaseAdapter:
         with self.connection() as conn:
             self.acquire_pg_xact_lock(conn, 84291042)
             cur = conn.cursor()
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version    INTEGER PRIMARY KEY,
-                    name       TEXT NOT NULL,
-                    applied_at TEXT NOT NULL
-                );
-                """
-            )
-            cur.execute("SELECT version FROM schema_migrations")
-            applied = {int(r[0]) for r in cur.fetchall()}
+            applied: set[int] = set()
+            has_migrations_table = False
+            try:
+                cur.execute("SAVEPOINT sp_read_schema_migrations")
+                cur.execute("SELECT version FROM schema_migrations")
+                applied = {int(r[0]) for r in cur.fetchall()}
+                has_migrations_table = True
+                cur.execute("RELEASE SAVEPOINT sp_read_schema_migrations")
+            except Exception as exc:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_read_schema_migrations")
+                except Exception:
+                    pass
+                msg = str(exc).lower()
+                if "no such table" not in msg and "does not exist" not in msg:
+                    raise
+
+            # Pre-flight validation before creating schema_migrations or executing any Migration 100 DDL
+            if 100 not in applied:
+                self._preflight_validate_existing_users_table(conn)
+
+            if not has_migrations_table:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version    INTEGER PRIMARY KEY,
+                        name       TEXT NOT NULL,
+                        applied_at TEXT NOT NULL
+                    );
+                    """
+                )
+                cur.execute("SELECT version FROM schema_migrations")
+                applied = {int(r[0]) for r in cur.fetchall()}
 
             # Migration 100: Multi-tenant Organizations, Users, Projects, API Keys, Audit Logs
             if 100 not in applied:

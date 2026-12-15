@@ -1160,7 +1160,12 @@ class TestPhase84InfrastructureAndSdk(unittest.TestCase):
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         db_path = tmp.name
         tmp.close()
-        app = create_app(db_path=db_path)
+        cfg = DeploymentConfig(
+            mode="self_hosted",
+            storage_backend="sqlite",
+            sqlite_path=db_path,
+        )
+        app = create_app(db_path=db_path, deployment_config=cfg)
         client = TestClient(app)
         try:
             r_ok = client.get("/api/v1/ready")
@@ -2312,6 +2317,232 @@ class TestPhase86Stage3Remediation(unittest.TestCase):
             self.assertEqual(sys_dets, [])
         finally:
             _cleanup_app(app, db_path)
+
+
+class TestPhase9MigrationPreflightAndIsolation(unittest.TestCase):
+    """Regression tests for SQLite test isolation and Migration 100 pre-flight users checks."""
+
+    def test_sqlite_test_isolation_ignores_postgres_env_vars(self) -> None:
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        db_path = tmp.name
+        tmp.close()
+        with patch.dict(
+            os.environ,
+            {
+                "ECOTRACE_STORAGE_BACKEND": "postgres",
+                "ADOMO_STORAGE_BACKEND": "postgres",
+                "ECOTRACE_DATABASE_URL": "postgresql://bad:invalid@127.0.0.1:1/never_called",
+                "ADOMO_DATABASE_URL": "postgresql://bad:invalid@127.0.0.1:1/never_called",
+            },
+        ):
+            cfg = DeploymentConfig(
+                mode="self_hosted",
+                storage_backend="sqlite",
+                sqlite_path=db_path,
+            )
+            app = create_app(db_path=db_path, deployment_config=cfg)
+            client = TestClient(app)
+            try:
+                self.assertEqual(app.state.db.dialect, "sqlite")
+                res = client.get("/api/v1/ready")
+                self.assertEqual(res.status_code, 200)
+                body = res.json()
+                self.assertEqual(body["dialect"], "sqlite")
+                self.assertEqual(body["checks"]["migrations"], "ok")
+            finally:
+                _cleanup_app(app, db_path)
+
+    def test_migration_100_preflight_rejects_incompatible_sqlite_users_without_mutation(self) -> None:
+        from ecotrace.exceptions import StorageError
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        db_path = tmp.name
+        tmp.close()
+        try:
+            raw = sqlite3.connect(db_path)
+            raw.execute(
+                """
+                CREATE TABLE users (
+                    id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL,
+                    full_name TEXT,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL
+                )
+                """
+            )
+            raw.execute(
+                "INSERT INTO users (id, email, full_name, password_hash, role) VALUES (?, ?, ?, ?, ?)",
+                ("ext-1", "ext@example.com", "External User", "bcrypt$hash", "admin"),
+            )
+            raw.commit()
+            raw.close()
+
+            with self.assertRaises(StorageError) as ctx:
+                DatabaseAdapter(backend="sqlite", db_path=db_path)
+            msg = str(ctx.exception)
+            self.assertIn("incompatible pre-existing 'users' table", msg)
+            self.assertIn("org_id", msg)
+            self.assertIn("user_id", msg)
+
+            # Verify existing foreign table/row and schema remain completely unmutated
+            verify = sqlite3.connect(db_path)
+            try:
+                cols = [r[1] for r in verify.execute("PRAGMA table_info(users)").fetchall()]
+                self.assertEqual(cols, ["id", "email", "full_name", "password_hash", "role"])
+                row = verify.execute("SELECT id, email FROM users").fetchone()
+                self.assertEqual(tuple(row), ("ext-1", "ext@example.com"))
+                tables = {
+                    r[0]
+                    for r in verify.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+                }
+                self.assertNotIn("organizations", tables)
+                self.assertNotIn("projects", tables)
+                self.assertNotIn("schema_migrations", tables)
+            finally:
+                verify.close()
+        finally:
+            for suffix in ("", "-wal", "-shm"):
+                if os.path.exists(db_path + suffix):
+                    os.remove(db_path + suffix)
+
+    def test_migration_100_preflight_rejects_incompatible_postgres_users_and_rolls_back(self) -> None:
+        from ecotrace.exceptions import StorageError
+
+        # 1. SQLite-backed _FakePGConn with pre-existing incompatible users table
+        fake_conn = _FakePGConn()
+        fake_conn._db.execute(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT)"
+        )
+        fake_conn._db.commit()
+        fake_conn.close = lambda: None  # type: ignore[method-assign]
+        with self.assertRaises(StorageError) as ctx:
+            DatabaseAdapter(
+                backend="postgres",
+                dsn="postgresql://fake/preflight",
+                connect_fn=lambda _d: fake_conn,
+            )
+        self.assertIn("incompatible pre-existing 'users' table", str(ctx.exception))
+        fake_tables = {
+            r[0]
+            for r in fake_conn._db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        self.assertNotIn("organizations", fake_tables)
+        self.assertNotIn("schema_migrations", fake_tables)
+        fake_conn._db.close()
+
+        # 2. Native PostgreSQL information_schema + pg_index inspection SQL path
+        pg_log: list[str] = []
+        pg_state = {"rollbacks": 0}
+
+        class _NativeInspectCursor:
+            def __init__(self) -> None:
+                self._rows: list[tuple] = []
+
+            def execute(self, sql: str, params=()) -> None:  # type: ignore[no-untyped-def]
+                pg_log.append(sql.strip())
+                if "SELECT version FROM schema_migrations" in sql:
+                    self._rows = []
+                elif "FROM information_schema.tables" in sql:
+                    self._rows = [(1,)]
+                elif "SELECT column_name FROM information_schema.columns" in sql:
+                    # External table has email & role only, missing user_id, org_id, name, created_at
+                    col = params[1]
+                    self._rows = [(col,)] if col in ("email", "role") else []
+                elif "FROM pg_index" in sql:
+                    self._rows = [("id",)]
+                elif "CREATE TABLE IF NOT EXISTS organizations" in sql:
+                    raise AssertionError("Migration 100 DDL must not execute when pre-flight fails")
+                else:
+                    self._rows = []
+
+            def fetchone(self):  # type: ignore[no-untyped-def]
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self):  # type: ignore[no-untyped-def]
+                return list(self._rows)
+
+        class _NativeInspectPGConn:
+            closed = False
+            broken = False
+
+            def cursor(self) -> _NativeInspectCursor:
+                return _NativeInspectCursor()
+
+            def commit(self) -> None:
+                raise AssertionError("Failed migration must never commit")
+
+            def rollback(self) -> None:
+                pg_state["rollbacks"] += 1
+
+            def close(self) -> None:
+                self.closed = True
+
+        with self.assertRaises(StorageError) as pg_ctx:
+            DatabaseAdapter(
+                backend="postgres",
+                dsn="postgresql://fake/native_preflight",
+                connect_fn=lambda _d: _NativeInspectPGConn(),
+            )
+        pg_msg = str(pg_ctx.exception)
+        self.assertIn("missing required columns", pg_msg)
+        self.assertIn("user_id", pg_msg)
+        self.assertIn("org_id", pg_msg)
+        self.assertIn("primary key is ['id'], expected ['user_id']", pg_msg)
+        self.assertGreaterEqual(pg_state["rollbacks"], 1)
+        self.assertFalse(any("CREATE TABLE IF NOT EXISTS organizations" in s for s in pg_log))
+
+    def test_migration_100_preflight_allows_clean_and_compatible_databases(self) -> None:
+        # Clean SQLite DB and clean _FakePGConn Postgres DB succeed cleanly
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        db_path = tmp.name
+        tmp.close()
+        try:
+            clean_sqlite = DatabaseAdapter(backend="sqlite", db_path=db_path)
+            try:
+                self.assertEqual(clean_sqlite.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107])
+            finally:
+                clean_sqlite.close()
+
+            # Pre-existing compatible ADOMO users table passes pre-flight cleanly
+            compat_path = db_path + ".compat"
+            raw = sqlite3.connect(compat_path)
+            raw.execute(
+                """
+                CREATE TABLE users (
+                    user_id    TEXT PRIMARY KEY,
+                    org_id     TEXT NOT NULL,
+                    email      TEXT NOT NULL UNIQUE,
+                    name       TEXT NOT NULL DEFAULT '',
+                    role       TEXT NOT NULL DEFAULT 'member',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            raw.commit()
+            raw.close()
+            compat_db = DatabaseAdapter(backend="sqlite", db_path=compat_path)
+            try:
+                self.assertEqual(compat_db.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107])
+            finally:
+                compat_db.close()
+                for suffix in ("", "-wal", "-shm"):
+                    if os.path.exists(compat_path + suffix):
+                        os.remove(compat_path + suffix)
+
+            clean_pg = DatabaseAdapter(
+                backend="postgres",
+                dsn="postgresql://fake/clean_pg",
+                connect_fn=lambda _d: _FakePGConn(),
+            )
+            try:
+                self.assertEqual(clean_pg.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107])
+            finally:
+                clean_pg.close()
+        finally:
+            for suffix in ("", "-wal", "-shm"):
+                if os.path.exists(db_path + suffix):
+                    os.remove(db_path + suffix)
 
 
 if __name__ == "__main__":

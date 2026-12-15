@@ -95,416 +95,448 @@ def create_app(
             shared_db = DatabaseAdapter(backend="sqlite", db_path=effective_db_path)
 
     effective_storage = storage
-    if effective_storage is None:
-        if cfg.storage_backend == "postgres":
-            assert cfg.database_url is not None
-            effective_storage = PostgresStorage(
-                cfg.database_url, connect_fn=pg_connect_fn, db=shared_db
+    service: Optional[DashboardService] = None
+    platform_store: Optional[PlatformStore] = None
+    usage_ledger: Optional[PersistentUsageLedger] = None
+    pipeline: Optional[EventProcessingPipeline] = None
+    try:
+        if effective_storage is None:
+            if cfg.storage_backend == "postgres":
+                assert cfg.database_url is not None
+                effective_storage = PostgresStorage(
+                    cfg.database_url, connect_fn=pg_connect_fn, db=shared_db
+                )
+            else:
+                effective_storage = SQLiteStorage(db_path=effective_db_path, db=shared_db)
+
+        service = DashboardService(storage=effective_storage, db_path=effective_db_path)
+        platform_store = PlatformStore(db_path=effective_db_path, db=shared_db)
+        usage_ledger = PersistentUsageLedger(db_path=effective_db_path, db=shared_db)
+        detection_engine = CloudDetectionEngine(
+            shared_db,
+            cost_calculator=service.cost_calculator,
+            config=DetectionConfig(similarity_threshold=cfg.similarity_threshold),
+        )
+        pipeline = EventProcessingPipeline(
+            shared_db,
+            cost_calculator=service.cost_calculator,
+            detection_engine=detection_engine,
+            usage_ledger=usage_ledger,
+            background_detection=cfg.background_detection,
+        )
+        analytics_engine = CloudAnalyticsEngine(
+            shared_db, cost_calculator=service.cost_calculator
+        )
+        default_quota_policy: Optional[QuotaPolicy] = None
+        if (
+            cfg.default_max_logical_requests is not None
+            or cfg.default_max_reported_tokens is not None
+        ):
+            default_quota_policy = QuotaPolicy(
+                max_logical_requests=cfg.default_max_logical_requests,
+                max_reported_tokens=cfg.default_max_reported_tokens,
+            )
+
+        use_db_rate_limiter = cfg.rate_limit_backend == "database" or (
+            cfg.rate_limit_backend == "auto" and cfg.workers > 1
+        )
+        if rate_limiter is not None:
+            effective_rate_limiter = rate_limiter
+        elif use_db_rate_limiter:
+            effective_rate_limiter = DatabaseRateLimiter(
+                shared_db,
+                limit=cfg.rate_limit_requests,
+                window_seconds=cfg.rate_limit_window_seconds,
             )
         else:
-            effective_storage = SQLiteStorage(db_path=effective_db_path, db=shared_db)
+            effective_rate_limiter = RateLimiter(
+                limit=cfg.rate_limit_requests,
+                window_seconds=cfg.rate_limit_window_seconds,
+            )
 
-    service = DashboardService(storage=effective_storage, db_path=effective_db_path)
-    platform_store = PlatformStore(db_path=effective_db_path, db=shared_db)
-    usage_ledger = PersistentUsageLedger(db_path=effective_db_path, db=shared_db)
-    detection_engine = CloudDetectionEngine(
-        shared_db,
-        cost_calculator=service.cost_calculator,
-        config=DetectionConfig(similarity_threshold=cfg.similarity_threshold),
-    )
-    pipeline = EventProcessingPipeline(
-        shared_db,
-        cost_calculator=service.cost_calculator,
-        detection_engine=detection_engine,
-        usage_ledger=usage_ledger,
-        background_detection=cfg.background_detection,
-    )
-    analytics_engine = CloudAnalyticsEngine(
-        shared_db, cost_calculator=service.cost_calculator
-    )
-    default_quota_policy: Optional[QuotaPolicy] = None
-    if (
-        cfg.default_max_logical_requests is not None
-        or cfg.default_max_reported_tokens is not None
-    ):
-        default_quota_policy = QuotaPolicy(
-            max_logical_requests=cfg.default_max_logical_requests,
-            max_reported_tokens=cfg.default_max_reported_tokens,
+        retention_scheduler = RetentionScheduler(
+            platform_store=platform_store,
+            repo=CloudTelemetryRepository(shared_db),
+            storage=service.storage,
+            usage_ledger=usage_ledger,
+            default_retention_days=cfg.retention_days,
+            interval_seconds=cfg.retention_interval_seconds,
+            initial_delay_seconds=cfg.retention_initial_delay_seconds,
+            pending_ttl_seconds=cfg.pending_reservation_ttl_seconds,
         )
 
-    use_db_rate_limiter = cfg.rate_limit_backend == "database" or (
-        cfg.rate_limit_backend == "auto" and cfg.workers > 1
-    )
-    if rate_limiter is not None:
-        effective_rate_limiter = rate_limiter
-    elif use_db_rate_limiter:
-        effective_rate_limiter = DatabaseRateLimiter(
-            shared_db,
-            limit=cfg.rate_limit_requests,
-            window_seconds=cfg.rate_limit_window_seconds,
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+            retention_scheduler.start()
+            try:
+                yield
+            finally:
+                retention_scheduler.stop()
+                pipeline.stop()
+                service.close()
+                usage_ledger.close()
+                platform_store.close()
+                if db is None:
+                    shared_db.close()
+
+        app = FastAPI(
+            title="EcoTrace AI Observability & Cloud Platform",
+            description="Multi-tenant LLM observability, detection, and optimization platform",
+            version="0.1.2",
+            lifespan=lifespan,
         )
-    else:
-        effective_rate_limiter = RateLimiter(
-            limit=cfg.rate_limit_requests,
-            window_seconds=cfg.rate_limit_window_seconds,
-        )
+        app.state.service = service
+        app.state.platform_store = platform_store
+        app.state.usage_ledger = usage_ledger
+        app.state.db = shared_db
+        app.state.pipeline = pipeline
+        app.state.analytics_engine = analytics_engine
+        app.state.retention_scheduler = retention_scheduler
+        app.state.deployment_config = cfg
 
-    retention_scheduler = RetentionScheduler(
-        platform_store=platform_store,
-        repo=CloudTelemetryRepository(shared_db),
-        storage=service.storage,
-        usage_ledger=usage_ledger,
-        default_retention_days=cfg.retention_days,
-        interval_seconds=cfg.retention_interval_seconds,
-        initial_delay_seconds=cfg.retention_initial_delay_seconds,
-        pending_ttl_seconds=cfg.pending_reservation_ttl_seconds,
-    )
-
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        retention_scheduler.start()
-        try:
-            yield
-        finally:
-            retention_scheduler.stop()
-            pipeline.stop()
-            service.close()
-            usage_ledger.close()
-            platform_store.close()
-            if db is None:
-                shared_db.close()
-
-    app = FastAPI(
-        title="EcoTrace AI Observability & Cloud Platform",
-        description="Multi-tenant LLM observability, detection, and optimization platform",
-        version="0.1.2",
-        lifespan=lifespan,
-    )
-    app.state.service = service
-    app.state.platform_store = platform_store
-    app.state.usage_ledger = usage_ledger
-    app.state.db = shared_db
-    app.state.pipeline = pipeline
-    app.state.analytics_engine = analytics_engine
-    app.state.retention_scheduler = retention_scheduler
-    app.state.deployment_config = cfg
-
-    install_security_handlers(
-        app,
-        max_request_bytes=cfg.max_request_bytes,
-        rate_limiter=effective_rate_limiter,
-        trusted_proxies=cfg.trusted_proxies,
-    )
-
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=effective_origins,
-        allow_credentials=effective_creds,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=[
-            "Authorization",
-            "Content-Type",
-            "X-API-Key",
-            "X-EcoTrace-Key",
-            "X-Adomo-Key",
-            "X-CSRF-Token",
-            "X-Admin-Token",
-            "X-Upstream-Authorization",
-            "X-Provider-API-Key",
-            "X-Request-ID",
-            "X-Trace-ID",
-        ],
-    )
-
-    # Static asset mounts
-    if STATIC_DIR.exists():
-        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-        app.mount("/ecotrace/static", StaticFiles(directory=STATIC_DIR), name="ecotrace_static")
-
-    # Root Route: Backend information
-    @app.get("/")
-    async def root() -> Dict[str, Any]:
-        """Return backend and API server information."""
-        return {
-            "name": "EcoTrace AI",
-            "status": "running",
-            "health": "/health",
-            "dashboard": "/ecotrace/",
-            "api": "/api/",
-        }
-
-    # Health & Readiness Check Routes
-    @app.get("/health")
-    async def health() -> Dict[str, str]:
-        """Liveness health check endpoint returning process status."""
-        return {"status": "healthy"}
-
-    @app.get("/ready")
-    async def ready() -> JSONResponse:
-        """Readiness check verifying primary database pool connectivity."""
-        db_ok = shared_db.ping()
-        return JSONResponse(
-            status_code=200 if db_ok else 503,
-            content={"status": "ready" if db_ok else "unavailable", "dialect": shared_db.dialect},
+        install_security_handlers(
+            app,
+            max_request_bytes=cfg.max_request_bytes,
+            rate_limiter=effective_rate_limiter,
+            trusted_proxies=cfg.trusted_proxies,
         )
 
-    # Dashboard HTML routes (accessible at /ecotrace/ and /ecotrace)
-    @app.get("/ecotrace", response_class=HTMLResponse)
-    @app.get("/ecotrace/", response_class=HTMLResponse)
-    async def dashboard() -> HTMLResponse:
-        """Serve the dashboard single-page interface with non-secret auth mode metadata."""
-        html_file = STATIC_DIR / "dashboard.html"
-        if not html_file.exists():
-            raise HTTPException(status_code=404, detail="Dashboard UI file not found")
-        runtime_auth_json = json.dumps(
-            {
-                "mode": cfg.mode,
-                "require_dashboard_auth": bool(effective_require_dash_auth),
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=effective_origins,
+            allow_credentials=effective_creds,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-API-Key",
+                "X-EcoTrace-Key",
+                "X-Adomo-Key",
+                "X-CSRF-Token",
+                "X-Admin-Token",
+                "X-Upstream-Authorization",
+                "X-Provider-API-Key",
+                "X-Request-ID",
+                "X-Trace-ID",
+            ],
+        )
+
+        # Static asset mounts
+        if STATIC_DIR.exists():
+            app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+            app.mount("/ecotrace/static", StaticFiles(directory=STATIC_DIR), name="ecotrace_static")
+
+        # Root Route: Backend information
+        @app.get("/")
+        async def root() -> Dict[str, Any]:
+            """Return backend and API server information."""
+            return {
+                "name": "EcoTrace AI",
+                "status": "running",
+                "health": "/health",
+                "dashboard": "/ecotrace/",
+                "api": "/api/",
             }
-        )
-        content = html_file.read_text(encoding="utf-8").replace(
-            '/*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "self_hosted", "require_dashboard_auth": false}',
-            runtime_auth_json,
-            1,
-        )
-        m_script = re.search(r"<script>(.*?)</script>", content, flags=re.DOTALL)
-        csp_val = build_dashboard_csp(
-            script_sha256=(
-                base64.b64encode(hashlib.sha256(m_script.group(1).encode("utf-8")).digest()).decode("ascii")
-                if m_script
-                else None
+
+        # Health & Readiness Check Routes
+        @app.get("/health")
+        async def health() -> Dict[str, str]:
+            """Liveness health check endpoint returning process status."""
+            return {"status": "healthy"}
+
+        @app.get("/ready")
+        async def ready() -> JSONResponse:
+            """Readiness check verifying primary database pool connectivity."""
+            db_ok = shared_db.ping()
+            return JSONResponse(
+                status_code=200 if db_ok else 503,
+                content={"status": "ready" if db_ok else "unavailable", "dialect": shared_db.dialect},
             )
-        )
-        return HTMLResponse(content=content, headers={"Content-Security-Policy": csp_val})
 
-    # Optional admin guard for global /api/* dashboard routes in multi-tenant/SaaS mode
-    def _require_dashboard_access(
-        x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
-        authorization: Optional[str] = Header(None),
-    ) -> None:
-        if not effective_require_dash_auth:
-            return
-        if not effective_admin:
-            raise HTTPException(
-                status_code=403,
-                detail="Global dashboard API is disabled in authenticated/SaaS mode without ECOTRACE_ADMIN_TOKEN",
+        # Dashboard HTML routes (accessible at /ecotrace/ and /ecotrace)
+        @app.get("/ecotrace", response_class=HTMLResponse)
+        @app.get("/ecotrace/", response_class=HTMLResponse)
+        async def dashboard() -> HTMLResponse:
+            """Serve the dashboard single-page interface with non-secret auth mode metadata."""
+            html_file = STATIC_DIR / "dashboard.html"
+            if not html_file.exists():
+                raise HTTPException(status_code=404, detail="Dashboard UI file not found")
+            runtime_auth_json = json.dumps(
+                {
+                    "mode": cfg.mode,
+                    "require_dashboard_auth": bool(effective_require_dash_auth),
+                }
             )
-        token = x_admin_token
-        if not token and authorization and authorization.lower().startswith("bearer "):
-            token = authorization[7:].strip()
-        if not token or not hmac.compare_digest(token, effective_admin):
-            raise HTTPException(status_code=401, detail="Admin authentication required for global dashboard API")
+            content = html_file.read_text(encoding="utf-8").replace(
+                '/*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "self_hosted", "require_dashboard_auth": false}',
+                runtime_auth_json,
+                1,
+            )
+            m_script = re.search(r"<script>(.*?)</script>", content, flags=re.DOTALL)
+            csp_val = build_dashboard_csp(
+                script_sha256=(
+                    base64.b64encode(hashlib.sha256(m_script.group(1).encode("utf-8")).digest()).decode("ascii")
+                    if m_script
+                    else None
+                )
+            )
+            return HTMLResponse(content=content, headers={"Content-Security-Policy": csp_val})
 
-    # API endpoints router
-    api_router = APIRouter(dependencies=[Depends(_require_dashboard_access)])
+        # Optional admin guard for global /api/* dashboard routes in multi-tenant/SaaS mode
+        def _require_dashboard_access(
+            x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
+            authorization: Optional[str] = Header(None),
+        ) -> None:
+            if not effective_require_dash_auth:
+                return
+            if not effective_admin:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Global dashboard API is disabled in authenticated/SaaS mode without ECOTRACE_ADMIN_TOKEN",
+                )
+            token = x_admin_token
+            if not token and authorization and authorization.lower().startswith("bearer "):
+                token = authorization[7:].strip()
+            if not token or not hmac.compare_digest(token, effective_admin):
+                raise HTTPException(status_code=401, detail="Admin authentication required for global dashboard API")
 
-    @api_router.get("/overview")
-    async def get_overview(
-        time_range: str = Query("all"),
-        project: Optional[str] = Query(None),
-    ) -> Dict[str, Any]:
-        """Return KPI metrics and overview summary charts."""
-        return service.get_overview(time_range=time_range, project=project)
+        # API endpoints router
+        api_router = APIRouter(dependencies=[Depends(_require_dashboard_access)])
 
-    @api_router.get("/requests")
-    async def get_requests(
-        search: Optional[str] = Query(None),
-        provider: Optional[str] = Query(None),
-        model: Optional[str] = Query(None),
-        duplicate_filter: Optional[str] = Query(None),
-        time_range: str = Query("all"),
-        sort_by: str = Query("timestamp"),
-        sort_order: str = Query("desc"),
-        limit: int = Query(50, ge=1, le=200),
-        offset: int = Query(0, ge=0),
-        project: Optional[str] = Query(None),
-    ) -> Dict[str, Any]:
-        """Query and paginate requests with manual filtering."""
-        return service.get_requests(
-            search=search,
-            provider=provider,
-            model=model,
-            duplicate_filter=duplicate_filter,
-            time_range=time_range,
-            sort_by=sort_by,
-            sort_order=sort_order,
-            limit=limit,
-            offset=offset,
-            project=project,
+        @api_router.get("/overview")
+        async def get_overview(
+            time_range: str = Query("all"),
+            project: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
+            """Return KPI metrics and overview summary charts."""
+            return service.get_overview(time_range=time_range, project=project)
+
+        @api_router.get("/requests")
+        async def get_requests(
+            search: Optional[str] = Query(None),
+            provider: Optional[str] = Query(None),
+            model: Optional[str] = Query(None),
+            duplicate_filter: Optional[str] = Query(None),
+            time_range: str = Query("all"),
+            sort_by: str = Query("timestamp"),
+            sort_order: str = Query("desc"),
+            limit: int = Query(50, ge=1, le=200),
+            offset: int = Query(0, ge=0),
+            project: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
+            """Query and paginate requests with manual filtering."""
+            return service.get_requests(
+                search=search,
+                provider=provider,
+                model=model,
+                duplicate_filter=duplicate_filter,
+                time_range=time_range,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                limit=limit,
+                offset=offset,
+                project=project,
+            )
+
+        @api_router.get("/requests/{request_id}")
+        async def get_request_details(request_id: str) -> Dict[str, Any]:
+            """Return comprehensive metadata and fingerprint history for a single request."""
+            details = service.get_request_details(request_id)
+            if details is None:
+                raise HTTPException(status_code=404, detail="Request not found")
+            return details
+
+        @api_router.get("/fingerprints")
+        async def get_fingerprints(
+            search: Optional[str] = Query(None),
+            provider: Optional[str] = Query(None),
+            model: Optional[str] = Query(None),
+            sort_by: str = Query("occurrences"),
+            sort_order: str = Query("desc"),
+            limit: int = Query(50, ge=1, le=200),
+            offset: int = Query(0, ge=0),
+            project: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
+            """Aggregate and analyze request fingerprints."""
+            return service.get_fingerprints(
+                search=search,
+                provider=provider,
+                model=model,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                limit=limit,
+                offset=offset,
+                project=project,
+            )
+
+        @api_router.get("/models")
+        async def get_models(project: Optional[str] = Query(None)) -> Dict[str, Any]:
+            """Return model usage and performance metrics for manual comparison."""
+            return service.get_models_comparison(project=project)
+
+        @api_router.get("/analytics")
+        async def get_analytics(
+            time_range: str = Query("all"),
+            project: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
+            """Return granular analytical time-series and distributions."""
+            return service.get_analytics(time_range=time_range, project=project)
+
+        @api_router.get("/recommendations")
+        async def get_recommendations(
+            project: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
+            """Return rule-based, deterministic optimization recommendations."""
+            return {"recommendations": service.get_recommendations(project=project)}
+
+        @api_router.get("/settings")
+        async def get_settings() -> Dict[str, Any]:
+            """Return database storage, pricing, and system details."""
+            return service.get_settings_info()
+
+        @api_router.get("/projects")
+        async def get_projects() -> Dict[str, Any]:
+            """Return distinct project identifiers across stored events and traces."""
+            return {"projects": service.get_projects()}
+
+        @api_router.get("/live-status")
+        async def get_live_status(
+            project: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
+            """Return lightweight counts and latest timestamps for auto-refresh checks."""
+            return service.get_live_signature(project=project)
+
+        @api_router.get("/traces")
+        async def get_traces(
+            project: Optional[str] = Query(None),
+            status: Optional[str] = Query(None),
+            provider: Optional[str] = Query(None),
+            model: Optional[str] = Query(None),
+            search: Optional[str] = Query(None),
+            duplicate_filter: Optional[str] = Query(None),
+            time_range: str = Query("all"),
+            limit: int = Query(50, ge=1, le=200),
+            offset: int = Query(0, ge=0),
+        ) -> Dict[str, Any]:
+            """Query persisted logical traces and tracked events with span/attempt summaries."""
+            return service.get_traces(
+                project=project,
+                status=status,
+                provider=provider,
+                model=model,
+                search=search,
+                duplicate_filter=duplicate_filter,
+                time_range=time_range,
+                limit=limit,
+                offset=offset,
+            )
+
+        @api_router.get("/traces/{trace_id}")
+        async def get_trace_details(trace_id: str) -> Dict[str, Any]:
+            """Return complete span hierarchy and provider attempts for a single trace."""
+            details = service.get_trace_details(trace_id)
+            if details is None:
+                raise HTTPException(status_code=404, detail="Trace not found")
+            return details
+
+        @api_router.get("/providers")
+        async def get_provider_analytics(
+            time_range: str = Query("all"),
+            project: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
+            """Return trace-aware provider & model analytics."""
+            return service.get_provider_analytics(time_range=time_range, project=project)
+
+        @api_router.get("/intelligence")
+        async def get_intelligence(project: Optional[str] = Query(None)) -> Dict[str, Any]:
+            """Return workload inefficiency detection findings."""
+            return service.get_intelligence_findings(project=project)
+
+        @api_router.get("/optimizations")
+        async def get_optimizations(project: Optional[str] = Query(None)) -> Dict[str, Any]:
+            """Return structured optimization recommendations."""
+            return service.get_optimization_center(project=project)
+
+        @api_router.post("/optimizations/compare")
+        async def compare_optimizations(
+            payload: Dict[str, Any] = Body(...),
+        ) -> Dict[str, Any]:
+            """Compare baseline vs. optimized trace IDs."""
+            baseline_ids = payload.get("baseline_trace_ids", [])
+            optimized_ids = payload.get("optimized_trace_ids", [])
+            return service.compare_trace_sets(baseline_ids, optimized_ids)
+
+        @api_router.post("/seed")
+        async def seed_data() -> Dict[str, Any]:
+            """Seed realistic developer sample observability events."""
+            count = seed_database(db_path=db_path)
+            return {"status": "success", "seeded_events": count}
+
+        @api_router.post("/clear")
+        async def clear_data() -> Dict[str, Any]:
+            """Clear all stored events."""
+            service.clear_database()
+            return {"status": "success", "message": "Database cleared"}
+
+        # Register API router strictly under /api and authenticated Platform API under /api/v1
+        app.include_router(api_router, prefix="/api")
+        platform_router = create_platform_router(
+            storage=service.storage,
+            platform_store=platform_store,
+            cost_calculator=service.cost_calculator,
+            admin_token=effective_admin,
+            allow_open_registration=effective_open_reg,
+            usage_ledger=usage_ledger,
+            pipeline=pipeline,
+            analytics_engine=analytics_engine,
+            default_quota_policy=default_quota_policy,
+            max_batch_size=cfg.max_batch_size,
+            ingestion_timeout_seconds=cfg.ingestion_timeout_seconds,
+            rate_limiter=effective_rate_limiter,
         )
-
-    @api_router.get("/requests/{request_id}")
-    async def get_request_details(request_id: str) -> Dict[str, Any]:
-        """Return comprehensive metadata and fingerprint history for a single request."""
-        details = service.get_request_details(request_id)
-        if details is None:
-            raise HTTPException(status_code=404, detail="Request not found")
-        return details
-
-    @api_router.get("/fingerprints")
-    async def get_fingerprints(
-        search: Optional[str] = Query(None),
-        provider: Optional[str] = Query(None),
-        model: Optional[str] = Query(None),
-        sort_by: str = Query("occurrences"),
-        sort_order: str = Query("desc"),
-        limit: int = Query(50, ge=1, le=200),
-        offset: int = Query(0, ge=0),
-        project: Optional[str] = Query(None),
-    ) -> Dict[str, Any]:
-        """Aggregate and analyze request fingerprints."""
-        return service.get_fingerprints(
-            search=search,
-            provider=provider,
-            model=model,
-            sort_by=sort_by,
-            sort_order=sort_order,
-            limit=limit,
-            offset=offset,
-            project=project,
+        app.include_router(platform_router, prefix="/api/v1")
+        proxy_router = create_proxy_router(
+            platform_store=platform_store,
+            pipeline=pipeline,
+            usage_ledger=usage_ledger,
+            default_quota_policy=default_quota_policy,
+            default_upstream_url=cfg.proxy_upstream_url,
+            default_timeout_seconds=cfg.proxy_timeout_seconds,
+            default_max_retries=cfg.proxy_max_retries,
+            default_capture_content=cfg.proxy_capture_content,
+            allowed_upstreams=list(cfg.proxy_allowed_upstreams),
+            require_https=cfg.proxy_require_https,
         )
+        app.include_router(proxy_router)
 
-    @api_router.get("/models")
-    async def get_models(project: Optional[str] = Query(None)) -> Dict[str, Any]:
-        """Return model usage and performance metrics for manual comparison."""
-        return service.get_models_comparison(project=project)
-
-    @api_router.get("/analytics")
-    async def get_analytics(
-        time_range: str = Query("all"),
-        project: Optional[str] = Query(None),
-    ) -> Dict[str, Any]:
-        """Return granular analytical time-series and distributions."""
-        return service.get_analytics(time_range=time_range, project=project)
-
-    @api_router.get("/recommendations")
-    async def get_recommendations(
-        project: Optional[str] = Query(None),
-    ) -> Dict[str, Any]:
-        """Return rule-based, deterministic optimization recommendations."""
-        return {"recommendations": service.get_recommendations(project=project)}
-
-    @api_router.get("/settings")
-    async def get_settings() -> Dict[str, Any]:
-        """Return database storage, pricing, and system details."""
-        return service.get_settings_info()
-
-    @api_router.get("/projects")
-    async def get_projects() -> Dict[str, Any]:
-        """Return distinct project identifiers across stored events and traces."""
-        return {"projects": service.get_projects()}
-
-    @api_router.get("/live-status")
-    async def get_live_status(
-        project: Optional[str] = Query(None),
-    ) -> Dict[str, Any]:
-        """Return lightweight counts and latest timestamps for auto-refresh checks."""
-        return service.get_live_signature(project=project)
-
-    @api_router.get("/traces")
-    async def get_traces(
-        project: Optional[str] = Query(None),
-        status: Optional[str] = Query(None),
-        provider: Optional[str] = Query(None),
-        model: Optional[str] = Query(None),
-        search: Optional[str] = Query(None),
-        duplicate_filter: Optional[str] = Query(None),
-        time_range: str = Query("all"),
-        limit: int = Query(50, ge=1, le=200),
-        offset: int = Query(0, ge=0),
-    ) -> Dict[str, Any]:
-        """Query persisted logical traces and tracked events with span/attempt summaries."""
-        return service.get_traces(
-            project=project,
-            status=status,
-            provider=provider,
-            model=model,
-            search=search,
-            duplicate_filter=duplicate_filter,
-            time_range=time_range,
-            limit=limit,
-            offset=offset,
-        )
-
-    @api_router.get("/traces/{trace_id}")
-    async def get_trace_details(trace_id: str) -> Dict[str, Any]:
-        """Return complete span hierarchy and provider attempts for a single trace."""
-        details = service.get_trace_details(trace_id)
-        if details is None:
-            raise HTTPException(status_code=404, detail="Trace not found")
-        return details
-
-    @api_router.get("/providers")
-    async def get_provider_analytics(
-        time_range: str = Query("all"),
-        project: Optional[str] = Query(None),
-    ) -> Dict[str, Any]:
-        """Return trace-aware provider & model analytics."""
-        return service.get_provider_analytics(time_range=time_range, project=project)
-
-    @api_router.get("/intelligence")
-    async def get_intelligence(project: Optional[str] = Query(None)) -> Dict[str, Any]:
-        """Return workload inefficiency detection findings."""
-        return service.get_intelligence_findings(project=project)
-
-    @api_router.get("/optimizations")
-    async def get_optimizations(project: Optional[str] = Query(None)) -> Dict[str, Any]:
-        """Return structured optimization recommendations."""
-        return service.get_optimization_center(project=project)
-
-    @api_router.post("/optimizations/compare")
-    async def compare_optimizations(
-        payload: Dict[str, Any] = Body(...),
-    ) -> Dict[str, Any]:
-        """Compare baseline vs. optimized trace IDs."""
-        baseline_ids = payload.get("baseline_trace_ids", [])
-        optimized_ids = payload.get("optimized_trace_ids", [])
-        return service.compare_trace_sets(baseline_ids, optimized_ids)
-
-    @api_router.post("/seed")
-    async def seed_data() -> Dict[str, Any]:
-        """Seed realistic developer sample observability events."""
-        count = seed_database(db_path=db_path)
-        return {"status": "success", "seeded_events": count}
-
-    @api_router.post("/clear")
-    async def clear_data() -> Dict[str, Any]:
-        """Clear all stored events."""
-        service.clear_database()
-        return {"status": "success", "message": "Database cleared"}
-
-    # Register API router strictly under /api and authenticated Platform API under /api/v1
-    app.include_router(api_router, prefix="/api")
-    platform_router = create_platform_router(
-        storage=service.storage,
-        platform_store=platform_store,
-        cost_calculator=service.cost_calculator,
-        admin_token=effective_admin,
-        allow_open_registration=effective_open_reg,
-        usage_ledger=usage_ledger,
-        pipeline=pipeline,
-        analytics_engine=analytics_engine,
-        default_quota_policy=default_quota_policy,
-        max_batch_size=cfg.max_batch_size,
-        ingestion_timeout_seconds=cfg.ingestion_timeout_seconds,
-        rate_limiter=effective_rate_limiter,
-    )
-    app.include_router(platform_router, prefix="/api/v1")
-    proxy_router = create_proxy_router(
-        platform_store=platform_store,
-        pipeline=pipeline,
-        usage_ledger=usage_ledger,
-        default_quota_policy=default_quota_policy,
-        default_upstream_url=cfg.proxy_upstream_url,
-        default_timeout_seconds=cfg.proxy_timeout_seconds,
-        default_max_retries=cfg.proxy_max_retries,
-        default_capture_content=cfg.proxy_capture_content,
-        allowed_upstreams=list(cfg.proxy_allowed_upstreams),
-        require_https=cfg.proxy_require_https,
-    )
-    app.include_router(proxy_router)
-
-    return app
+        return app
+    except BaseException:
+        if pipeline is not None:
+            try:
+                pipeline.stop()
+            except Exception:
+                pass
+        for obj in (
+            service if storage is None else None,
+            usage_ledger,
+            platform_store,
+        ):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        if effective_storage is not None and storage is None and service is None:
+            try:
+                effective_storage.close()
+            except Exception:
+                pass
+        if db is None and shared_db is not None:
+            try:
+                shared_db.close()
+            except Exception:
+                pass
+        raise
 
 
 def create_asgi_app() -> FastAPI:
