@@ -240,7 +240,10 @@ class CloudAnalyticsEngine:
 
         if total_count > MAX_LATENCY_MERGE_SAMPLES:
             stride = max(2, (total_count + MAX_LATENCY_MERGE_SAMPLES - 1) // MAX_LATENCY_MERGE_SAMPLES)
-            cast_type = "BIGINT" if self._db.dialect == "postgres" else "INTEGER"
+            is_pg = self._db.dialect == "postgres"
+            cast_type = "BIGINT" if is_pg else "INTEGER"
+            # Escape '%' as '%%' for psycopg pyformat placeholders on PostgreSQL while keeping '%' for SQLite.
+            mod_op = "%%" if is_pg else "%"
             rows = self._db.fetchall(
                 f"""
                 SELECT provider, model, latency_ms
@@ -253,7 +256,7 @@ class CloudAnalyticsEngine:
                     FROM unified_events
                     WHERE {scoped_where} AND latency_ms IS NOT NULL AND latency_ms >= 0
                 ) ranked_lat
-                WHERE ((rn - 1) % CAST(? AS {cast_type})) = 0
+                WHERE ((rn - 1) {mod_op} CAST(? AS {cast_type})) = 0
                 """,
                 [*scoped_params, stride],
             )

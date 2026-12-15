@@ -2195,7 +2195,72 @@ class TestPhase86Stage3Remediation(unittest.TestCase):
                     total_count=25_000,
                 )
             self.assertGreater(len(rows), 0)
-            self.assertIn("CAST(? AS INTEGER)", captured_sql[0])
+            self.assertIn("((rn - 1) % CAST(? AS INTEGER)) = 0", captured_sql[0])
+            self.assertNotIn("%%", captured_sql[0])
+
+            # 5. PostgreSQL dialect escapes '%' as '%%' for psycopg while keeping CAST(%s AS BIGINT)
+            from ecotrace.platform.analytics import CloudAnalyticsEngine
+            from ecotrace.storage.database import _translate_placeholders
+
+            pg_recorded: list[tuple[str, tuple]] = []
+
+            class _CapturePGCursor:
+                description = [("provider",), ("model",), ("latency_ms",)]
+
+                def execute(self, sql: str, params=()) -> None:  # type: ignore[no-untyped-def]
+                    pg_recorded.append((sql, tuple(params)))
+
+                def fetchall(self):  # type: ignore[no-untyped-def]
+                    return [("openai", "gpt-4o-mini", 100.0)]
+
+                def fetchone(self):  # type: ignore[no-untyped-def]
+                    return ("ok",)
+
+            class _CapturePGConn:
+                closed = False
+                broken = False
+
+                def cursor(self) -> _CapturePGCursor:
+                    return _CapturePGCursor()
+
+                def commit(self) -> None:
+                    pass
+
+                def rollback(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    pass
+
+            pg_db = DatabaseAdapter(
+                backend="postgres",
+                dsn="postgresql://u:p@localhost:5432/db",
+                connect_fn=lambda _d: _CapturePGConn(),
+                run_migrations=False,
+            )
+            try:
+                pg_engine = CloudAnalyticsEngine(pg_db)
+                pg_rows = pg_engine._fetch_cloud_latency_rows(
+                    "tenant_id = ? AND project_id = ?",
+                    [org_id, proj_id],
+                    total_count=25_000,
+                )
+                self.assertEqual(pg_rows, [("openai", "gpt-4o-mini", 100.0)])
+                pg_sql, pg_params = pg_recorded[-1]
+                self.assertEqual(pg_sql, _translate_placeholders(pg_sql, "postgres"))
+                self.assertIn("((rn - 1) %% CAST(%s AS BIGINT)) = 0", pg_sql)
+                self.assertEqual(pg_params, (org_id, proj_id, 2))
+                try:
+                    from psycopg.adapt import Transformer
+                    from psycopg._queries import PostgresClientQuery
+
+                    pq = PostgresClientQuery(Transformer())
+                    pq.convert(pg_sql, pg_params)
+                    self.assertIn(b"% CAST(", pq.query)
+                except ImportError:
+                    pass
+            finally:
+                pg_db.close()
         finally:
             _cleanup_app(app, db_path)
 
