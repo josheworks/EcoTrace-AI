@@ -671,11 +671,16 @@ class CloudTelemetryRepository:
             "DELETE FROM dashboard_sessions WHERE expires_at < ? OR revoked = 1",
             (now_iso,),
         )
+        user_sess_deleted = self._db.execute(
+            "DELETE FROM user_sessions WHERE expires_at < ? OR revoked = 1",
+            (now_iso,),
+        )
         rl_deleted = self._db.execute(
             "DELETE FROM rate_limit_buckets WHERE updated_at < ?",
             (stale_rl_iso,),
         )
         return {
             "dashboard_sessions": int(sess_deleted),
+            "user_sessions": int(user_sess_deleted),
             "rate_limit_buckets": int(rl_deleted),
         }

@@ -556,19 +556,23 @@ class DatabaseAdapter:
             return False
 
     def _column_exists(self, conn: Any, table: str, column: str) -> bool:
-        cur = conn.cursor()
-        if self.dialect == "sqlite":
-            rows = cur.execute(f"PRAGMA table_info({table})").fetchall()
-            return any(r[1] == column for r in rows)
-        cur.execute(
-            _translate_placeholders(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
-                self.dialect,
-            ),
-            (table, column),
-        )
-        return cur.fetchone() is not None
+        cur = None
+        try:
+            cur = conn.cursor()
+            if self.dialect == "sqlite":
+                rows = cur.execute(f"PRAGMA table_info({table})").fetchall()
+                return any(r[1] == column for r in rows)
+            cur.execute(
+                _translate_placeholders(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
+                    self.dialect,
+                ),
+                (table, column),
+            )
+            return cur.fetchone() is not None
+        finally:
+            self._close_cursor_quietly(cur)
 
     def _preflight_validate_existing_users_table(self, conn: Any) -> None:
         """Fail fast before Migration 100 if an unrelated/incompatible `users` table already exists."""
@@ -753,8 +757,9 @@ class DatabaseAdapter:
         """Non-blocking transaction-scoped PostgreSQL advisory lock (`pg_try_advisory_xact_lock`)."""
         if self.dialect != "postgres":
             return True
-        cur = conn.cursor()
+        cur = None
         try:
+            cur = conn.cursor()
             cur.execute("SAVEPOINT sp_try_xact_lock")
             cur.execute(
                 _translate_placeholders("SELECT pg_try_advisory_xact_lock(?)", self.dialect),
@@ -764,13 +769,16 @@ class DatabaseAdapter:
             cur.execute("RELEASE SAVEPOINT sp_try_xact_lock")
             return bool(row[0]) if row is not None else False
         except Exception as exc:
-            try:
-                cur.execute("ROLLBACK TO SAVEPOINT sp_try_xact_lock")
-            except Exception:
-                pass
+            if cur is not None:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_try_xact_lock")
+                except Exception:
+                    pass
             if "no such function" in str(exc).lower():
                 return True
             raise
+        finally:
+            self._close_cursor_quietly(cur)
 
     def acquire_pg_xact_lock(self, conn: Any, lock_key: int) -> None:
         """Acquire a transaction-scoped PostgreSQL advisory lock on `conn`.
@@ -781,8 +789,9 @@ class DatabaseAdapter:
         """
         if self.dialect != "postgres":
             return
-        cur = conn.cursor()
+        cur = None
         try:
+            cur = conn.cursor()
             cur.execute("SAVEPOINT sp_xact_lock")
             cur.execute(
                 _translate_placeholders("SELECT pg_advisory_xact_lock(?)", self.dialect),
@@ -790,37 +799,47 @@ class DatabaseAdapter:
             )
             cur.execute("RELEASE SAVEPOINT sp_xact_lock")
         except Exception as exc:
-            try:
-                cur.execute("ROLLBACK TO SAVEPOINT sp_xact_lock")
-            except Exception:
-                pass
+            if cur is not None:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_xact_lock")
+                except Exception:
+                    pass
             if "no such function" in str(exc).lower():
                 return
             raise
+        finally:
+            self._close_cursor_quietly(cur)
 
     def set_pg_statement_timeout(self, conn: Any, timeout_ms: int) -> None:
         """Apply a bounded transaction-local statement_timeout on PostgreSQL safely."""
         if self.dialect != "postgres" or timeout_ms <= 0:
             return
         safe_ms = max(100, min(300_000, int(timeout_ms)))
-        cur = conn.cursor()
+        cur = None
         try:
+            cur = conn.cursor()
             cur.execute("SAVEPOINT sp_pg_stmt_timeout")
             cur.execute(f"SET LOCAL statement_timeout = {safe_ms}")
             cur.execute("RELEASE SAVEPOINT sp_pg_stmt_timeout")
         except Exception as exc:
-            try:
-                cur.execute("ROLLBACK TO SAVEPOINT sp_pg_stmt_timeout")
-            except Exception:
-                pass
+            if cur is not None:
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_pg_stmt_timeout")
+                except Exception:
+                    pass
             msg = str(exc).lower()
             if "syntax error" not in msg and "set" not in msg:
                 raise
+        finally:
+            self._close_cursor_quietly(cur)
 
     def run_migrations(self) -> None:
         """Apply ordered, idempotent SaaS & observability migrations for SQLite and PostgreSQL."""
         now_iso = datetime.now(timezone.utc).isoformat()
         with self.connection() as conn:
+            if self.dialect == "postgres":
+                # Allow DDL and advisory lock wait up to 120s during startup migrations
+                self.set_pg_statement_timeout(conn, 120_000)
             self.acquire_pg_xact_lock(conn, 84291042)
             cur = conn.cursor()
             applied: set[int] = set()
@@ -1001,6 +1020,86 @@ class DatabaseAdapter:
                         self.dialect,
                     ),
                     (107, "analytics_latency_composite_indexes", now_iso),
+                )
+
+            # Migration 108: Customer Authentication, Organization Memberships & User Sessions
+            if 108 not in applied:
+                self._safe_add_column(conn, "users", "password_hash", "TEXT")
+                self._safe_add_column(conn, "users", "is_active", "INTEGER NOT NULL DEFAULT 1")
+                self._safe_add_column(conn, "users", "email_verified", "INTEGER NOT NULL DEFAULT 0")
+                self._safe_add_column(conn, "users", "last_login_at", "TEXT")
+                self._safe_add_column(conn, "users", "updated_at", "TEXT")
+                self._safe_add_column(conn, "users", "onboarding_step", "TEXT NOT NULL DEFAULT 'welcome'")
+                self._safe_add_column(conn, "users", "onboarding_completed", "INTEGER NOT NULL DEFAULT 0")
+                for stmt in _CUSTOMER_AUTH_STMTS:
+                    cur.execute(stmt)
+                cur.execute(
+                    """
+                    INSERT INTO organization_memberships (membership_id, organization_id, user_id, role, created_at)
+                    SELECT 'mem_' || user_id, org_id, user_id, role, created_at
+                    FROM users
+                    WHERE EXISTS (SELECT 1 FROM organizations o WHERE o.org_id = users.org_id)
+                    ON CONFLICT (organization_id, user_id) DO NOTHING
+                    """
+                )
+                cur.execute(
+                    _translate_placeholders(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
+                        self.dialect,
+                    ),
+                    (108, "customer_auth_memberships_and_user_sessions", now_iso),
+                )
+
+            # Migration 109: Self-Service Project Language, Timestamps & Tenant Slug Uniqueness
+            if 109 not in applied:
+                self._safe_add_column(conn, "projects", "language", "TEXT NOT NULL DEFAULT 'python'")
+                self._safe_add_column(conn, "projects", "updated_at", "TEXT")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner_id);")
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_tenant_slug "
+                    "ON projects(tenant_id, slug) WHERE slug != '';"
+                )
+                cur.execute(
+                    _translate_placeholders(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
+                        self.dialect,
+                    ),
+                    (109, "org_and_project_self_service_fields", now_iso),
+                )
+
+            # Migration 110: Real SDK Connection Verification & Connection State
+            if 110 not in applied:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS project_sdk_verifications (
+                        verification_id TEXT PRIMARY KEY,
+                        tenant_id TEXT NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+                        project_id TEXT NOT NULL UNIQUE REFERENCES projects(project_id) ON DELETE CASCADE,
+                        key_id TEXT,
+                        sdk_name TEXT NOT NULL DEFAULT 'ecotrace-python',
+                        sdk_version TEXT NOT NULL DEFAULT '',
+                        environment TEXT NOT NULL DEFAULT '',
+                        source TEXT NOT NULL DEFAULT 'sdk_verify',
+                        status TEXT NOT NULL DEFAULT 'connected',
+                        verified_at TEXT NOT NULL,
+                        last_seen_at TEXT NOT NULL,
+                        last_error TEXT NOT NULL DEFAULT '',
+                        metadata_json TEXT NOT NULL DEFAULT '{}'
+                    );
+                """)
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sdk_verif_tenant "
+                    "ON project_sdk_verifications(tenant_id);"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sdk_verif_project "
+                    "ON project_sdk_verifications(project_id);"
+                )
+                cur.execute(
+                    _translate_placeholders(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?) ON CONFLICT (version) DO NOTHING",
+                        self.dialect,
+                    ),
+                    (110, "real_sdk_connection_verification", now_iso),
                 )
 
     def get_applied_versions(self) -> List[int]:
@@ -1353,4 +1452,37 @@ _DASHBOARD_SESSION_STMTS: List[str] = [
     "CREATE INDEX IF NOT EXISTS idx_dash_sessions_hash ON dashboard_sessions(session_token_hash);",
     "CREATE INDEX IF NOT EXISTS idx_dash_sessions_key ON dashboard_sessions(key_id);",
     "CREATE INDEX IF NOT EXISTS idx_dash_sessions_expires ON dashboard_sessions(expires_at);",
+]
+
+_CUSTOMER_AUTH_STMTS: List[str] = [
+    "CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);",
+    """
+    CREATE TABLE IF NOT EXISTS organization_memberships (
+        membership_id   TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+        user_id         TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        role            TEXT NOT NULL DEFAULT 'member',
+        created_at      TEXT NOT NULL,
+        UNIQUE (organization_id, user_id)
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_org_memberships_org ON organization_memberships(organization_id);",
+    "CREATE INDEX IF NOT EXISTS idx_org_memberships_user ON organization_memberships(user_id);",
+    """
+    CREATE TABLE IF NOT EXISTS user_sessions (
+        session_id         TEXT PRIMARY KEY,
+        session_token_hash TEXT NOT NULL UNIQUE,
+        user_id            TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        active_org_id      TEXT NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+        active_project_id  TEXT REFERENCES projects(project_id) ON DELETE SET NULL,
+        csrf_token         TEXT NOT NULL,
+        created_at         TEXT NOT NULL,
+        expires_at         TEXT NOT NULL,
+        last_seen_at       TEXT,
+        revoked            INTEGER NOT NULL DEFAULT 0
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_user_sessions_hash ON user_sessions(session_token_hash);",
+    "CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);",
+    "CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);",
 ]

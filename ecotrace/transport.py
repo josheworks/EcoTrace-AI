@@ -81,6 +81,7 @@ class CloudEventExporter:
     ) -> None:
         self._endpoint = endpoint.rstrip("/")
         self._ingest_url = f"{self._endpoint}/api/v1/ingest/batch"
+        self._verify_url = f"{self._endpoint}/api/v1/sdk/verify"
         self._api_key = api_key
         self._batch_size = max(1, batch_size)
         self._flush_interval = max(0.02, flush_interval_seconds)
@@ -334,6 +335,59 @@ class CloudEventExporter:
             self._flush_done.wait(timeout=min(0.05, max(0.005, end - time.monotonic())))
         with self._lock:
             return self._queue.empty() and self._in_flight == 0
+
+    def verify_connection(
+        self,
+        *,
+        environment: str = "",
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Perform an authenticated handshake with ADOMO Cloud without emitting analytics traffic."""
+        eff_timeout = max(0.1, float(timeout if timeout is not None else self._timeout))
+        payload_bytes = json.dumps(
+            {
+                "sdk_name": "ecotrace-python",
+                "sdk_version": "0.1.2",
+                "environment": environment,
+            }
+        ).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "X-API-Key": self._api_key,
+            "X-Request-ID": f"verify_{uuid.uuid4().hex[:16]}",
+            "User-Agent": "ecotrace-python-sdk/0.1.2",
+        }
+        try:
+            resp = self._send_fn(self._verify_url, headers, payload_bytes, eff_timeout)
+        except Exception as exc:
+            safe_err = sanitize_error_message(f"{type(exc).__name__}: {exc}")
+            self._record_error(safe_err)
+            return {
+                "connected": False,
+                "status": "connection_error",
+                "status_code": None,
+                "error": safe_err,
+            }
+        if 200 <= resp.status_code < 300:
+            try:
+                parsed = json.loads(resp.body) if resp.body else {}
+            except Exception:
+                parsed = {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            parsed.setdefault("connected", True)
+            parsed.setdefault("status", "connected")
+            parsed["status_code"] = resp.status_code
+            return parsed
+        safe_body = sanitize_error_message(resp.body[:240]) if resp.body else ""
+        safe_err = f"HTTP {resp.status_code}: {safe_body}" if safe_body else f"HTTP {resp.status_code}"
+        self._record_error(safe_err)
+        return {
+            "connected": False,
+            "status": "connection_error",
+            "status_code": resp.status_code,
+            "error": safe_err,
+        }
 
     def close(self, timeout: float = 5.0) -> None:
         """Flush buffered events and stop the background exporter cleanly within `timeout`."""

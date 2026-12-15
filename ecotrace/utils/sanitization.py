@@ -15,6 +15,7 @@ _DEFAULT_SECRET_PATTERNS: List[Pattern[str]] = [
     re.compile(r"AIzaSy[a-zA-Z0-9_-]{20,}"),  # Google/Gemini API keys
     re.compile(r"hf_[a-zA-Z0-9]{16,}"),  # HuggingFace tokens
     re.compile(r"et_live_[a-zA-Z0-9_-]{16,}"),  # EcoTrace/ADOMO Cloud API keys
+    re.compile(r"adomo_usess_[a-zA-Z0-9_-]{16,}"),  # ADOMO customer user session tokens
     re.compile(r"adomo_sess_[a-zA-Z0-9_-]{16,}"),  # ADOMO dashboard session tokens
     re.compile(r"eco_[a-zA-Z0-9_-]{16,}"),  # EcoTrace API keys
     re.compile(r"AKIA[0-9A-Z]{16}"),  # AWS Access Key IDs
@@ -48,6 +49,7 @@ _DEFAULT_SENSITIVE_KEY_SUBSTRINGS: Set[str] = {
     "token",
     "bearer",
     "password",
+    "password_hash",
     "passwd",
     "x-api-key",
     "x-goog-api-key",

@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -154,6 +154,19 @@ def create_app(
                 window_seconds=cfg.rate_limit_window_seconds,
             )
 
+        effective_auth_limit = min(cfg.auth_rate_limit_requests, cfg.rate_limit_requests) if rate_limiter is not None else cfg.auth_rate_limit_requests
+        if use_db_rate_limiter:
+            effective_auth_rate_limiter: Any = DatabaseRateLimiter(
+                shared_db,
+                limit=max(1, effective_auth_limit),
+                window_seconds=cfg.auth_rate_limit_window_seconds,
+            )
+        else:
+            effective_auth_rate_limiter = RateLimiter(
+                limit=max(1, effective_auth_limit),
+                window_seconds=cfg.auth_rate_limit_window_seconds,
+            )
+
         retention_scheduler = RetentionScheduler(
             platform_store=platform_store,
             repo=CloudTelemetryRepository(shared_db),
@@ -198,6 +211,7 @@ def create_app(
             app,
             max_request_bytes=cfg.max_request_bytes,
             rate_limiter=effective_rate_limiter,
+            auth_rate_limiter=effective_auth_rate_limiter,
             trusted_proxies=cfg.trusted_proxies,
         )
 
@@ -226,17 +240,62 @@ def create_app(
             app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
             app.mount("/ecotrace/static", StaticFiles(directory=STATIC_DIR), name="ecotrace_static")
 
-        # Root Route: Backend information
+        def _serve_csp_html(filename: str) -> HTMLResponse:
+            html_file = STATIC_DIR / filename
+            if not html_file.exists():
+                raise HTTPException(status_code=404, detail=f"UI file {filename} not found")
+            runtime_auth_json = json.dumps(
+                {
+                    "mode": cfg.mode,
+                    "require_dashboard_auth": bool(effective_require_dash_auth),
+                }
+            )
+            raw = html_file.read_text(encoding="utf-8")
+            content = raw.replace(
+                '/*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "self_hosted", "require_dashboard_auth": false}',
+                runtime_auth_json,
+                1,
+            ).replace(
+                '/*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "saas", "require_dashboard_auth": true}',
+                runtime_auth_json,
+                1,
+            )
+            m_script = re.search(r"<script>(.*?)</script>", content, flags=re.DOTALL)
+            csp_val = build_dashboard_csp(
+                script_sha256=(
+                    base64.b64encode(hashlib.sha256(m_script.group(1).encode("utf-8")).digest()).decode("ascii")
+                    if m_script
+                    else None
+                )
+            )
+            return HTMLResponse(content=content, headers={"Content-Security-Policy": csp_val})
+
+        # Root Route: ADOMO Cloud Landing Page in SaaS mode (or HTML browser requests), JSON info for self-hosted API clients
         @app.get("/")
-        async def root() -> Dict[str, Any]:
-            """Return backend and API server information."""
-            return {
-                "name": "EcoTrace AI",
-                "status": "running",
-                "health": "/health",
-                "dashboard": "/ecotrace/",
-                "api": "/api/",
-            }
+        async def root(request: Request) -> Response:
+            """Serve ADOMO Cloud landing page in SaaS/browser mode or backend metadata in self-hosted mode."""
+            accept = (request.headers.get("accept") or "").lower()
+            if (cfg.mode == "saas" or "text/html" in accept) and (STATIC_DIR / "saas.html").exists():
+                return _serve_csp_html("saas.html")
+            return JSONResponse(
+                content={
+                    "name": "EcoTrace AI",
+                    "status": "running",
+                    "health": "/health",
+                    "dashboard": "/ecotrace/",
+                    "api": "/api/",
+                }
+            )
+
+        # Customer Cloud Auth & Application SPA Routes
+        @app.get("/signup", response_class=HTMLResponse)
+        @app.get("/login", response_class=HTMLResponse)
+        @app.get("/app", response_class=HTMLResponse)
+        @app.get("/app/{subpath:path}", response_class=HTMLResponse)
+        async def saas_portal(subpath: str = "") -> HTMLResponse:
+            """Serve ADOMO Cloud customer authentication, guided onboarding, and workspace UI."""
+            _ = subpath
+            return _serve_csp_html("saas.html")
 
         # Health & Readiness Check Routes
         @app.get("/health")
@@ -258,29 +317,7 @@ def create_app(
         @app.get("/ecotrace/", response_class=HTMLResponse)
         async def dashboard() -> HTMLResponse:
             """Serve the dashboard single-page interface with non-secret auth mode metadata."""
-            html_file = STATIC_DIR / "dashboard.html"
-            if not html_file.exists():
-                raise HTTPException(status_code=404, detail="Dashboard UI file not found")
-            runtime_auth_json = json.dumps(
-                {
-                    "mode": cfg.mode,
-                    "require_dashboard_auth": bool(effective_require_dash_auth),
-                }
-            )
-            content = html_file.read_text(encoding="utf-8").replace(
-                '/*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "self_hosted", "require_dashboard_auth": false}',
-                runtime_auth_json,
-                1,
-            )
-            m_script = re.search(r"<script>(.*?)</script>", content, flags=re.DOTALL)
-            csp_val = build_dashboard_csp(
-                script_sha256=(
-                    base64.b64encode(hashlib.sha256(m_script.group(1).encode("utf-8")).digest()).decode("ascii")
-                    if m_script
-                    else None
-                )
-            )
-            return HTMLResponse(content=content, headers={"Content-Security-Policy": csp_val})
+            return _serve_csp_html("dashboard.html")
 
         # Optional admin guard for global /api/* dashboard routes in multi-tenant/SaaS mode
         def _require_dashboard_access(

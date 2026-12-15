@@ -275,13 +275,13 @@ class TestLivePostgresIntegration(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             round1 = list(pool.map(_boot_adapter, range(4)))
         for versions in round1:
-            self.assertEqual(versions, [100, 101, 102, 103, 104, 105, 106, 107])
+            self.assertEqual(versions, [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110])
 
         # Round 2: Repeated concurrent migration startup against already-initialized schema
         with ThreadPoolExecutor(max_workers=4) as pool:
             round2 = list(pool.map(_boot_adapter, range(4)))
         for versions in round2:
-            self.assertEqual(versions, [100, 101, 102, 103, 104, 105, 106, 107])
+            self.assertEqual(versions, [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110])
 
         # PostgresStorage CRUD, error rollback, and broken-connection recovery
         pg = PostgresStorage(self.dsn)

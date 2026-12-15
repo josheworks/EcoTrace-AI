@@ -2500,7 +2500,7 @@ class TestPhase9MigrationPreflightAndIsolation(unittest.TestCase):
         try:
             clean_sqlite = DatabaseAdapter(backend="sqlite", db_path=db_path)
             try:
-                self.assertEqual(clean_sqlite.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107])
+                self.assertEqual(clean_sqlite.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110])
             finally:
                 clean_sqlite.close()
 
@@ -2523,7 +2523,7 @@ class TestPhase9MigrationPreflightAndIsolation(unittest.TestCase):
             raw.close()
             compat_db = DatabaseAdapter(backend="sqlite", db_path=compat_path)
             try:
-                self.assertEqual(compat_db.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107])
+                self.assertEqual(compat_db.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110])
             finally:
                 compat_db.close()
                 for suffix in ("", "-wal", "-shm"):
@@ -2536,7 +2536,7 @@ class TestPhase9MigrationPreflightAndIsolation(unittest.TestCase):
                 connect_fn=lambda _d: _FakePGConn(),
             )
             try:
-                self.assertEqual(clean_pg.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107])
+                self.assertEqual(clean_pg.get_applied_versions(), [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110])
             finally:
                 clean_pg.close()
         finally:

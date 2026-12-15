@@ -61,6 +61,8 @@ class DeploymentConfig:
     rate_limit_requests: int = 120
     rate_limit_window_seconds: int = 60
     rate_limit_backend: str = "auto"  # 'auto', 'memory', or 'database'
+    auth_rate_limit_requests: int = 20
+    auth_rate_limit_window_seconds: int = 60
     default_max_logical_requests: Optional[int] = None
     default_max_reported_tokens: Optional[int] = None
     ingestion_timeout_seconds: float = 10.0
@@ -177,6 +179,12 @@ class DeploymentConfig:
                 _env_alias("ECOTRACE_RATE_LIMIT_WINDOW_SECONDS", "60") or "60"
             ),
             rate_limit_backend=_env_alias("ECOTRACE_RATE_LIMIT_BACKEND", "auto") or "auto",
+            auth_rate_limit_requests=max(
+                1, int(_env_alias("ECOTRACE_AUTH_RATE_LIMIT_REQUESTS", "20") or "20")
+            ),
+            auth_rate_limit_window_seconds=max(
+                1, int(_env_alias("ECOTRACE_AUTH_RATE_LIMIT_WINDOW_SECONDS", "60") or "60")
+            ),
             default_max_logical_requests=int(raw_def_req) if raw_def_req else None,
             default_max_reported_tokens=int(raw_def_tok) if raw_def_tok else None,
             ingestion_timeout_seconds=float(

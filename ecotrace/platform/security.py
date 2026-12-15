@@ -268,7 +268,7 @@ def _has_auth_material(request: Request) -> bool:
     auth_h = (request.headers.get("authorization") or "").strip()
     if auth_h.lower().startswith("bearer ") and len(auth_h) > 7:
         return True
-    if request.cookies.get("adomo_session"):
+    if request.cookies.get("adomo_session") or request.cookies.get("adomo_user_session"):
         return True
     return False
 
@@ -293,6 +293,7 @@ def install_security_handlers(
     *,
     max_request_bytes: int = 1_048_576,
     rate_limiter: Optional[Union[RateLimiter, DatabaseRateLimiter]] = None,
+    auth_rate_limiter: Optional[Union[RateLimiter, DatabaseRateLimiter]] = None,
     trusted_proxies: Optional[Sequence[str]] = None,
 ) -> None:
     """Attach correlation IDs, request-size guards, security headers, structured logging, and safe error handlers."""
@@ -352,6 +353,7 @@ def install_security_handlers(
                 or request.headers.get("x-adomo-key")
                 or request.headers.get("x-admin-token")
                 or request.cookies.get("adomo_session")
+                or request.cookies.get("adomo_user_session")
                 or ""
             )
             if not raw_key:
@@ -394,6 +396,45 @@ def install_security_handlers(
                 )
                 _apply_security_headers(resp_429.headers, request.url.path)
                 return resp_429
+
+        # Dedicated tighter rate limit on sensitive customer auth mutation endpoints
+        if (
+            auth_rate_limiter is not None
+            and request.method.upper() == "POST"
+            and request.url.path in ("/api/v1/auth/signup", "/api/v1/auth/login")
+        ):
+            auth_bucket = "auth_ip:" + _safe_client_ip(request, trusted_networks)
+            if isinstance(auth_rate_limiter, DatabaseRateLimiter):
+                a_allowed, a_rem, a_reset = await asyncio.to_thread(
+                    auth_rate_limiter.check, auth_bucket
+                )
+            else:
+                a_allowed, a_rem, a_reset = auth_rate_limiter.check(auth_bucket)
+            rate_headers.update(
+                {
+                    "X-RateLimit-Limit": str(auth_rate_limiter.limit),
+                    "X-RateLimit-Remaining": str(a_rem),
+                    "X-RateLimit-Reset": str(a_reset),
+                }
+            )
+            if not a_allowed:
+                resp_auth_429 = JSONResponse(
+                    status_code=429,
+                    content=build_error_payload(
+                        code="rate_limit_exceeded",
+                        message="Too many authentication attempts; retry after cooldown",
+                        request_id=req_id,
+                        trace_id=trace_id,
+                    ),
+                    headers={
+                        "X-Request-ID": req_id,
+                        "X-Trace-ID": trace_id,
+                        "Retry-After": str(a_reset),
+                        **rate_headers,
+                    },
+                )
+                _apply_security_headers(resp_auth_429.headers, request.url.path)
+                return resp_auth_429
 
         # Fail fast on unauthenticated write requests before streaming/buffering payload
         if (

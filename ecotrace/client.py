@@ -7,6 +7,7 @@ managing hierarchical Traces/Spans/ProviderAttempts, and running workload analys
 from __future__ import annotations
 
 import atexit
+import dataclasses
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -177,6 +178,30 @@ class EcoTrace:
             self._registry.register(_prov)
         self._registry.discover_entry_points()
 
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        cloud_send_fn: Optional[Callable[..., Any]] = None,
+        cost_calculator: Optional[CostCalculator] = None,
+        **overrides: Any,
+    ) -> "EcoTrace":
+        """Create an EcoTrace client from `ECOTRACE_*` / `ADOMO_*` environment variables."""
+        cfg = EcoTraceConfig.from_env()
+        if overrides:
+            cfg_dict = {
+                f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)
+            }
+            cfg_dict.update(overrides)
+            cfg = EcoTraceConfig(**cfg_dict)
+        if cfg.endpoint and cfg.storage == "memory":
+            cfg.storage = "cloud"
+        return cls(
+            config=cfg,
+            cost_calculator=cost_calculator,
+            cloud_send_fn=cloud_send_fn,
+        )
+
     @property
     def config(self) -> EcoTraceConfig:
         """Return current SDK configuration."""
@@ -212,6 +237,27 @@ class EcoTrace:
         if self._exporter is None:
             return True
         return self._exporter.flush(timeout=timeout)
+
+    def verify_connection(self, *, timeout: float = 5.0) -> Dict[str, Any]:
+        """Verify authenticated SDK connectivity with ADOMO Cloud without polluting analytics."""
+        if self._exporter is None:
+            return {
+                "connected": False,
+                "status": "not_connected",
+                "error": "Cloud endpoint and api_key are not configured",
+            }
+        res = self._exporter.verify_connection(
+            environment=self._config.environment,
+            timeout=timeout,
+        )
+        if not res.get("connected"):
+            self._record_telemetry_error(
+                "cloud.verify",
+                RuntimeError(str(res.get("error") or "SDK verification failed")),
+            )
+            if not self._config.fail_open:
+                raise RuntimeError(str(res.get("error") or "SDK verification failed"))
+        return res
 
     @property
     def providers(self) -> ProviderRegistry:

@@ -22,7 +22,13 @@ from ecotrace.impact.cost import CostCalculator
 from ecotrace.optimization.advisor import OptimizationAdvisor
 from ecotrace.platform.analytics import CloudAnalyticsEngine, VALID_TIME_RANGES
 from ecotrace.platform.event_store import CloudTelemetryRepository, to_utc_datetime
-from ecotrace.platform.models import APIKeyRecord, Project
+from ecotrace.platform.models import (
+    APIKeyRecord,
+    OrganizationMembership,
+    Project,
+    User,
+    UserSession,
+)
 from ecotrace.platform.pipeline import EventProcessingPipeline
 from ecotrace.platform.security import build_error_payload
 from ecotrace.platform.store import (
@@ -43,6 +49,7 @@ from ecotrace.utils.sanitization import redact_secrets, sanitize_error_message
 
 _api_logger = logging.getLogger("ecotrace.platform.api")
 _DASHBOARD_SESSION_COOKIE = "adomo_session"
+_USER_SESSION_COOKIE = "adomo_user_session"
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
@@ -319,6 +326,7 @@ def create_platform_router(
         )
         return {
             "authenticated": True,
+            "session_type": "api_key",
             "session_id": sess.session_id,
             "csrf_token": sess.csrf_token,
             "tenant_id": record.tenant_id,
@@ -327,26 +335,276 @@ def create_platform_router(
             "expires_at": sess.expires_at.isoformat(),
         }
 
-    @router.get("/auth/session")
-    def get_dashboard_session(request: Request, response: Response) -> Dict[str, Any]:
-        """Check whether an active HttpOnly dashboard session exists and return its non-secret metadata + CSRF token."""
-        sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
-        if not sess_cookie:
-            return {"authenticated": False}
-        verified = platform_store.verify_dashboard_session(sess_cookie)
-        if verified is None:
-            response.delete_cookie(key=_DASHBOARD_SESSION_COOKIE, path="/")
-            return {"authenticated": False}
-        sess, record = verified
+    def _set_user_session_cookie(
+        request: Request,
+        response: Response,
+        raw_token: str,
+        sess: UserSession,
+    ) -> None:
+        cookie_max_age = max(1, int((sess.expires_at - sess.created_at).total_seconds()))
+        response.set_cookie(
+            key=_USER_SESSION_COOKIE,
+            value=raw_token,
+            max_age=cookie_max_age,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+
+    def _build_user_auth_payload(
+        sess: UserSession,
+        user: User,
+        membership: OrganizationMembership,
+        *,
+        conn: Any = None,
+    ) -> Dict[str, Any]:
+        active_org = platform_store.get_organization(
+            membership.organization_id, conn=conn
+        )
+        memberships = platform_store.list_user_memberships(user.user_id, conn=conn)
         return {
             "authenticated": True,
+            "session_type": "user",
             "session_id": sess.session_id,
             "csrf_token": sess.csrf_token,
-            "tenant_id": record.tenant_id,
-            "project_id": record.project_id,
-            "scopes": list(record.scopes),
+            "user": user.to_dict(),
+            "active_organization": active_org.to_dict() if active_org else None,
+            "active_membership": membership.to_dict(),
+            "memberships": [m.to_dict() for m in memberships],
+            "active_project_id": sess.active_project_id,
+            "onboarding": {
+                "step": user.onboarding_step,
+                "completed": user.onboarding_completed,
+            },
             "expires_at": sess.expires_at.isoformat(),
         }
+
+    def _authenticate_user(
+        *,
+        require_csrf: bool = True,
+    ) -> Callable[..., tuple[UserSession, User, OrganizationMembership]]:
+        def _user_dep(
+            request: Request,
+            x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+        ) -> tuple[UserSession, User, OrganizationMembership]:
+            raw_tok = request.cookies.get(_USER_SESSION_COOKIE)
+            if not raw_tok:
+                raise HTTPException(status_code=401, detail="Authentication required")
+            verified = platform_store.verify_user_session(raw_tok)
+            if verified is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid, expired, or revoked user session",
+                )
+            sess, user, membership = verified
+            if require_csrf and request.method.upper() in _STATE_CHANGING_METHODS:
+                if not x_csrf_token or not hmac.compare_digest(
+                    x_csrf_token.strip(), sess.csrf_token
+                ):
+                    raise HTTPException(
+                        status_code=403, detail="Missing or invalid CSRF token"
+                    )
+            return sess, user, membership
+
+        return _user_dep
+
+    @router.post("/auth/signup")
+    def signup_customer(
+        request: Request,
+        response: Response,
+        payload: Dict[str, Any] = Body(...),
+    ) -> Dict[str, Any]:
+        """Register a new customer user, organization, owner membership, and session atomically."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        email = str(payload.get("email") or "")
+        password = payload.get("password")
+        if not isinstance(password, str):
+            raise HTTPException(status_code=422, detail="Password is required")
+        name = str(payload.get("name") or "")
+        org_name = payload.get("organization_name") or payload.get("org_name")
+        if org_name is not None and not isinstance(org_name, str):
+            raise HTTPException(status_code=422, detail="organization_name must be a string")
+        req_id = getattr(request.state, "request_id", None)
+        try:
+            raw_tok, sess, user, _org, membership = platform_store.signup_customer(
+                email=email,
+                password=password,
+                name=name,
+                organization_name=org_name,
+                request_id=req_id,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except StorageError as exc:
+            msg = str(exc).lower()
+            if any(tok in msg for tok in ("already exists", "unique", "constraint", "duplicate")):
+                raise HTTPException(
+                    status_code=409,
+                    detail="An account with this email already exists",
+                ) from exc
+            raise
+        _set_user_session_cookie(request, response, raw_tok, sess)
+        return _build_user_auth_payload(sess, user, membership)
+
+    @router.post("/auth/login")
+    def login_customer(
+        request: Request,
+        response: Response,
+        payload: Dict[str, Any] = Body(...),
+    ) -> Dict[str, Any]:
+        """Authenticate customer email/password and rotate server-side user session."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        email = payload.get("email")
+        password = payload.get("password")
+        if not isinstance(email, str) or not email.strip() or not isinstance(password, str) or not password:
+            raise HTTPException(status_code=422, detail="Email and password are required")
+        prev_tok = request.cookies.get(_USER_SESSION_COOKIE)
+        req_id = getattr(request.state, "request_id", None)
+        raw_tok, sess, user, membership, status = platform_store.login_customer(
+            email=email,
+            password=password,
+            previous_session_token=prev_tok,
+            request_id=req_id,
+        )
+        if status == "inactive":
+            raise HTTPException(status_code=403, detail="Account is inactive")
+        if status != "ok" or not raw_tok or sess is None or user is None or membership is None:
+            raise HTTPException(status_code=401, detail="Invalid email or password")
+        _set_user_session_cookie(request, response, raw_tok, sess)
+        return _build_user_auth_payload(sess, user, membership)
+
+    @router.post("/auth/logout")
+    def logout_customer(
+        request: Request,
+        response: Response,
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        """Revoke the active customer user session and clear its cookie."""
+        raw_tok = request.cookies.get(_USER_SESSION_COOKIE)
+        if raw_tok:
+            verified = platform_store.verify_user_session(raw_tok)
+            if verified is not None:
+                sess, user, membership = verified
+                if not x_csrf_token or not hmac.compare_digest(
+                    x_csrf_token.strip(), sess.csrf_token
+                ):
+                    raise HTTPException(
+                        status_code=403, detail="Missing or invalid CSRF token"
+                    )
+                with platform_store.transaction() as tx_conn:
+                    platform_store.revoke_user_session(raw_tok, conn=tx_conn)
+                    platform_store.record_audit_log(
+                        tenant_id=membership.organization_id,
+                        actor_key_id=user.user_id,
+                        action="user.logged_out",
+                        resource_type="user_session",
+                        resource_id=sess.session_id,
+                        request_id=getattr(request.state, "request_id", None),
+                        conn=tx_conn,
+                    )
+            else:
+                platform_store.revoke_user_session(raw_tok)
+        response.delete_cookie(key=_USER_SESSION_COOKIE, path="/")
+        return {"authenticated": False, "revoked": True}
+
+    @router.get("/auth/me")
+    def get_current_customer(
+        auth_ctx: tuple[UserSession, User, OrganizationMembership] = Depends(_authenticate_user(require_csrf=False)),
+    ) -> Dict[str, Any]:
+        """Return the authenticated customer profile, active organization, memberships, and onboarding state."""
+        sess, user, membership = auth_ctx
+        return _build_user_auth_payload(sess, user, membership)
+
+    @router.patch("/auth/onboarding")
+    def update_customer_onboarding(
+        payload: Dict[str, Any] = Body(...),
+        auth_ctx: tuple[UserSession, User, OrganizationMembership] = Depends(_authenticate_user(require_csrf=True)),
+    ) -> Dict[str, Any]:
+        """Persist customer guided onboarding progress and optional active project context."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        sess, user, membership = auth_ctx
+        allowed_steps = (
+            "welcome",
+            "create_project",
+            "generate_key",
+            "sdk_setup",
+            "verify_connection",
+            "open_dashboard",
+            "completed",
+        )
+        step = payload.get("onboarding_step")
+        if step is not None:
+            if not isinstance(step, str) or step.strip() not in allowed_steps:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"onboarding_step must be one of {allowed_steps}",
+                )
+            step = step.strip()
+        completed = payload.get("onboarding_completed")
+        if completed is not None and not isinstance(completed, bool):
+            raise HTTPException(status_code=422, detail="onboarding_completed must be a boolean")
+        if step == "completed" and completed is None:
+            completed = True
+        active_project_id = payload.get("active_project_id")
+        with platform_store.transaction() as tx_conn:
+            if active_project_id is not None:
+                if not isinstance(active_project_id, str) or not active_project_id.strip():
+                    raise HTTPException(status_code=422, detail="active_project_id must be a non-empty string")
+                proj = platform_store.get_project(
+                    active_project_id.strip(),
+                    tenant_id=membership.organization_id,
+                    conn=tx_conn,
+                )
+                if proj is None:
+                    raise HTTPException(status_code=404, detail="Project not found in active organization")
+                platform_store.update_user_session_context(
+                    sess.session_id,
+                    user_id=user.user_id,
+                    active_project_id=proj.project_id,
+                    conn=tx_conn,
+                )
+                sess.active_project_id = proj.project_id
+            updated_user = platform_store.update_user_onboarding(
+                user.user_id,
+                onboarding_step=step,
+                onboarding_completed=completed,
+                conn=tx_conn,
+            )
+        return _build_user_auth_payload(sess, updated_user or user, membership)
+
+    @router.get("/auth/session")
+    def get_dashboard_session(request: Request, response: Response) -> Dict[str, Any]:
+        """Check whether an active API-key or customer user session exists and return non-secret metadata + CSRF token."""
+        sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
+        if sess_cookie:
+            verified = platform_store.verify_dashboard_session(sess_cookie)
+            if verified is not None:
+                sess, record = verified
+                return {
+                    "authenticated": True,
+                    "session_type": "api_key",
+                    "session_id": sess.session_id,
+                    "csrf_token": sess.csrf_token,
+                    "tenant_id": record.tenant_id,
+                    "project_id": record.project_id,
+                    "scopes": list(record.scopes),
+                    "expires_at": sess.expires_at.isoformat(),
+                }
+            response.delete_cookie(key=_DASHBOARD_SESSION_COOKIE, path="/")
+
+        user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
+        if user_cookie:
+            u_verified = platform_store.verify_user_session(user_cookie)
+            if u_verified is not None:
+                u_sess, user, membership = u_verified
+                return _build_user_auth_payload(u_sess, user, membership)
+            response.delete_cookie(key=_USER_SESSION_COOKIE, path="/")
+
+        return {"authenticated": False}
 
     @router.delete("/auth/session")
     def delete_dashboard_session(
@@ -475,7 +733,7 @@ def create_platform_router(
         if db_ok:
             try:
                 applied_versions = platform_store.db.get_applied_versions()
-                migrations_ok = 107 in applied_versions
+                migrations_ok = 110 in applied_versions
             except Exception:
                 migrations_ok = False
         rl_degraded = bool(getattr(rate_limiter, "degraded", False))
@@ -594,13 +852,250 @@ def create_platform_router(
             "key_record": key_rec.to_public_dict(),
         }
 
+    def _resolve_user_or_api_auth(
+        request: Request,
+        *,
+        required_scope: str,
+        authorization: Optional[str] = None,
+        x_api_key: Optional[str] = None,
+        x_csrf_token: Optional[str] = None,
+    ) -> tuple[str, Any]:
+        """Authenticate via API key, API-key dashboard session, or customer user session."""
+        raw = _extract_bearer_token(authorization, x_api_key)
+        if raw:
+            record = platform_store.verify_api_key(raw)
+            if record is None:
+                raise HTTPException(status_code=401, detail="Invalid, expired, or revoked API key")
+            if not record.has_scope(required_scope):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"API key lacks required scope: {required_scope}",
+                )
+            return ("api_key", record)
+
+        sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
+        if sess_cookie:
+            verified = platform_store.verify_dashboard_session(sess_cookie)
+            if verified is None:
+                raise HTTPException(
+                    status_code=401, detail="Invalid, expired, or revoked dashboard session"
+                )
+            sess, record = verified
+            if request.method.upper() in _STATE_CHANGING_METHODS:
+                if not x_csrf_token or not hmac.compare_digest(
+                    x_csrf_token.strip(), sess.csrf_token
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Missing or invalid CSRF token",
+                    )
+            if not record.has_scope(required_scope):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Session lacks required scope: {required_scope}",
+                )
+            return ("api_key", record)
+
+        user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
+        if user_cookie:
+            u_verified = platform_store.verify_user_session(user_cookie)
+            if u_verified is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid, expired, or revoked user session",
+                )
+            u_sess, user, membership = u_verified
+            if request.method.upper() in _STATE_CHANGING_METHODS:
+                if not x_csrf_token or not hmac.compare_digest(
+                    x_csrf_token.strip(), u_sess.csrf_token
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Missing or invalid CSRF token",
+                    )
+            if required_scope in ("write", "admin") and membership.role == "viewer":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Viewer role lacks permission for this action",
+                )
+            return ("user", (u_sess, user, membership))
+
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    @router.get("/organizations/me")
+    def get_my_organization(
+        auth_ctx: tuple[UserSession, User, OrganizationMembership] = Depends(_authenticate_user(require_csrf=False)),
+    ) -> Dict[str, Any]:
+        """Return active organization details, membership role, and member roster."""
+        _sess, user, membership = auth_ctx
+        org = platform_store.get_organization(membership.organization_id)
+        if org is None:
+            raise HTTPException(status_code=404, detail="Organization not found")
+        memberships = platform_store.list_user_memberships(user.user_id)
+        members = platform_store.list_organization_members(membership.organization_id)
+        return {
+            "organization": org.to_dict(),
+            "membership": membership.to_dict(),
+            "memberships": [m.to_dict() for m in memberships],
+            "members": members,
+        }
+
+    @router.get("/organizations/members")
+    def list_my_organization_members(
+        auth_ctx: tuple[UserSession, User, OrganizationMembership] = Depends(_authenticate_user(require_csrf=False)),
+    ) -> Dict[str, Any]:
+        """List members and roles of the active organization (membership-verified)."""
+        _sess, _user, membership = auth_ctx
+        members = platform_store.list_organization_members(membership.organization_id)
+        return {
+            "organization_id": membership.organization_id,
+            "members": members,
+        }
+
+    @router.post("/organizations/switch")
+    def switch_my_organization(
+        request: Request,
+        payload: Dict[str, Any] = Body(...),
+        auth_ctx: tuple[UserSession, User, OrganizationMembership] = Depends(_authenticate_user(require_csrf=True)),
+    ) -> Dict[str, Any]:
+        """Switch active organization context only after verifying user membership."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        target_org = str(payload.get("organization_id") or payload.get("org_id") or "").strip()
+        if not target_org:
+            raise HTTPException(status_code=422, detail="organization_id is required")
+        sess, user, _cur_mem = auth_ctx
+        new_mem = platform_store.switch_active_organization(
+            user_id=user.user_id,
+            session_id=sess.session_id,
+            organization_id=target_org,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        if new_mem is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: you are not a member of this organization",
+            )
+        sess.active_org_id = new_mem.organization_id
+        sess.active_project_id = None
+        return _build_user_auth_payload(sess, user, new_mem)
+
     @router.post("/projects")
     def register_project(
         request: Request,
         payload: Dict[str, Any] = Body(...),
-        _: None = Depends(_require_admin_registration),
+        authorization: Optional[str] = Header(None),
+        x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
     ) -> Dict[str, Any]:
-        """Register a new project and issue its initial API key."""
+        """Register a project via admin token (with initial key) or customer user session (self-service)."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+
+        has_admin_hdr = bool(x_admin_token and x_admin_token.strip()) or bool(
+            authorization
+            and authorization.lower().startswith("bearer ")
+            and effective_admin_token
+            and hmac.compare_digest(authorization[7:].strip(), effective_admin_token)
+        )
+        user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
+
+        if user_cookie and not has_admin_hdr:
+            u_verified = platform_store.verify_user_session(user_cookie)
+            if u_verified is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid, expired, or revoked user session",
+                )
+            u_sess, user, membership = u_verified
+            if not x_csrf_token or not hmac.compare_digest(
+                x_csrf_token.strip(), u_sess.csrf_token
+            ):
+                raise HTTPException(status_code=403, detail="Missing or invalid CSRF token")
+            if membership.role not in ("owner", "admin", "member"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Insufficient organization role to create projects",
+                )
+
+            req_tenant = payload.get("tenant_id") or payload.get("org_id")
+            if (
+                req_tenant is not None
+                and str(req_tenant).strip() != ""
+                and str(req_tenant).strip() != membership.organization_id
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cannot create a project in another organization",
+                )
+
+            name = str(payload.get("name", "")).strip()
+            if not name:
+                raise HTTPException(status_code=422, detail="Project name is required")
+            ret_days = payload.get("retention_days")
+            if ret_days is not None and (
+                isinstance(ret_days, bool) or not isinstance(ret_days, int) or ret_days < 0
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="retention_days must be a non-negative integer or null",
+                )
+            max_req = _validate_optional_quota(payload, "max_logical_requests")
+            max_tok = _validate_optional_quota(payload, "max_reported_tokens")
+            env_val = str(payload.get("environment") or "production").strip() or "production"
+            lang_val = str(payload.get("language") or "python").strip().lower() or "python"
+            req_id = getattr(request.state, "request_id", None)
+
+            try:
+                with platform_store.transaction() as tx_conn:
+                    project = platform_store.create_project(
+                        name=name,
+                        tenant_id=membership.organization_id,
+                        slug=payload.get("slug"),
+                        owner_id=user.user_id,
+                        environment=env_val,
+                        language=lang_val,
+                        retention_days=ret_days,
+                        capture_content_allowed=bool(
+                            payload.get("capture_content_allowed", False)
+                        ),
+                        max_logical_requests=max_req,
+                        max_reported_tokens=max_tok,
+                        metadata=redact_secrets(payload.get("metadata") or {}),
+                        auto_slug=True,
+                        conn=tx_conn,
+                    )
+                    platform_store.update_user_session_context(
+                        u_sess.session_id,
+                        user_id=user.user_id,
+                        active_project_id=project.project_id,
+                        conn=tx_conn,
+                    )
+                    if user.onboarding_step in ("welcome", "create_project"):
+                        platform_store.update_user_onboarding(
+                            user.user_id,
+                            onboarding_step="generate_key",
+                            conn=tx_conn,
+                        )
+                    platform_store.record_audit_log(
+                        tenant_id=membership.organization_id,
+                        project_id=project.project_id,
+                        actor_key_id=user.user_id,
+                        action="project.created",
+                        resource_type="project",
+                        resource_id=project.project_id,
+                        request_id=req_id,
+                        details={"environment": project.environment, "language": project.language},
+                        conn=tx_conn,
+                    )
+            except TenantConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            return {"project": project.to_dict()}
+
+        _require_admin_registration(authorization=authorization, x_admin_token=x_admin_token)
         name = str(payload.get("name", "")).strip()
         if not name:
             raise HTTPException(status_code=422, detail="Project name is required")
@@ -620,6 +1115,7 @@ def create_platform_router(
                 slug=payload.get("slug"),
                 owner_id=payload.get("owner_id"),
                 environment=str(payload.get("environment", "production")),
+                language=str(payload.get("language", "python")),
                 retention_days=payload.get("retention_days"),
                 capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
                 max_logical_requests=max_req,
@@ -652,13 +1148,55 @@ def create_platform_router(
 
     @router.get("/projects")
     def list_tenant_projects(
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        request: Request,
+        org_id: Optional[str] = Query(None),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
     ) -> Dict[str, Any]:
-        """List projects belonging strictly to the authenticated tenant."""
-        projects = platform_store.list_projects(tenant_id=auth.tenant_id)
+        """List projects belonging strictly to the authenticated tenant or user organization."""
+        kind, auth_obj = _resolve_user_or_api_auth(
+            request,
+            required_scope="dashboard",
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+        if kind == "api_key":
+            auth: APIKeyRecord = auth_obj
+            projects = platform_store.list_projects(tenant_id=auth.tenant_id)
+            return {
+                "tenant_id": auth.tenant_id,
+                "projects": [
+                    p.to_dict()
+                    for p in projects
+                    if p.project_id == auth.project_id or auth.has_scope("admin")
+                ],
+            }
+
+        u_sess, user, membership = auth_obj
+        target_org = membership.organization_id
+        if org_id is not None and org_id.strip():
+            req_org = org_id.strip()
+            checked = platform_store.get_membership(user.user_id, req_org)
+            if checked is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access denied: not a member of requested organization",
+                )
+            target_org = checked.organization_id
+        projects = platform_store.list_projects(tenant_id=target_org)
+        enriched: List[Dict[str, Any]] = []
+        for p in projects:
+            item = p.to_dict()
+            item["connection_status"] = platform_store.get_project_connection_status(
+                p.project_id, tenant_id=target_org
+            )
+            enriched.append(item)
         return {
-            "tenant_id": auth.tenant_id,
-            "projects": [p.to_dict() for p in projects if p.project_id == auth.project_id or auth.has_scope("admin")],
+            "tenant_id": target_org,
+            "org_id": target_org,
+            "projects": enriched,
         }
 
     @router.get("/projects/me")
@@ -845,21 +1383,85 @@ def create_platform_router(
             )
         return {"user": user.to_dict()}
 
-    @router.get("/projects/keys")
-    def list_keys(
-        project_id: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("admin")),
-    ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
-        records = platform_store.list_api_keys(scoped_proj, tenant_id=auth.tenant_id)
-        return {"project_id": scoped_proj, "keys": [k.to_public_dict() for k in records]}
-
-    @router.post("/projects/keys")
-    def create_key(
+    def _resolve_auth_project_and_actor(
         request: Request,
-        project_id: Optional[str] = Query(None),
-        payload: Dict[str, Any] = Body(...),
-        auth: APIKeyRecord = Depends(_authenticate("admin")),
+        *,
+        required_scope: str,
+        explicit_project_id: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+        authorization: Optional[str] = None,
+        x_api_key: Optional[str] = None,
+        x_csrf_token: Optional[str] = None,
+        conn: Any = None,
+    ) -> tuple[str, Project, str, str, Optional[User]]:
+        """Resolve `(kind, project, tenant_id, actor_id, user_or_none)` for API key or user session."""
+        kind, auth_obj = _resolve_user_or_api_auth(
+            request,
+            required_scope=required_scope,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+        if kind == "api_key":
+            auth: APIKeyRecord = auth_obj
+            if payload is not None:
+                proj = _resolve_mutation_project(auth, explicit_project_id, payload, conn=conn)
+            else:
+                proj = _resolve_project(auth, explicit_project_id, conn=conn)
+            return ("api_key", proj, auth.tenant_id, auth.key_id, None)
+
+        u_sess, user, membership = auth_obj
+        if required_scope in ("write", "admin") and membership.role not in ("owner", "admin", "member"):
+            raise HTTPException(status_code=403, detail="Insufficient role permissions")
+        q_proj = explicit_project_id.strip() if isinstance(explicit_project_id, str) and explicit_project_id.strip() else None
+        b_proj = None
+        if payload is not None and "project_id" in payload and payload["project_id"] is not None:
+            raw_b = payload["project_id"]
+            if not isinstance(raw_b, str):
+                raise HTTPException(status_code=422, detail="project_id must be a string")
+            b_proj = raw_b.strip() or None
+        if q_proj is not None and b_proj is not None and q_proj != b_proj:
+            raise HTTPException(
+                status_code=422,
+                detail="Conflicting project_id in query parameter and request body",
+            )
+        target_pid = q_proj or b_proj or u_sess.active_project_id
+        if not target_pid:
+            raise HTTPException(status_code=422, detail="project_id is required")
+        proj = platform_store.get_project(
+            target_pid, tenant_id=membership.organization_id, conn=conn
+        )
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        return ("user", proj, membership.organization_id, user.user_id, user)
+
+    def _list_keys_impl(
+        request: Request,
+        *,
+        project_id: Optional[str],
+        authorization: Optional[str],
+        x_api_key: Optional[str],
+        x_csrf_token: Optional[str],
+    ) -> Dict[str, Any]:
+        _kind, proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="admin",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+        records = platform_store.list_api_keys(proj.project_id, tenant_id=tenant_id)
+        return {"project_id": proj.project_id, "keys": [k.to_public_dict() for k in records]}
+
+    def _create_key_impl(
+        request: Request,
+        *,
+        project_id: Optional[str],
+        payload: Dict[str, Any],
+        authorization: Optional[str],
+        x_api_key: Optional[str],
+        x_csrf_token: Optional[str],
     ) -> Dict[str, Any]:
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
@@ -869,8 +1471,15 @@ def create_platform_router(
         key_prefix = _validate_key_prefix(payload, "et_live_")
         req_id = getattr(request.state, "request_id", None)
         with platform_store.transaction() as tx_conn:
-            target_project = _resolve_mutation_project(
-                auth, project_id, payload, conn=tx_conn
+            kind, target_project, tenant_id, actor_id, user = _resolve_auth_project_and_actor(
+                request,
+                required_scope="admin",
+                explicit_project_id=project_id,
+                payload=payload,
+                authorization=authorization,
+                x_api_key=x_api_key,
+                x_csrf_token=x_csrf_token,
+                conn=tx_conn,
             )
             raw_key, rec = platform_store.issue_api_key(
                 target_project.project_id,
@@ -880,10 +1489,20 @@ def create_platform_router(
                 expires_in_days=expires_in_days,
                 conn=tx_conn,
             )
+            if kind == "user" and user is not None and user.onboarding_step in (
+                "welcome",
+                "create_project",
+                "generate_key",
+            ):
+                platform_store.update_user_onboarding(
+                    user.user_id,
+                    onboarding_step="verify_connection",
+                    conn=tx_conn,
+                )
             platform_store.record_audit_log(
-                tenant_id=auth.tenant_id,
+                tenant_id=tenant_id,
                 project_id=target_project.project_id,
-                actor_key_id=auth.key_id,
+                actor_key_id=actor_id,
                 action="api_key.created",
                 resource_type="api_key",
                 resource_id=rec.key_id,
@@ -893,13 +1512,15 @@ def create_platform_router(
             )
         return {"api_key": raw_key, "key_record": rec.to_public_dict()}
 
-    @router.post("/projects/keys/{key_id}/rotate")
-    def rotate_key(
+    def _rotate_key_impl(
         request: Request,
+        *,
         key_id: str,
-        project_id: Optional[str] = Query(None),
-        payload: Optional[Dict[str, Any]] = Body(default=None),
-        auth: APIKeyRecord = Depends(_authenticate("admin")),
+        project_id: Optional[str],
+        payload: Optional[Dict[str, Any]],
+        authorization: Optional[str],
+        x_api_key: Optional[str],
+        x_csrf_token: Optional[str],
     ) -> Dict[str, Any]:
         if payload is not None and not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
@@ -909,13 +1530,20 @@ def create_platform_router(
         key_prefix = _validate_key_prefix(body, "et_live_")
         req_id = getattr(request.state, "request_id", None)
         with platform_store.transaction() as tx_conn:
-            target_project = _resolve_mutation_project(
-                auth, project_id, body, conn=tx_conn
+            _kind, target_project, tenant_id, actor_id, _user = _resolve_auth_project_and_actor(
+                request,
+                required_scope="admin",
+                explicit_project_id=project_id,
+                payload=body,
+                authorization=authorization,
+                x_api_key=x_api_key,
+                x_csrf_token=x_csrf_token,
+                conn=tx_conn,
             )
             rotated = platform_store.rotate_api_key(
                 key_id,
                 project_id=target_project.project_id,
-                tenant_id=auth.tenant_id,
+                tenant_id=tenant_id,
                 revoke_old=revoke_old,
                 expires_in_days=expires_in_days,
                 key_prefix=key_prefix,
@@ -925,9 +1553,9 @@ def create_platform_router(
                 raise HTTPException(status_code=404, detail="Active API key not found in this project")
             raw_new, rec_new = rotated
             platform_store.record_audit_log(
-                tenant_id=auth.tenant_id,
+                tenant_id=tenant_id,
                 project_id=target_project.project_id,
-                actor_key_id=auth.key_id,
+                actor_key_id=actor_id,
                 action="api_key.rotated",
                 resource_type="api_key",
                 resource_id=rec_new.key_id,
@@ -937,28 +1565,38 @@ def create_platform_router(
             )
         return {"api_key": raw_new, "key_record": rec_new.to_public_dict()}
 
-    @router.delete("/projects/keys/{key_id}")
-    def revoke_key(
+    def _revoke_key_impl(
         request: Request,
+        *,
         key_id: str,
-        project_id: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("admin")),
+        project_id: Optional[str],
+        authorization: Optional[str],
+        x_api_key: Optional[str],
+        x_csrf_token: Optional[str],
     ) -> Dict[str, Any]:
         req_id = getattr(request.state, "request_id", None)
         with platform_store.transaction() as tx_conn:
-            target_project = _resolve_project(auth, project_id, conn=tx_conn)
+            _kind, target_project, tenant_id, actor_id, _user = _resolve_auth_project_and_actor(
+                request,
+                required_scope="admin",
+                explicit_project_id=project_id,
+                authorization=authorization,
+                x_api_key=x_api_key,
+                x_csrf_token=x_csrf_token,
+                conn=tx_conn,
+            )
             revoked = platform_store.revoke_api_key(
                 key_id,
                 project_id=target_project.project_id,
-                tenant_id=auth.tenant_id,
+                tenant_id=tenant_id,
                 conn=tx_conn,
             )
             if not revoked:
                 raise HTTPException(status_code=404, detail="API key not found in this project")
             platform_store.record_audit_log(
-                tenant_id=auth.tenant_id,
+                tenant_id=tenant_id,
                 project_id=target_project.project_id,
-                actor_key_id=auth.key_id,
+                actor_key_id=actor_id,
                 action="api_key.revoked",
                 resource_type="api_key",
                 resource_id=key_id,
@@ -967,28 +1605,543 @@ def create_platform_router(
             )
         return {"status": "revoked", "key_id": key_id}
 
+    @router.get("/projects/keys")
+    def list_keys(
+        request: Request,
+        project_id: Optional[str] = Query(None),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        return _list_keys_impl(
+            request,
+            project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+
+    @router.post("/projects/keys")
+    def create_key(
+        request: Request,
+        project_id: Optional[str] = Query(None),
+        payload: Dict[str, Any] = Body(...),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        return _create_key_impl(
+            request,
+            project_id=project_id,
+            payload=payload,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+
+    @router.post("/projects/keys/{key_id}/rotate")
+    def rotate_key(
+        request: Request,
+        key_id: str,
+        project_id: Optional[str] = Query(None),
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        return _rotate_key_impl(
+            request,
+            key_id=key_id,
+            project_id=project_id,
+            payload=payload,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+
+    @router.delete("/projects/keys/{key_id}")
+    def revoke_key(
+        request: Request,
+        key_id: str,
+        project_id: Optional[str] = Query(None),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        return _revoke_key_impl(
+            request,
+            key_id=key_id,
+            project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+
+    @router.get("/projects/{project_id}/keys")
+    def list_project_keys(
+        request: Request,
+        project_id: str,
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        return _list_keys_impl(
+            request,
+            project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+
+    @router.post("/projects/{project_id}/keys")
+    def create_project_key(
+        request: Request,
+        project_id: str,
+        payload: Dict[str, Any] = Body(...),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        return _create_key_impl(
+            request,
+            project_id=project_id,
+            payload=payload,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+
+    @router.post("/projects/{project_id}/keys/{key_id}/rotate")
+    def rotate_project_key(
+        request: Request,
+        project_id: str,
+        key_id: str,
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        return _rotate_key_impl(
+            request,
+            key_id=key_id,
+            project_id=project_id,
+            payload=payload,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+
+    @router.delete("/projects/{project_id}/keys/{key_id}")
+    def revoke_project_key(
+        request: Request,
+        project_id: str,
+        key_id: str,
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        return _revoke_key_impl(
+            request,
+            key_id=key_id,
+            project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+
+    @router.get("/projects/{project_id}/sdk-setup")
+    def get_project_sdk_setup(
+        request: Request,
+        project_id: str,
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        """Return copyable Python SDK installation, configuration, and integration instructions."""
+        _kind, proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+        scheme = "https" if _is_https_request(request) else request.url.scheme
+        host = request.headers.get("host") or "adomo.cloud"
+        endpoint_url = f"{scheme}://{host}".rstrip("/")
+        env_block = (
+            f"ADOMO_API_KEY=your_project_api_key\n"
+            f"ADOMO_ENDPOINT={endpoint_url}\n"
+            f"ADOMO_ENVIRONMENT={proj.environment}\n"
+            f"# Compatible aliases also supported: ECOTRACE_API_KEY, ECOTRACE_ENDPOINT"
+        )
+        init_snippet = (
+            "from ecotrace import EcoTrace\n\n"
+            "eco = EcoTrace.from_env()\n"
+            "# Or configure explicitly:\n"
+            "# eco = EcoTrace(\n"
+            "#     api_key=\"your_project_api_key\",\n"
+            f"#     endpoint=\"{endpoint_url}\",\n"
+            f"#     environment=\"{proj.environment}\",\n"
+            "# )\n"
+        )
+        verify_snippet = (
+            "from ecotrace import EcoTrace\n\n"
+            "eco = EcoTrace.from_env()\n"
+            "status = eco.verify_connection()\n"
+            "print(\"Connected:\", status)\n"
+        )
+        ingest_snippet = (
+            "from ecotrace import EcoTrace\n\n"
+            "eco = EcoTrace.from_env()\n"
+            "eco.track(\n"
+            "    provider=\"openai\",\n"
+            "    model=\"gpt-4o-mini\",\n"
+            "    prompt=\"Summarize quarterly AI cost drivers\",\n"
+            "    response={\n"
+            "        \"choices\": [{\"message\": {\"content\": \"Summary...\"}}],\n"
+            "        \"usage\": {\"prompt_tokens\": 18, \"completion_tokens\": 12, \"total_tokens\": 30},\n"
+            "    },\n"
+            "    latency_ms=185.0,\n"
+            ")\n"
+            "eco.flush()\n"
+        )
+        active_keys = [
+            k for k in platform_store.list_api_keys(proj.project_id, tenant_id=tenant_id) if k.is_active
+        ]
+        return {
+            "project_id": proj.project_id,
+            "project_name": proj.name,
+            "environment": proj.environment,
+            "language": proj.language,
+            "endpoint": endpoint_url,
+            "install_command": "pip install ecotrace-ai",
+            "env_vars": env_block,
+            "init_code": init_snippet,
+            "verify_code": verify_snippet,
+            "ingest_code": ingest_snippet,
+            "active_key_count": len(active_keys),
+            "active_key_prefixes": [k.key_prefix for k in active_keys],
+        }
+
+    @router.get("/projects/{project_id}")
+    def get_project_detail(
+        request: Request,
+        project_id: str,
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        """Fetch a single project within the authenticated organization/tenant boundary."""
+        kind, auth_obj = _resolve_user_or_api_auth(
+            request,
+            required_scope="dashboard",
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+        if kind == "api_key":
+            auth: APIKeyRecord = auth_obj
+            if project_id != auth.project_id and not auth.has_scope("admin"):
+                raise HTTPException(status_code=403, detail="Cross-project access denied")
+            proj = platform_store.get_project(project_id, tenant_id=auth.tenant_id)
+            if proj is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            org = platform_store.get_organization(auth.tenant_id)
+            return {
+                "project": proj.to_dict(),
+                "organization": org.to_dict() if org else None,
+                "connection_status": platform_store.get_project_connection_status(
+                    proj.project_id, tenant_id=auth.tenant_id
+                ),
+            }
+
+        u_sess, user, membership = auth_obj
+        proj = platform_store.get_project(project_id, tenant_id=membership.organization_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        org = platform_store.get_organization(membership.organization_id)
+        return {
+            "project": proj.to_dict(),
+            "organization": org.to_dict() if org else None,
+            "connection_status": platform_store.get_project_connection_status(
+                proj.project_id, tenant_id=membership.organization_id
+            ),
+        }
+
+    @router.get("/projects/{project_id}/connection-status")
+    def get_project_connection_status_route(
+        request: Request,
+        project_id: str,
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        """Return trustworthy SDK verification & connection status for a project."""
+        _kind, proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+        return platform_store.get_project_connection_status(
+            proj.project_id, tenant_id=tenant_id
+        )
+
+    @router.post("/sdk/verify")
+    def verify_sdk_connection(
+        request: Request,
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        """Authenticate a real SDK connection handshake without polluting workload analytics or quotas."""
+        raw_key = _extract_bearer_token(authorization, x_api_key)
+        if not raw_key:
+            raise HTTPException(
+                status_code=401,
+                detail="API key is required for SDK connection verification",
+            )
+        auth = platform_store.verify_api_key(raw_key)
+        if auth is None:
+            raise HTTPException(
+                status_code=401, detail="Invalid, expired, or revoked API key"
+            )
+        if not auth.has_scope("ingest"):
+            raise HTTPException(
+                status_code=403, detail="API key lacks required scope: ingest"
+            )
+        body = payload if isinstance(payload, dict) else {}
+        if payload is not None and not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        mismatch = check_tenant_payload_mismatch(
+            body, auth_tenant_id=auth.tenant_id, auth_project_id=auth.project_id
+        )
+        if mismatch is not None:
+            raise HTTPException(status_code=403, detail=mismatch[1])
+
+        sdk_name = str(body.get("sdk_name") or "ecotrace-python").strip()[:64] or "ecotrace-python"
+        sdk_version = str(body.get("sdk_version") or "").strip()[:32]
+        environment = str(body.get("environment") or "").strip()[:32]
+        try:
+            with platform_store.transaction() as tx_conn:
+                proj = _resolve_project(auth, conn=tx_conn)
+                status_doc = platform_store.record_sdk_verification(
+                    tenant_id=auth.tenant_id,
+                    project_id=proj.project_id,
+                    key_id=auth.key_id,
+                    sdk_name=sdk_name,
+                    sdk_version=sdk_version,
+                    environment=environment or proj.environment,
+                    source="sdk_verify",
+                    metadata={"request_id": getattr(request.state, "request_id", None)},
+                    conn=tx_conn,
+                )
+                if proj.owner_id:
+                    owner = platform_store.get_user_by_id(proj.owner_id, conn=tx_conn)
+                    if owner is not None and owner.onboarding_step in (
+                        "welcome",
+                        "create_project",
+                        "generate_key",
+                        "verify_connection",
+                    ):
+                        platform_store.update_user_onboarding(
+                            owner.user_id,
+                            onboarding_step="open_dashboard",
+                            conn=tx_conn,
+                        )
+        except HTTPException:
+            raise
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503, detail="Database error during SDK verification"
+            ) from exc
+        return status_doc
+
+    @router.patch("/projects/{project_id}")
+    def update_project_detail(
+        request: Request,
+        project_id: str,
+        payload: Dict[str, Any] = Body(...),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        """Update project metadata, environment, language, or policy within organization boundaries."""
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        kind, auth_obj = _resolve_user_or_api_auth(
+            request,
+            required_scope="admin",
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+        if kind == "api_key":
+            auth: APIKeyRecord = auth_obj
+            tenant_id = auth.tenant_id
+            actor_id = auth.key_id
+            if project_id != auth.project_id and not auth.has_scope("admin"):
+                raise HTTPException(status_code=403, detail="Cross-project mutation denied")
+        else:
+            _u_sess, user, membership = auth_obj
+            if membership.role not in ("owner", "admin", "member"):
+                raise HTTPException(status_code=403, detail="Insufficient role to update project")
+            tenant_id = membership.organization_id
+            actor_id = user.user_id
+
+        req_tenant = payload.get("tenant_id") or payload.get("org_id")
+        if req_tenant is not None and str(req_tenant).strip() != "" and str(req_tenant).strip() != tenant_id:
+            raise HTTPException(status_code=403, detail="Cannot transfer project to another organization")
+
+        kwargs: Dict[str, Any] = {}
+        if "name" in payload and payload["name"] is not None:
+            if not isinstance(payload["name"], str) or not payload["name"].strip():
+                raise HTTPException(status_code=422, detail="Project name must be non-empty")
+            kwargs["name"] = payload["name"].strip()
+        if "slug" in payload and payload["slug"] is not None:
+            if not isinstance(payload["slug"], str) or not payload["slug"].strip():
+                raise HTTPException(status_code=422, detail="slug must be a non-empty string")
+            kwargs["slug"] = payload["slug"].strip()
+        if "environment" in payload and payload["environment"] is not None:
+            if not isinstance(payload["environment"], str) or not payload["environment"].strip():
+                raise HTTPException(status_code=422, detail="environment must be a non-empty string")
+            kwargs["environment"] = payload["environment"].strip()
+        if "language" in payload and payload["language"] is not None:
+            if not isinstance(payload["language"], str) or not payload["language"].strip():
+                raise HTTPException(status_code=422, detail="language must be a non-empty string")
+            kwargs["language"] = payload["language"].strip().lower()
+        if "retention_days" in payload:
+            r_days = payload["retention_days"]
+            if r_days is not None and (isinstance(r_days, bool) or not isinstance(r_days, int) or r_days < 0):
+                raise HTTPException(status_code=422, detail="retention_days must be a non-negative integer or null")
+            kwargs["retention_days"] = r_days
+        if "capture_content_allowed" in payload:
+            if not isinstance(payload["capture_content_allowed"], bool):
+                raise HTTPException(status_code=422, detail="capture_content_allowed must be a boolean")
+            kwargs["capture_content_allowed"] = payload["capture_content_allowed"]
+        if "max_logical_requests" in payload:
+            kwargs["max_logical_requests"] = _validate_optional_quota(payload, "max_logical_requests")
+        if "max_reported_tokens" in payload:
+            kwargs["max_reported_tokens"] = _validate_optional_quota(payload, "max_reported_tokens")
+
+        try:
+            with platform_store.transaction() as tx_conn:
+                updated = platform_store.update_project(
+                    project_id,
+                    tenant_id=tenant_id,
+                    conn=tx_conn,
+                    **kwargs,
+                )
+                if updated is None:
+                    raise HTTPException(status_code=404, detail="Project not found")
+                platform_store.record_audit_log(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    actor_key_id=actor_id,
+                    action="project.updated",
+                    resource_type="project",
+                    resource_id=project_id,
+                    request_id=getattr(request.state, "request_id", None),
+                    details={k: v for k, v in kwargs.items()},
+                    conn=tx_conn,
+                )
+        except TenantConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        return {"project": updated.to_dict()}
+
+    @router.delete("/projects/{project_id}")
+    def delete_project_detail(
+        request: Request,
+        project_id: str,
+        confirm: Optional[str] = Query(None),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
+    ) -> Dict[str, Any]:
+        """Safely delete a project (owners/admins only) and audit-log the deletion atomically."""
+        kind, auth_obj = _resolve_user_or_api_auth(
+            request,
+            required_scope="admin",
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
+        if kind == "api_key":
+            auth: APIKeyRecord = auth_obj
+            tenant_id = auth.tenant_id
+            actor_id = auth.key_id
+            if project_id != auth.project_id and not auth.has_scope("admin"):
+                raise HTTPException(status_code=403, detail="Cross-project deletion denied")
+        else:
+            _u_sess, user, membership = auth_obj
+            if membership.role not in ("owner", "admin"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only organization owners or admins can delete projects",
+                )
+            tenant_id = membership.organization_id
+            actor_id = user.user_id
+
+        if confirm is not None and confirm.strip().lower() not in ("1", "true", "yes", project_id.lower()):
+            raise HTTPException(status_code=422, detail="Invalid project deletion confirmation")
+
+        with platform_store.transaction() as tx_conn:
+            deleted = platform_store.delete_project(
+                project_id, tenant_id=tenant_id, conn=tx_conn
+            )
+            if not deleted:
+                raise HTTPException(status_code=404, detail="Project not found")
+            platform_store.record_audit_log(
+                tenant_id=tenant_id,
+                project_id=None,
+                actor_key_id=actor_id,
+                action="project.deleted",
+                resource_type="project",
+                resource_id=project_id,
+                request_id=getattr(request.state, "request_id", None),
+                conn=tx_conn,
+            )
+        return {"status": "deleted", "project_id": project_id}
+
     @router.get("/audit-logs")
     def get_audit_logs(
+        request: Request,
         project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
-        auth: APIKeyRecord = Depends(_authenticate("admin")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
+        kind, auth_obj = _resolve_user_or_api_auth(
+            request,
+            required_scope="admin",
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        tenant_id = (
+            auth_obj.tenant_id if kind == "api_key" else auth_obj[2].organization_id
+        )
         if project_id is not None:
-            proj = platform_store.get_project(project_id, tenant_id=auth.tenant_id)
+            proj = platform_store.get_project(project_id, tenant_id=tenant_id)
             if proj is None:
                 raise HTTPException(
                     status_code=403,
                     detail="Cross-tenant project audit access denied",
                 )
         total_logs = platform_store.count_audit_logs(
-            auth.tenant_id, project_id=project_id
+            tenant_id, project_id=project_id
         )
         logs = platform_store.list_audit_logs(
-            auth.tenant_id, project_id=project_id, limit=limit, offset=offset
+            tenant_id, project_id=project_id, limit=limit, offset=offset
         )
         return {
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project_id": project_id,
             "total": total_logs,
             "limit": limit,
@@ -1032,20 +2185,32 @@ def create_platform_router(
         if mismatch is not None:
             raise HTTPException(status_code=403, detail=mismatch[1])
 
-        project = _resolve_project(auth)
         req_id = getattr(request.state, "request_id", None)
         trace_id = getattr(request.state, "trace_id", None)
 
         timeout_ms = max(100, int(float(ingestion_timeout_seconds) * 1000))
 
         def _run() -> Any:
-            return eff_pipeline.process_raw_event_with_quota(
+            project = _resolve_project(auth)
+            outcome = eff_pipeline.process_raw_event_with_quota(
                 payload,
                 project=project,
                 default_policy=default_quota_policy,
                 usage_ledger=usage_ledger,
                 statement_timeout_ms=timeout_ms,
             )
+            if not outcome.quota_exceeded:
+                try:
+                    platform_store.record_sdk_verification(
+                        tenant_id=auth.tenant_id,
+                        project_id=project.project_id,
+                        key_id=auth.key_id,
+                        environment=project.environment,
+                        source="sdk_ingest",
+                    )
+                except Exception:
+                    pass
+            return outcome
 
         try:
             res = await asyncio.wait_for(
@@ -1100,11 +2265,11 @@ def create_platform_router(
                 detail=f"Batch size {len(events_in)} exceeds max_batch_size of {max_batch_size}",
             )
 
-        project = _resolve_project(auth)
         cancel_event = threading.Event()
         timeout_ms = max(100, int(float(ingestion_timeout_seconds) * 1000))
 
         def _process_batch() -> Dict[str, Any]:
+            project = _resolve_project(auth)
             accepted = 0
             duplicates = 0
             errors: List[Dict[str, Any]] = []
@@ -1153,6 +2318,18 @@ def create_platform_router(
                     )
                 except ValidationError as exc:
                     errors.append({"index": idx, "code": "validation_error", "message": str(exc)})
+
+            if accepted > 0 or duplicates > 0:
+                try:
+                    platform_store.record_sdk_verification(
+                        tenant_id=auth.tenant_id,
+                        project_id=project.project_id,
+                        key_id=auth.key_id,
+                        environment=project.environment,
+                        source="sdk_ingest",
+                    )
+                except Exception:
+                    pass
 
             return {
                 "tenant_id": auth.tenant_id,
@@ -1387,32 +2564,41 @@ def create_platform_router(
 
     @router.get("/overview")
     def get_cloud_overview(
+        request: Request,
         time_range: str = Query("all"),
         start_time: Optional[str] = Query(None),
         end_time: Optional[str] = Query(None),
         project_id: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         st, et = _parse_and_validate_window(time_range, start_time, end_time)
         legacy_load = _load_legacy_traces(scoped_proj)
         if legacy_load["traces"]:
             rec = eff_analytics.get_reconciled_analytics(
-                tenant_id=auth.tenant_id,
+                tenant_id=tenant_id,
                 project_id=scoped_proj,
                 time_range=time_range,
                 start_time=st,
                 end_time=et,
                 legacy_traces=legacy_load["traces"],
             )
-            sav = eff_analytics.get_savings(tenant_id=auth.tenant_id, project_id=scoped_proj)
+            sav = eff_analytics.get_savings(tenant_id=tenant_id, project_id=scoped_proj)
             data_complete, warnings, rec_meta = _build_reconciliation_envelope(
                 legacy_load,
                 int(rec.get("reconciled_legacy_traces") or 0),
                 rec,
             )
             return {
-                "tenant_id": auth.tenant_id,
+                "tenant_id": tenant_id,
                 "project_id": scoped_proj,
                 "time_range": time_range,
                 "data_complete": data_complete,
@@ -1431,7 +2617,7 @@ def create_platform_router(
                 "duplicate_groups": rec["duplicate_groups"],
             }
         ov = eff_analytics.get_overview(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=scoped_proj,
             time_range=time_range,
             start_time=st,
@@ -1447,6 +2633,7 @@ def create_platform_router(
 
     @router.get("/events")
     def list_cloud_events(
+        request: Request,
         provider: Optional[str] = Query(None),
         model: Optional[str] = Query(None),
         request_status: Optional[str] = Query(None),
@@ -1460,13 +2647,21 @@ def create_platform_router(
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
         include_content: bool = Query(False),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         st, et = _resolve_time_window(time_range, start_time, end_time)
 
         events, total = repo.query_events(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=scoped_proj,
             provider=provider,
             model=model,
@@ -1480,7 +2675,7 @@ def create_platform_router(
             offset=offset,
         )
         return {
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project_id": scoped_proj,
             "total": total,
             "limit": limit,
@@ -1491,6 +2686,7 @@ def create_platform_router(
 
     @router.get("/detections")
     def list_cloud_detections(
+        request: Request,
         detection_type: Optional[str] = Query(None),
         status: Optional[str] = Query(None),
         time_range: str = Query("all"),
@@ -1499,12 +2695,20 @@ def create_platform_router(
         project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         st, et = _resolve_time_window(time_range, start_time, end_time)
         items, total = repo.list_detections(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=scoped_proj,
             detection_type=detection_type,
             status=status,
@@ -1514,7 +2718,7 @@ def create_platform_router(
             offset=offset,
         )
         return {
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project_id": scoped_proj,
             "total": total,
             "limit": limit,
@@ -1525,13 +2729,21 @@ def create_platform_router(
 
     @router.get("/savings")
     def get_cloud_savings(
+        request: Request,
         project_id: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
         return eff_analytics.get_savings(
-            tenant_id=auth.tenant_id,
-            project_id=scoped_proj,
+            tenant_id=tenant_id,
+            project_id=target_proj.project_id,
         )
 
     @router.post("/savings/measure")
@@ -1539,11 +2751,21 @@ def create_platform_router(
         request: Request,
         project_id: Optional[str] = Query(None),
         payload: Dict[str, Any] = Body(...),
-        auth: APIKeyRecord = Depends(_authenticate("admin")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
     ) -> Dict[str, Any]:
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
-        target_project = _resolve_mutation_project(auth, project_id, payload)
+        _kind, target_project, tenant_id, actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="admin",
+            explicit_project_id=project_id,
+            payload=payload,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
         scoped_proj = target_project.project_id
         title = str(payload.get("title", "")).strip()
         category = str(payload.get("category", "duplicate_request_caching")).strip()
@@ -1568,7 +2790,7 @@ def create_platform_router(
                 status_code=422, detail="optimized_end must be after optimized_start"
             )
         record = eff_analytics.measure_and_record_optimization(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=scoped_proj,
             title=title,
             category=category,
@@ -1579,9 +2801,9 @@ def create_platform_router(
             notes=payload.get("notes"),
         )
         platform_store.record_audit_log(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=scoped_proj,
-            actor_key_id=auth.key_id,
+            actor_key_id=actor_id,
             action="optimization.measured",
             resource_type="optimization_record",
             resource_id=record["optimization_id"],
@@ -1643,7 +2865,6 @@ def create_platform_router(
                 raise HTTPException(status_code=422, detail=f"{field_name} must be non-negative")
             return fval
 
-        project = _resolve_project(auth)
         trace_id = str(payload.get("trace_id") or "")
         spans_in = payload.get("spans", [])
         if not isinstance(spans_in, list):
@@ -1742,8 +2963,19 @@ def create_platform_router(
                 storage.save_trace(trace)
 
         def _save_trace_atomic() -> tuple[str, Any]:
+            project = _resolve_project(auth)
             if usage_ledger is None:
                 _save_trace_on_storage()
+                try:
+                    platform_store.record_sdk_verification(
+                        tenant_id=auth.tenant_id,
+                        project_id=project.project_id,
+                        key_id=auth.key_id,
+                        environment=project.environment,
+                        source="sdk_ingest",
+                    )
+                except Exception:
+                    pass
                 return ("ok", None)
             policy = usage_ledger.resolve_effective_quota(project, default_quota_policy)
             with usage_ledger.atomic_project_transaction(project.project_id) as conn:
@@ -1761,6 +2993,16 @@ def create_platform_router(
                         )
                 _save_trace_on_storage(conn)
                 inserted = usage_ledger.record_trace_ingestion(trace, conn=conn)
+                try:
+                    platform_store.record_sdk_verification(
+                        tenant_id=auth.tenant_id,
+                        project_id=project.project_id,
+                        key_id=auth.key_id,
+                        environment=project.environment,
+                        source="sdk_ingest",
+                    )
+                except Exception:
+                    pass
                 return ("ok", inserted)
 
         try:
@@ -1792,13 +3034,22 @@ def create_platform_router(
 
     @router.get("/telemetry/traces")
     def list_project_traces(
+        request: Request,
         status: Optional[str] = Query(None),
         project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, _tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         traces = storage.get_traces(
             project=scoped_proj, status=status, limit=limit, offset=offset
         )
@@ -1812,17 +3063,34 @@ def create_platform_router(
 
     @router.get("/telemetry/traces/{trace_id}")
     def get_project_trace(
+        request: Request,
         trace_id: str,
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
+        kind, auth_obj = _resolve_user_or_api_auth(
+            request,
+            required_scope="dashboard",
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
         trace = storage.get_trace(trace_id)
         if trace is None:
             raise HTTPException(status_code=404, detail="Trace not found")
-        if trace.project != auth.project_id:
-            if not (
-                auth.has_scope("admin")
-                and trace.project
-                and platform_store.get_project(trace.project, tenant_id=auth.tenant_id) is not None
+        if kind == "api_key":
+            auth: APIKeyRecord = auth_obj
+            if trace.project != auth.project_id:
+                if not (
+                    auth.has_scope("admin")
+                    and trace.project
+                    and platform_store.get_project(trace.project, tenant_id=auth.tenant_id) is not None
+                ):
+                    raise HTTPException(status_code=403, detail="Access denied to cross-project trace")
+        else:
+            _u_sess, _user, membership = auth_obj
+            if (
+                not trace.project
+                or platform_store.get_project(trace.project, tenant_id=membership.organization_id) is None
             ):
                 raise HTTPException(status_code=403, detail="Access denied to cross-project trace")
         return trace.to_dict()
@@ -1831,19 +3099,28 @@ def create_platform_router(
 
     @router.get("/analytics")
     def get_project_analytics(
+        request: Request,
         time_range: str = Query("all"),
         interval: str = Query("hour"),
         start_time: Optional[str] = Query(None),
         end_time: Optional[str] = Query(None),
         project_id: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
         if interval not in ("minute", "hour", "day"):
             raise HTTPException(
                 status_code=422,
                 detail=f"Unsupported interval {interval!r}; expected one of ('minute', 'hour', 'day')",
             )
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         st, et = _parse_and_validate_window(time_range, start_time, end_time)
         res_st, res_et = _resolve_time_window(time_range, start_time, end_time)
         legacy_load = _load_legacy_traces(scoped_proj)
@@ -1862,7 +3139,7 @@ def create_platform_router(
                 )
                 ledger_usage = {"__error__": err_msg}
         reconciled = eff_analytics.get_reconciled_analytics(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=scoped_proj,
             time_range=time_range,
             start_time=st,
@@ -1878,7 +3155,7 @@ def create_platform_router(
         )
         payload = {
             **reconciled,
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project_id": scoped_proj,
             "data_complete": data_complete,
             "warnings": warnings,
@@ -1888,13 +3165,22 @@ def create_platform_router(
 
     @router.get("/usage")
     def get_project_usage(
+        request: Request,
         time_range: str = Query("all"),
         start_time: Optional[str] = Query(None),
         end_time: Optional[str] = Query(None),
         project_id: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         st, et = _parse_and_validate_window(time_range, start_time, end_time)
         res_st, res_et = _resolve_time_window(time_range, start_time, end_time)
         legacy_load = _load_legacy_traces(scoped_proj)
@@ -1915,7 +3201,7 @@ def create_platform_router(
                     detail="Database error while loading project usage ledger",
                 ) from exc
             reconciled = eff_analytics.get_reconciled_analytics(
-                tenant_id=auth.tenant_id,
+                tenant_id=tenant_id,
                 project_id=scoped_proj,
                 time_range=time_range,
                 start_time=st,
@@ -2017,12 +3303,21 @@ def create_platform_router(
 
     @router.get("/usage/audit")
     def get_project_usage_audit(
+        request: Request,
         project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, _tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         if usage_ledger is None:
             return {
                 "project_id": scoped_proj,
@@ -2045,16 +3340,25 @@ def create_platform_router(
 
     @router.get("/recommendations")
     def get_project_recommendations(
+        request: Request,
         project_id: Optional[str] = Query(None),
         limit: int = Query(1000, ge=1, le=5000),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         total_traces = storage.count_traces(project=scoped_proj)
         traces = storage.get_traces(project=scoped_proj, limit=limit)
         seen_ids = {t.trace_id for t in traces}
         events, total_events = repo.query_events(
-            tenant_id=auth.tenant_id, project_id=scoped_proj, limit=limit
+            tenant_id=tenant_id, project_id=scoped_proj, limit=limit
         )
         for ev in events:
             projected = ev.to_trace()
@@ -2133,7 +3437,7 @@ def create_platform_router(
             )
 
         return {
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project_id": scoped_proj,
             "total": len(recs),
             "recommendations": [r.to_dict() for r in recs],
@@ -2148,20 +3452,29 @@ def create_platform_router(
 
     @router.get("/export")
     def export_project_data(
+        request: Request,
         project_id: Optional[str] = Query(None),
         limit: int = Query(500, ge=1, le=5000),
         offset: int = Query(0, ge=0),
         include_content: bool = Query(False),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        scoped_proj = _enforce_project_scope(auth, project_id)
+        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        scoped_proj = target_proj.project_id
         total_traces = storage.count_traces(project=scoped_proj)
         traces = storage.get_traces(project=scoped_proj, limit=limit, offset=offset)
         events, total_events = repo.query_events(
-            tenant_id=auth.tenant_id, project_id=scoped_proj, limit=limit, offset=offset
+            tenant_id=tenant_id, project_id=scoped_proj, limit=limit, offset=offset
         )
         return {
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project_id": scoped_proj,
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "limit": limit,
@@ -2180,12 +3493,21 @@ def create_platform_router(
     def delete_project_data(
         request: Request,
         project_id: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("admin")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
     ) -> Dict[str, Any]:
-        target_project = _resolve_project(auth, project_id)
+        _kind, target_project, tenant_id, actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="admin",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
         deleted = storage.delete_project_data(target_project.project_id)
         deleted += repo.delete_project_telemetry(
-            tenant_id=auth.tenant_id, project_id=target_project.project_id
+            tenant_id=tenant_id, project_id=target_project.project_id
         )
         sdk_counters_cleared = 0
         if usage_ledger is not None:
@@ -2193,9 +3515,9 @@ def create_platform_router(
                 target_project.project_id
             )
         platform_store.record_audit_log(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=target_project.project_id,
-            actor_key_id=auth.key_id,
+            actor_key_id=actor_id,
             action="project.data_deleted",
             resource_type="telemetry",
             resource_id=target_project.project_id,
@@ -2207,7 +3529,7 @@ def create_platform_router(
             },
         )
         return {
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project_id": target_project.project_id,
             "deleted_records": deleted,
             "sdk_counters_cleared": sdk_counters_cleared,
@@ -2220,17 +3542,27 @@ def create_platform_router(
         request: Request,
         project_id: Optional[str] = Query(None),
         payload: Optional[Dict[str, Any]] = Body(default=None),
-        auth: APIKeyRecord = Depends(_authenticate("admin")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
     ) -> Dict[str, Any]:
         """Enforce retention window across cloud and legacy telemetry while preserving billing/audit records."""
         if payload is not None and not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
         body = payload or {}
-        project = _resolve_mutation_project(auth, project_id, body)
+        _kind, project, tenant_id, actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="admin",
+            explicit_project_id=project_id,
+            payload=body,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+        )
         days = body.get("retention_days", project.retention_days)
         if days is None:
             return {
-                "tenant_id": auth.tenant_id,
+                "tenant_id": tenant_id,
                 "project_id": project.project_id,
                 "retention_days": None,
                 "deleted_events": 0,
@@ -2241,7 +3573,7 @@ def create_platform_router(
         now_utc = datetime.now(timezone.utc)
         cutoff = now_utc - timedelta(days=days)
         breakdown = repo.enforce_retention_detailed(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=project.project_id,
             retention_days=days,
             now=now_utc,
@@ -2260,9 +3592,9 @@ def create_platform_router(
             + legacy_deleted
         )
         platform_store.record_audit_log(
-            tenant_id=auth.tenant_id,
+            tenant_id=tenant_id,
             project_id=project.project_id,
-            actor_key_id=auth.key_id,
+            actor_key_id=actor_id,
             action="retention.enforced",
             resource_type="telemetry",
             resource_id=project.project_id,
@@ -2275,7 +3607,7 @@ def create_platform_router(
             },
         )
         return {
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project_id": project.project_id,
             "retention_days": days,
             "deleted_events": deleted_total,
@@ -2286,15 +3618,23 @@ def create_platform_router(
 
     @router.get("/settings")
     def get_cloud_settings(
+        request: Request,
         project_id: Optional[str] = Query(None),
-        auth: APIKeyRecord = Depends(_authenticate("dashboard")),
+        authorization: Optional[str] = Header(None),
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
         """Return tenant-safe cloud project configuration and model pricing reference."""
-        project = _resolve_project(auth, project_id)
-        org = platform_store.get_organization(auth.tenant_id)
+        _kind, project, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+            request,
+            required_scope="dashboard",
+            explicit_project_id=project_id,
+            authorization=authorization,
+            x_api_key=x_api_key,
+        )
+        org = platform_store.get_organization(tenant_id)
         pricing = dict(cost_calculator._pricing) if cost_calculator is not None else {}
         return {
-            "tenant_id": auth.tenant_id,
+            "tenant_id": tenant_id,
             "project": project.to_dict(),
             "organization": org.to_dict() if org else None,
             "storage": {

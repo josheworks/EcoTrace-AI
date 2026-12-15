@@ -1,0 +1,1512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ADOMO Cloud — AI Workload Observability & Optimization</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --surface: #121927;
+      --surface-2: #182235;
+      --border: #263249;
+      --text: #e6edf7;
+      --muted: #93a4bd;
+      --accent: #38bdf8;
+      --accent-2: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 10px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--font); line-height: 1.5; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    button, input, select { font-family: inherit; }
+    .hidden { display: none !important; }
+    .container { max-width: 1140px; margin: 0 auto; padding: 0 20px; }
+    .topbar {
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 16, 27, 0.94);
+      position: sticky; top: 0; z-index: 30;
+    }
+    .topbar-inner {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; min-height: 64px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: var(--text); cursor: pointer; }
+    .brand-mark {
+      width: 30px; height: 30px; border-radius: 8px;
+      background: linear-gradient(135deg, #38bdf8, #22c55e);
+      display: inline-flex; align-items: center; justify-content: center;
+      color: #071018; font-weight: 800; font-size: 15px;
+    }
+    .nav-links { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 9px 16px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text); font-size: 14px; font-weight: 600;
+      cursor: pointer; transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--accent); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #05111d; border-color: var(--accent); }
+    .btn-primary:hover:not(:disabled) { background: #67d0fc; }
+    .btn-success { background: var(--accent-2); color: #051a0d; border-color: var(--accent-2); }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
+    .btn-sm { padding: 6px 11px; font-size: 13px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 20px;
+    }
+    .grid { display: grid; gap: 16px; }
+    .grid-2 { grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); }
+    .grid-3 { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+    .grid-4 { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+      border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--muted);
+    }
+    .badge-connected { background: rgba(34, 197, 94, 0.14); color: #86efac; border-color: rgba(34, 197, 94, 0.45); }
+    .badge-waiting { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-color: rgba(245, 158, 11, 0.45); }
+    .badge-error { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
+    .badge-muted { background: rgba(147, 164, 189, 0.12); color: var(--muted); }
+    .hero { padding: 64px 0 42px; text-align: center; }
+    .hero h1 { font-size: clamp(30px, 5vw, 48px); line-height: 1.15; margin: 14px auto 16px; max-width: 820px; }
+    .hero p { color: var(--muted); font-size: 18px; max-width: 680px; margin: 0 auto 28px; }
+    .section { padding: 36px 0; border-top: 1px solid rgba(38, 50, 73, 0.55); }
+    .section-title { font-size: 24px; margin: 0 0 8px; }
+    .section-sub { color: var(--muted); margin: 0 0 22px; }
+    pre.code {
+      background: #080c14; border: 1px solid var(--border); border-radius: 8px;
+      padding: 14px; overflow-x: auto; font-family: var(--mono); font-size: 13px;
+      color: #dbeafe; margin: 8px 0; position: relative; white-space: pre-wrap; word-break: break-word;
+    }
+    .form-wrap { max-width: 440px; margin: 48px auto; }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+    .field input, .field select {
+      width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: #0b111c; color: var(--text); font-size: 14px;
+    }
+    .field input:focus, .field select:focus { outline: none; border-color: var(--accent); }
+    .alert { padding: 12px 14px; border-radius: 8px; font-size: 14px; margin-bottom: 16px; border: 1px solid var(--border); }
+    .alert-error { background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.45); color: #fecaca; }
+    .alert-success { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.45); color: #bbf7d0; }
+    .alert-info { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.4); color: #bae6fd; }
+    .app-shell { display: grid; grid-template-columns: 248px 1fr; min-height: calc(100vh - 65px); }
+    .sidebar { border-right: 1px solid var(--border); background: #0d1320; padding: 18px 14px; display: flex; flex-direction: column; gap: 14px; }
+    .side-group-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); padding: 6px 10px 2px; }
+    .side-link {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 9px 12px; border-radius: 8px; color: var(--muted); font-size: 14px;
+      font-weight: 500; cursor: pointer; border: 1px solid transparent; background: transparent;
+      width: 100%; text-align: left;
+    }
+    .side-link:hover { background: var(--surface); color: var(--text); }
+    .side-link.active { background: var(--surface-2); color: var(--accent); border-color: var(--border); }
+    .main-pane { padding: 26px; min-width: 0; }
+    .kpi-value { font-size: 26px; font-weight: 700; margin-top: 6px; }
+    .kpi-label { font-size: 13px; color: var(--muted); }
+    .stepper { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 20px; }
+    .step-pill {
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: var(--surface-2); color: var(--muted); border: 1px solid var(--border);
+    }
+    .step-pill.active { border-color: var(--accent); color: var(--accent); background: rgba(56, 189, 248, 0.12); }
+    .step-pill.done { border-color: rgba(34, 197, 94, 0.5); color: #86efac; background: rgba(34, 197, 94, 0.12); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+    .muted { color: var(--muted); }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .row-gap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .mt-12 { margin-top: 12px; }
+    .mt-18 { margin-top: 18px; }
+    .mb-12 { margin-bottom: 12px; }
+    @media (max-width: 860px) {
+      .app-shell { grid-template-columns: 1fr; }
+      .sidebar { border-right: none; border-bottom: 1px solid var(--border); }
+      .main-pane { padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand" id="nav-brand" role="button" tabindex="0">
+        <span class="brand-mark">A</span>
+        <span>ADOMO Cloud</span>
+      </div>
+      <nav class="nav-links" id="topbar-public-nav">
+        <a href="#workflow">How It Works</a>
+        <a href="#features">Features</a>
+        <a href="#pricing">Pricing</a>
+        <a href="/docs">Docs</a>
+        <button type="button" class="btn btn-sm" id="btn-nav-login">Log In</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-nav-signup">Get Started</button>
+      </nav>
+      <div class="nav-links hidden" id="topbar-app-nav">
+        <select id="org-switcher" class="btn btn-sm" aria-label="Switch organization"></select>
+        <span class="badge" id="user-role-badge">member</span>
+        <span class="muted" id="user-email-label"></span>
+        <button type="button" class="btn btn-sm" id="btn-logout">Log Out</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Public Landing Page -->
+  <main id="page-landing">
+    <section class="hero container">
+      <span class="badge">ADOMO Cloud · AI Workload Observability &amp; Cost Intelligence</span>
+      <h1>Observe AI Workloads. Detect Waste. Measure Real Savings.</h1>
+      <p>
+        Monitor LLM prompts, latency, token spend, and repeated requests across your applications.
+        Verify optimization impact with real before-and-after measurements.
+      </p>
+      <div class="row-gap" style="justify-content:center;">
+        <button type="button" class="btn btn-primary" id="btn-hero-start">Get Started</button>
+        <button type="button" class="btn" id="btn-hero-login">Log In</button>
+        <a href="/docs" class="btn">API Documentation</a>
+      </div>
+    </section>
+
+    <section id="workflow" class="section container">
+      <h2 class="section-title">How ADOMO Works</h2>
+      <p class="section-sub">A continuous optimization loop from SDK ingestion to measured impact.</p>
+      <div class="grid grid-3">
+        <div class="card"><strong>1. Observe</strong><p class="muted">Drop-in Python SDK captures prompts, token counts, model latency, and cost telemetry with fail-open safety.</p></div>
+        <div class="card"><strong>2. Detect</strong><p class="muted">Automatically surfaces duplicate prompts, oversized context payloads, slow models, and latency spikes.</p></div>
+        <div class="card"><strong>3. Analyze</strong><p class="muted">Break down spend and token consumption by model, provider, environment, and project window.</p></div>
+        <div class="card"><strong>4. Optimize</strong><p class="muted">Surface concrete recommendations for prompt caching, context trimming, and model routing.</p></div>
+        <div class="card"><strong>5. Measure Savings</strong><p class="muted">Compare baseline and optimized telemetry windows to verify real, non-fabricated savings.</p></div>
+      </div>
+    </section>
+
+    <section id="features" class="section container">
+      <h2 class="section-title">Built for Production AI Teams</h2>
+      <p class="section-sub">Multi-tenant project isolation, scoped API keys, and genuine SDK connection verification.</p>
+      <div class="grid grid-2">
+        <div class="card">
+          <h3>Quick Python SDK Integration</h3>
+          <p class="muted">Configure once via <code>ADOMO_*</code> or <code>ECOTRACE_*</code> environment variables.</p>
+          <pre class="code">pip install ecotrace-ai
+
+# .env
+ADOMO_API_KEY=your_project_api_key
+ADOMO_ENDPOINT=https://adomo.cloud
+
+from ecotrace import EcoTrace
+eco = EcoTrace.from_env()
+eco.verify_connection()</pre>
+        </div>
+        <div class="card">
+          <h3>Security &amp; Tenant Isolation</h3>
+          <p class="muted">Organization-scoped memberships, CSRF-protected browser sessions, one-time project API keys with SHA-256 hashing, and fail-open SDK batch export.</p>
+          <div class="row-gap mt-12">
+            <span class="badge">PostgreSQL + SQLite</span>
+            <span class="badge">Scoped Keys (ingest / dashboard)</span>
+            <span class="badge">Audit Trails</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="pricing" class="section container">
+      <h2 class="section-title">Plans &amp; Deployment Options</h2>
+      <p class="section-sub">Transparent options matching ADOMO Cloud and the open-source SDK.</p>
+      <div class="grid grid-2">
+        <div class="card">
+          <div class="row-between"><h3>ADOMO Cloud Beta (Starter)</h3><span class="badge badge-connected">Available</span></div>
+          <p class="muted">Self-service cloud organization, multi-project isolation, guided SDK onboarding, connection verification, detections, and optimization tracking during production beta.</p>
+          <button type="button" class="btn btn-primary mt-12" id="btn-pricing-start">Create Organization Account</button>
+        </div>
+        <div class="card">
+          <div class="row-between"><h3>Self-Hosted / Open Core</h3><span class="badge">Open Source</span></div>
+          <p class="muted">Run <code>pip install ecotrace-ai</code> locally with SQLite observability or deploy your own PostgreSQL-backed instance with admin provisioning controls.</p>
+          <a href="/docs" class="btn mt-12">Explore API &amp; Docs</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Signup Page -->
+  <section id="page-signup" class="container form-wrap hidden">
+    <div class="card">
+      <h2>Create your ADOMO Cloud account</h2>
+      <p class="muted">Creates your user account and organization workspace, then starts guided SDK setup.</p>
+      <div id="signup-alert" class="alert alert-error hidden"></div>
+      <form id="form-signup" novalidate>
+        <div class="field">
+          <label for="signup-name">Full Name (optional)</label>
+          <input id="signup-name" type="text" autocomplete="name" placeholder="Ada Lovelace" />
+        </div>
+        <div class="field">
+          <label for="signup-org">Organization Name</label>
+          <input id="signup-org" type="text" required placeholder="Acme AI" />
+        </div>
+        <div class="field">
+          <label for="signup-email">Work Email</label>
+          <input id="signup-email" type="email" required autocomplete="email" placeholder="you@company.com" />
+        </div>
+        <div class="field">
+          <label for="signup-password">Password (8+ chars, include a letter and number)</label>
+          <input id="signup-password" type="password" required autocomplete="new-password" />
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%;" id="btn-submit-signup">Get Started</button>
+      </form>
+      <p class="muted mt-12">Already have an account? <a href="/login" id="link-to-login">Log in</a></p>
+    </div>
+  </section>
+
+  <!-- Login Page -->
+  <section id="page-login" class="container form-wrap hidden">
+    <div class="card">
+      <h2>Log in to ADOMO Cloud</h2>
+      <p class="muted">Access your projects, analytics, and optimization telemetry.</p>
+      <div id="login-alert" class="alert alert-error hidden"></div>
+      <form id="form-login" novalidate>
+        <div class="field">
+          <label for="login-email">Email</label>
+          <input id="login-email" type="email" required autocomplete="email" placeholder="you@company.com" />
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input id="login-password" type="password" required autocomplete="current-password" />
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%;" id="btn-submit-login">Log In</button>
+      </form>
+      <p class="muted mt-12">New to ADOMO Cloud? <a href="/signup" id="link-to-signup">Create an account</a></p>
+    </div>
+  </section>
+
+  <!-- Customer Application Shell -->
+  <div id="page-app" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="side-group-title">Workspace</div>
+      <button type="button" class="side-link" data-app-nav="projects">Projects</button>
+      <button type="button" class="side-link" data-app-nav="onboarding" id="nav-onboarding-btn">Guided Onboarding</button>
+      <button type="button" class="side-link" data-app-nav="organization">Organization &amp; Team</button>
+
+      <div id="sidebar-project-section" class="hidden">
+        <div class="side-group-title" id="sidebar-project-title">Selected Project</div>
+        <button type="button" class="side-link" data-proj-nav="overview">Overview</button>
+        <button type="button" class="side-link" data-proj-nav="analytics">Analytics</button>
+        <button type="button" class="side-link" data-proj-nav="optimizations">Optimizations</button>
+        <button type="button" class="side-link" data-proj-nav="setup">SDK Setup</button>
+        <button type="button" class="side-link" data-proj-nav="verify">Verify Connection</button>
+        <button type="button" class="side-link" data-proj-nav="api-keys">API Keys &amp; Settings</button>
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <div id="app-global-alert" class="alert hidden"></div>
+
+      <!-- Projects Overview -->
+      <section id="app-view-projects" class="hidden">
+        <div class="row-between mb-12">
+          <div>
+            <h2 style="margin:0;">Projects</h2>
+            <p class="muted" style="margin:4px 0 0;">Manage AI applications inside your organization.</p>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-new-project">+ New Project</button>
+        </div>
+        <div id="projects-empty" class="card hidden">
+          <h3>No projects yet</h3>
+          <p class="muted">Create your first project to generate an API key and integrate the ADOMO / EcoTrace Python SDK.</p>
+          <button type="button" class="btn btn-primary" id="btn-empty-new-project">Create First Project</button>
+        </div>
+        <div id="projects-grid" class="grid grid-2 mt-12"></div>
+      </section>
+
+      <!-- Create Project View -->
+      <section id="app-view-new-project" class="hidden">
+        <div class="card" style="max-width:560px;">
+          <h2 style="margin-top:0;">Create a Project</h2>
+          <p class="muted">Projects isolate telemetry, quotas, and API keys for an AI service or environment.</p>
+          <form id="form-new-project">
+            <div class="field">
+              <label for="new-proj-name">Project Name</label>
+              <input id="new-proj-name" type="text" required placeholder="customer-support-agent" />
+            </div>
+            <div class="grid grid-2">
+              <div class="field">
+                <label for="new-proj-env">Environment</label>
+                <select id="new-proj-env">
+                  <option value="production">production</option>
+                  <option value="staging">staging</option>
+                  <option value="development">development</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="new-proj-lang">Language</label>
+                <select id="new-proj-lang">
+                  <option value="python">Python (ecotrace-ai SDK)</option>
+                </select>
+              </div>
+            </div>
+            <div class="row-gap mt-12">
+              <button type="submit" class="btn btn-primary" id="btn-create-project-submit">Create Project</button>
+              <button type="button" class="btn" id="btn-cancel-new-project">Cancel</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Guided First-Login Onboarding -->
+      <section id="app-view-onboarding" class="hidden">
+        <h2 style="margin-top:0;">Guided Setup</h2>
+        <div class="stepper" id="onboarding-stepper">
+          <span class="step-pill" data-step="welcome">1. Welcome</span>
+          <span class="step-pill" data-step="create_project">2. Project &amp; Env</span>
+          <span class="step-pill" data-step="generate_key">3. API Key</span>
+          <span class="step-pill" data-step="verify_connection">4. SDK &amp; Verify</span>
+          <span class="step-pill" data-step="open_dashboard">5. Dashboard</span>
+        </div>
+
+        <div id="onb-step-welcome" class="card hidden">
+          <h3>Welcome to ADOMO Cloud</h3>
+          <p class="muted">Let's connect your first AI workload in a few minutes: create a project, issue a scoped API key, run the Python SDK, and verify real event ingestion.</p>
+          <button type="button" class="btn btn-primary" id="btn-onb-start">Continue to Create Project</button>
+        </div>
+
+        <div id="onb-step-create_project" class="card hidden">
+          <h3>Create Your First Project</h3>
+          <p class="muted">Choose a project name, deployment environment, and SDK language.</p>
+          <form id="form-onb-project">
+            <div class="field">
+              <label for="onb-proj-name">Project Name</label>
+              <input id="onb-proj-name" type="text" required placeholder="support-copilot" />
+            </div>
+            <div class="grid grid-2">
+              <div class="field">
+                <label for="onb-proj-env">Environment</label>
+                <select id="onb-proj-env">
+                  <option value="production">production</option>
+                  <option value="staging">staging</option>
+                  <option value="development">development</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="onb-proj-lang">Language</label>
+                <select id="onb-proj-lang">
+                  <option value="python">Python</option>
+                </select>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary" id="btn-onb-create-project">Create Project &amp; Continue</button>
+          </form>
+        </div>
+
+        <div id="onb-step-generate_key" class="card hidden">
+          <h3>Generate a Project API Key</h3>
+          <p class="muted">API keys are hashed server-side and displayed only once at creation.</p>
+          <form id="form-onb-key">
+            <div class="field">
+              <label for="onb-key-name">Key Label</label>
+              <input id="onb-key-name" type="text" value="sdk-onboarding" required />
+            </div>
+            <button type="submit" class="btn btn-primary" id="btn-onb-issue-key">Generate Project API Key</button>
+          </form>
+        </div>
+
+        <div id="onb-step-verify" class="card hidden">
+          <h3>Integrate SDK &amp; Verify Connection</h3>
+          <div id="onb-once-key-box" class="alert alert-success hidden">
+            <strong>Save your API key now (shown once only):</strong>
+            <div class="row-between mt-12">
+              <code id="onb-once-key-value" style="word-break:break-all;"></code>
+              <button type="button" class="btn btn-sm" id="btn-copy-onb-key">Copy Key</button>
+            </div>
+          </div>
+          <p class="muted">Run these commands in your application environment, then verify live SDK connectivity.</p>
+          <div id="onb-sdk-snippets"></div>
+          <div class="card mt-18" style="background:#0d1320;">
+            <div class="row-between">
+              <div>
+                <strong>Connection Status:</strong>
+                <span id="onb-conn-badge" class="badge badge-waiting">Waiting for first event</span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-onb-check-conn">Check Connection Status</button>
+            </div>
+            <p class="muted mt-12" id="onb-conn-detail">Waiting for your SDK to call <code>verify_connection()</code> or send an event.</p>
+            <div class="row-gap mt-12">
+              <button type="button" class="btn btn-success hidden" id="btn-onb-finish">Open Project Dashboard</button>
+              <button type="button" class="btn btn-sm" id="btn-onb-skip-to-dash">Go to Project Overview</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Organization View -->
+      <section id="app-view-organization" class="hidden">
+        <div class="card">
+          <h2 style="margin-top:0;">Organization</h2>
+          <p class="muted" id="org-summary-line"></p>
+          <h3 class="mt-18">Members</h3>
+          <table>
+            <thead><tr><th>Email</th><th>Role</th><th>Active</th><th>Joined</th></tr></thead>
+            <tbody id="org-members-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Project Overview -->
+      <section id="app-view-overview" class="hidden">
+        <div class="row-between mb-12">
+          <div>
+            <h2 style="margin:0;" id="ov-project-title">Project Overview</h2>
+            <p class="muted" style="margin:4px 0 0;" id="ov-project-meta"></p>
+          </div>
+          <div class="row-gap">
+            <span id="ov-conn-badge" class="badge">Not connected</span>
+            <button type="button" class="btn btn-sm" id="btn-ov-refresh">Refresh</button>
+          </div>
+        </div>
+
+        <div id="ov-empty-state" class="card hidden mt-12">
+          <h3>Waiting for telemetry</h3>
+          <p class="muted">No events recorded for this project yet. Follow the SDK setup instructions and run <code>eco.verify_connection()</code>.</p>
+          <div class="row-gap mt-12">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-ov-go-setup">Open SDK Setup</button>
+            <button type="button" class="btn btn-sm" id="btn-ov-go-verify">Verify Connection</button>
+          </div>
+        </div>
+
+        <div class="grid grid-4 mt-12" id="ov-kpi-grid">
+          <div class="card"><div class="kpi-label">Requests</div><div class="kpi-value" id="kpi-requests">0</div></div>
+          <div class="card"><div class="kpi-label">Total Tokens</div><div class="kpi-value" id="kpi-tokens">0</div></div>
+          <div class="card"><div class="kpi-label">Estimated Cost (USD)</div><div class="kpi-value" id="kpi-cost">$0.0000</div></div>
+          <div class="card"><div class="kpi-label">Avg Latency</div><div class="kpi-value" id="kpi-latency">-</div></div>
+          <div class="card"><div class="kpi-label">Repeated Prompts</div><div class="kpi-value" id="kpi-dups">0</div></div>
+          <div class="card"><div class="kpi-label">Duplicate Rate</div><div class="kpi-value" id="kpi-dup-rate">0%</div></div>
+          <div class="card"><div class="kpi-label">Verified Savings (USD)</div><div class="kpi-value" id="kpi-savings">$0.0000</div></div>
+          <div class="card"><div class="kpi-label">Last Connected</div><div class="kpi-value" style="font-size:15px;" id="kpi-last-conn">Never</div></div>
+        </div>
+
+        <div class="card mt-18">
+          <h3 style="margin-top:0;">Recent Activity</h3>
+          <table>
+            <thead><tr><th>Timestamp</th><th>Provider / Model</th><th>Tokens</th><th>Latency</th><th>Status</th></tr></thead>
+            <tbody id="ov-events-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Project Analytics -->
+      <section id="app-view-analytics" class="hidden">
+        <div class="row-between mb-12">
+          <h2 style="margin:0;">Workload Analytics</h2>
+          <select id="analytics-range" class="btn btn-sm">
+            <option value="all">All Time</option>
+            <option value="1h">Last 1h</option>
+            <option value="24h">Last 24h</option>
+            <option value="7d">Last 7d</option>
+            <option value="30d">Last 30d</option>
+          </select>
+        </div>
+        <div class="grid grid-2">
+          <div class="card">
+            <h3 style="margin-top:0;">Model Usage Breakdown</h3>
+            <table>
+              <thead><tr><th>Model</th><th>Requests</th><th>Tokens</th><th>Est. Cost</th></tr></thead>
+              <tbody id="an-models-tbody"></tbody>
+            </table>
+          </div>
+          <div class="card">
+            <h3 style="margin-top:0;">Latency Distribution</h3>
+            <div id="an-latency-box" class="muted">Loading...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Project Optimizations -->
+      <section id="app-view-optimizations" class="hidden">
+        <h2 style="margin-top:0;">Optimization Opportunities &amp; Detections</h2>
+        <div class="card mb-12">
+          <h3 style="margin-top:0;">Recommendations</h3>
+          <p class="muted" id="opt-guidance"></p>
+          <div id="opt-recs-list" class="grid"></div>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">Detected Inefficiencies</h3>
+          <table>
+            <thead><tr><th>Type</th><th>Severity</th><th>Summary</th><th>Created</th></tr></thead>
+            <tbody id="opt-detections-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Project SDK Setup -->
+      <section id="app-view-setup" class="hidden">
+        <h2 style="margin-top:0;">Python SDK Setup</h2>
+        <p class="muted">Install the SDK, set environment variables with a project API key, and verify connectivity.</p>
+        <div id="setup-snippets-box" class="grid"></div>
+      </section>
+
+      <!-- Project Connection Verification -->
+      <section id="app-view-verify" class="hidden">
+        <div class="card">
+          <div class="row-between">
+            <div>
+              <h2 style="margin:0;">SDK Connection Verification</h2>
+              <p class="muted" style="margin:4px 0 0;">Status turns Connected only after an authenticated SDK handshake or real telemetry event.</p>
+            </div>
+            <button type="button" class="btn btn-primary" id="btn-verify-refresh">Check Status</button>
+          </div>
+          <div class="mt-18">
+            <span id="verify-status-badge" class="badge">Not connected</span>
+            <p class="muted mt-12" id="verify-status-details"></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- API Keys & Project Settings -->
+      <section id="app-view-api-keys" class="hidden">
+        <div class="card mb-12">
+          <div class="row-between">
+            <h2 style="margin:0;">Project API Keys</h2>
+          </div>
+          <div id="keys-once-box" class="alert alert-success hidden mt-12">
+            <strong>Copy this secret key now (shown once only):</strong>
+            <div class="row-between mt-12">
+              <code id="keys-once-value" style="word-break:break-all;"></code>
+              <button type="button" class="btn btn-sm" id="btn-copy-new-key">Copy</button>
+            </div>
+          </div>
+          <form id="form-create-key" class="row-gap mt-12">
+            <input id="key-name-input" type="text" placeholder="Key name (e.g. production-worker)" required style="padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0b111c;color:var(--text);" />
+            <select id="key-scope-select" class="btn btn-sm">
+              <option value="ingest,dashboard">ingest + dashboard</option>
+              <option value="ingest">ingest only</option>
+              <option value="dashboard">dashboard only</option>
+            </select>
+            <button type="submit" class="btn btn-primary btn-sm">Create API Key</button>
+          </form>
+          <table class="mt-12">
+            <thead><tr><th>Name</th><th>Prefix</th><th>Scopes</th><th>Created</th><th>Last Used</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="keys-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3 style="margin-top:0;">Project Settings &amp; Danger Zone</h3>
+          <form id="form-update-project" class="grid grid-3">
+            <div class="field"><label for="edit-proj-name">Name</label><input id="edit-proj-name" type="text" required /></div>
+            <div class="field"><label for="edit-proj-env">Environment</label>
+              <select id="edit-proj-env"><option value="production">production</option><option value="staging">staging</option><option value="development">development</option></select>
+            </div>
+            <div class="field"><label for="edit-proj-ret">Retention Days (optional)</label><input id="edit-proj-ret" type="number" min="1" placeholder="Default" /></div>
+            <div class="row-gap">
+              <button type="submit" class="btn btn-primary btn-sm">Save Project Settings</button>
+              <button type="button" class="btn btn-danger btn-sm" id="btn-delete-project">Delete Project</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const RUNTIME_CONFIG = /*__ECOTRACE_RUNTIME_CONFIG__*/{"mode": "saas", "require_dashboard_auth": true};
+
+    const state = {
+      user: null,
+      organization: null,
+      memberships: [],
+      projects: [],
+      selectedProjectId: null,
+      csrfToken: null,
+      oneTimeApiKey: null,
+      sdkSetup: null,
+      route: "/"
+    };
+
+    function $(id) { return document.getElementById(id); }
+
+    function clearEl(el) {
+      while (el && el.firstChild) el.removeChild(el.firstChild);
+    }
+
+    function showAlert(id, msg, kind) {
+      const box = $(id);
+      if (!box) return;
+      if (!msg) { box.classList.add("hidden"); box.textContent = ""; return; }
+      box.className = "alert " + (kind === "success" ? "alert-success" : kind === "info" ? "alert-info" : "alert-error");
+      box.textContent = msg;
+      box.classList.remove("hidden");
+    }
+
+    function setConnBadge(el, statusObj) {
+      if (!el) return;
+      const st = (statusObj && statusObj.status) || "not_connected";
+      el.classList.remove("badge-connected", "badge-waiting", "badge-error", "badge-muted");
+      if (st === "connected") {
+        el.classList.add("badge-connected");
+        el.textContent = "Connected";
+      } else if (st === "waiting_for_event") {
+        el.classList.add("badge-waiting");
+        el.textContent = "Waiting for first event";
+      } else if (st === "connection_error") {
+        el.classList.add("badge-error");
+        el.textContent = "Connection error";
+      } else {
+        el.classList.add("badge-muted");
+        el.textContent = "Not connected";
+      }
+    }
+
+    async function apiFetch(path, options) {
+      const opts = Object.assign({ credentials: "same-origin", headers: {} }, options || {});
+      const headers = Object.assign({}, opts.headers);
+      if (opts.body && typeof opts.body === "object" && !(opts.body instanceof FormData)) {
+        headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(opts.body);
+      }
+      const method = (opts.method || "GET").toUpperCase();
+      if (["POST", "PATCH", "PUT", "DELETE"].includes(method) && state.csrfToken) {
+        headers["X-CSRF-Token"] = state.csrfToken;
+      }
+      opts.headers = headers;
+      const res = await fetch(path, opts);
+      let data = null;
+      try { data = await res.json(); } catch (_err) { data = null; }
+      if (!res.ok) {
+        const msg = (data && (data.detail || (data.error && data.error.message) || data.message)) || ("Request failed (" + res.status + ")");
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
+    function navigate(path, replace) {
+      if (window.location.pathname !== path) {
+        if (replace) window.history.replaceState({}, "", path);
+        else window.history.pushState({}, "", path);
+      }
+      routeApp();
+    }
+
+    function showTopLevel(which) {
+      ["page-landing", "page-signup", "page-login", "page-app"].forEach(function (id) {
+        $(id).classList.toggle("hidden", id !== which);
+      });
+      const inApp = which === "page-app";
+      $("topbar-public-nav").classList.toggle("hidden", inApp);
+      $("topbar-app-nav").classList.toggle("hidden", !inApp);
+    }
+
+    function showAppView(viewId) {
+      [
+        "app-view-projects", "app-view-new-project", "app-view-onboarding",
+        "app-view-organization", "app-view-overview", "app-view-analytics",
+        "app-view-optimizations", "app-view-setup", "app-view-verify", "app-view-api-keys"
+      ].forEach(function (id) {
+        $(id).classList.toggle("hidden", id !== viewId);
+      });
+    }
+
+    function updateHeaderAndSidebar() {
+      if (state.user) {
+        $("user-email-label").textContent = state.user.email || "";
+        const activeMem = state.memberships.find(function (m) {
+          return state.organization && m.organization_id === state.organization.org_id;
+        });
+        $("user-role-badge").textContent = (activeMem && activeMem.role) || state.user.role || "member";
+      }
+      const sw = $("org-switcher");
+      clearEl(sw);
+      state.memberships.forEach(function (m) {
+        const opt = document.createElement("option");
+        opt.value = m.organization_id;
+        opt.textContent = m.organization_name + " (" + m.role + ")";
+        if (state.organization && state.organization.org_id === m.organization_id) opt.selected = true;
+        sw.appendChild(opt);
+      });
+      const projSec = $("sidebar-project-section");
+      const proj = state.projects.find(function (p) { return p.project_id === state.selectedProjectId; });
+      if (proj) {
+        projSec.classList.remove("hidden");
+        $("sidebar-project-title").textContent = proj.name;
+      } else {
+        projSec.classList.add("hidden");
+      }
+      const onbCompleted = !!(state.user && state.user.onboarding_completed);
+      $("nav-onboarding-btn").textContent = onbCompleted ? "Setup Guide" : "Guided Onboarding";
+    }
+
+    async function loadSessionAndWorkspace() {
+      try {
+        const me = await apiFetch("/api/v1/auth/me");
+        state.user = me.user;
+        state.organization = me.active_organization || me.organization || null;
+        state.memberships = me.memberships || [];
+        state.csrfToken = me.csrf_token || null;
+        if (!state.selectedProjectId && me.active_project_id) {
+          state.selectedProjectId = me.active_project_id;
+        }
+        const projRes = await apiFetch("/api/v1/projects");
+        state.projects = projRes.projects || [];
+        if (state.selectedProjectId && !state.projects.some(function (p) { return p.project_id === state.selectedProjectId; })) {
+          state.selectedProjectId = null;
+        }
+        updateHeaderAndSidebar();
+        return true;
+      } catch (_err) {
+        state.user = null;
+        state.csrfToken = null;
+        return false;
+      }
+    }
+
+    function renderSdkSnippets(container, setup) {
+      clearEl(container);
+      if (!setup) return;
+      const keyVal = state.oneTimeApiKey || "your_project_api_key";
+      const envText = String(setup.env_vars || "").replace("your_project_api_key", keyVal);
+      const blocks = [
+        ["1. Install Python SDK", setup.install_command],
+        ["2. Configure Environment", envText],
+        ["3. Initialize SDK", setup.init_code],
+        ["4. Verify Connection", setup.verify_code],
+        ["5. Track AI Requests", setup.ingest_code]
+      ];
+      blocks.forEach(function (pair) {
+        const wrap = document.createElement("div");
+        wrap.className = "mt-12";
+        const hdr = document.createElement("div");
+        hdr.className = "row-between";
+        const lbl = document.createElement("strong");
+        lbl.textContent = pair[0];
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-sm";
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", function () {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(pair[1]).catch(function () {});
+          }
+          copyBtn.textContent = "Copied";
+          setTimeout(function () { copyBtn.textContent = "Copy"; }, 1200);
+        });
+        hdr.appendChild(lbl);
+        hdr.appendChild(copyBtn);
+        const pre = document.createElement("pre");
+        pre.className = "code";
+        pre.textContent = pair[1];
+        wrap.appendChild(hdr);
+        wrap.appendChild(pre);
+        container.appendChild(wrap);
+      });
+    }
+
+    function renderProjectsGrid() {
+      const grid = $("projects-grid");
+      const empty = $("projects-empty");
+      clearEl(grid);
+      if (!state.projects.length) {
+        empty.classList.remove("hidden");
+        return;
+      }
+      empty.classList.add("hidden");
+      state.projects.forEach(function (p) {
+        const card = document.createElement("div");
+        card.className = "card";
+        const top = document.createElement("div");
+        top.className = "row-between";
+        const title = document.createElement("h3");
+        title.style.margin = "0";
+        title.textContent = p.name;
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        setConnBadge(badge, p.connection_status);
+        top.appendChild(title);
+        top.appendChild(badge);
+        const meta = document.createElement("p");
+        meta.className = "muted mt-12";
+        meta.textContent = "Environment: " + (p.environment || "production") + " | Language: " + (p.language || "python") + " | ID: " + p.project_id;
+        const actions = document.createElement("div");
+        actions.className = "row-gap mt-12";
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn btn-primary btn-sm";
+        openBtn.textContent = "Open Dashboard";
+        openBtn.addEventListener("click", function () {
+          state.selectedProjectId = p.project_id;
+          navigate("/app/projects/" + p.project_id + "/overview");
+        });
+        const setupBtn = document.createElement("button");
+        setupBtn.type = "button";
+        setupBtn.className = "btn btn-sm";
+        setupBtn.textContent = "SDK & Keys";
+        setupBtn.addEventListener("click", function () {
+          state.selectedProjectId = p.project_id;
+          navigate("/app/projects/" + p.project_id + "/setup");
+        });
+        actions.appendChild(openBtn);
+        actions.appendChild(setupBtn);
+        card.appendChild(top);
+        card.appendChild(meta);
+        card.appendChild(actions);
+        grid.appendChild(card);
+      });
+    }
+
+    async function loadAndRenderOnboarding() {
+      showAppView("app-view-onboarding");
+      const rawStep = (state.user && state.user.onboarding_step) || "welcome";
+      const normalized = rawStep === "sdk_setup" ? "verify_connection" : rawStep;
+      const stepOrder = ["welcome", "create_project", "generate_key", "verify_connection", "open_dashboard"];
+      const activeIdx = Math.max(0, stepOrder.indexOf(normalized));
+      document.querySelectorAll("#onboarding-stepper .step-pill").forEach(function (pill, idx) {
+        pill.classList.remove("active", "done");
+        if (idx < activeIdx) pill.classList.add("done");
+        else if (idx === activeIdx) pill.classList.add("active");
+      });
+      ["onb-step-welcome", "onb-step-create_project", "onb-step-generate_key", "onb-step-verify"].forEach(function (id) {
+        $(id).classList.add("hidden");
+      });
+      if (normalized === "welcome") {
+        $("onb-step-welcome").classList.remove("hidden");
+        return;
+      }
+      if (normalized === "create_project" || !state.projects.length) {
+        $("onb-step-create_project").classList.remove("hidden");
+        return;
+      }
+      const pid = state.selectedProjectId || state.projects[0].project_id;
+      state.selectedProjectId = pid;
+      updateHeaderAndSidebar();
+      if (normalized === "generate_key") {
+        $("onb-step-generate_key").classList.remove("hidden");
+        return;
+      }
+      $("onb-step-verify").classList.remove("hidden");
+      if (state.oneTimeApiKey) {
+        $("onb-once-key-box").classList.remove("hidden");
+        $("onb-once-key-value").textContent = state.oneTimeApiKey;
+      } else {
+        $("onb-once-key-box").classList.add("hidden");
+      }
+      try {
+        const setup = await apiFetch("/api/v1/projects/" + pid + "/sdk-setup");
+        renderSdkSnippets($("onb-sdk-snippets"), setup);
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+      await refreshOnboardingConnStatus(pid);
+    }
+
+    async function refreshOnboardingConnStatus(pid) {
+      try {
+        const st = await apiFetch("/api/v1/projects/" + pid + "/connection-status");
+        setConnBadge($("onb-conn-badge"), st);
+        if (st.connected) {
+          $("onb-conn-detail").textContent = "Verified at " + st.verified_at + " (" + (st.source || "sdk_verify") + ").";
+          $("btn-onb-finish").classList.remove("hidden");
+        } else if (st.status === "connection_error") {
+          $("onb-conn-detail").textContent = st.last_error || "Connection error reported.";
+        } else if (st.status === "waiting_for_event") {
+          $("onb-conn-detail").textContent = "API key active. Waiting for EcoTrace.verify_connection() or first tracked event.";
+        } else {
+          $("onb-conn-detail").textContent = "Create an API key first to begin SDK connection verification.";
+        }
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+    }
+
+    async function loadProjectOverview(pid) {
+      showAppView("app-view-overview");
+      try {
+        const [projRes, ovRes, evRes, savRes] = await Promise.all([
+          apiFetch("/api/v1/projects/" + pid),
+          apiFetch("/api/v1/overview?project_id=" + encodeURIComponent(pid)),
+          apiFetch("/api/v1/events?project_id=" + encodeURIComponent(pid) + "&limit=15"),
+          apiFetch("/api/v1/savings?project_id=" + encodeURIComponent(pid))
+        ]);
+        const proj = projRes.project || {};
+        const conn = projRes.connection_status || {};
+        $("ov-project-title").textContent = proj.name || "Project Overview";
+        $("ov-project-meta").textContent = "Environment: " + (proj.environment || "production") + " | Language: " + (proj.language || "python");
+        setConnBadge($("ov-conn-badge"), conn);
+        const obs = ovRes.observed || {};
+        const est = ovRes.estimated || {};
+        const dups = ovRes.duplicates || {};
+        const lat = ovRes.latency_distribution || {};
+        const totalReqs = obs.total_requests || 0;
+        $("ov-empty-state").classList.toggle("hidden", totalReqs > 0);
+        $("kpi-requests").textContent = String(totalReqs);
+        $("kpi-tokens").textContent = obs.total_tokens !== null && obs.total_tokens !== undefined ? String(obs.total_tokens) : "0";
+        const costVal = est.estimated_total_cost_usd !== null && est.estimated_total_cost_usd !== undefined ? est.estimated_total_cost_usd : obs.reported_cost_usd;
+        $("kpi-cost").textContent = costVal !== null && costVal !== undefined ? ("$" + Number(costVal).toFixed(4)) : "$0.0000";
+        $("kpi-latency").textContent = lat.avg_ms !== null && lat.avg_ms !== undefined ? (Number(lat.avg_ms).toFixed(1) + " ms") : "-";
+        $("kpi-dups").textContent = String(dups.duplicate_requests || 0);
+        $("kpi-dup-rate").textContent = (dups.duplicate_rate_pct !== null && dups.duplicate_rate_pct !== undefined ? Number(dups.duplicate_rate_pct).toFixed(1) : "0") + "%";
+        const verifiedSavings = savRes && savRes.verified && savRes.verified.total_cost_saved_usd;
+        $("kpi-savings").textContent = verifiedSavings ? ("$" + Number(verifiedSavings).toFixed(4)) : "$0.0000";
+        $("kpi-last-conn").textContent = conn.last_connected_at ? String(conn.last_connected_at).slice(0, 19).replace("T", " ") : "Never";
+
+        const tbody = $("ov-events-tbody");
+        clearEl(tbody);
+        const events = evRes.events || [];
+        if (!events.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 5;
+          td.className = "muted";
+          td.textContent = "No events recorded yet.";
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+        } else {
+          events.forEach(function (ev) {
+            const tr = document.createElement("tr");
+            [
+              String(ev.timestamp || "").slice(0, 19).replace("T", " "),
+              (ev.provider || "-") + " / " + (ev.model || "-"),
+              String(ev.total_tokens != null ? ev.total_tokens : "-"),
+              ev.latency_ms != null ? (Number(ev.latency_ms).toFixed(1) + " ms") : "-",
+              ev.request_status || "success"
+            ].forEach(function (val) {
+              const td = document.createElement("td");
+              td.textContent = val;
+              tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+          });
+        }
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+    }
+
+    async function loadProjectAnalytics(pid) {
+      showAppView("app-view-analytics");
+      try {
+        const range = $("analytics-range").value || "all";
+        const an = await apiFetch("/api/v1/analytics?project_id=" + encodeURIComponent(pid) + "&time_range=" + encodeURIComponent(range));
+        const tbody = $("an-models-tbody");
+        clearEl(tbody);
+        const models = an.model_usage || [];
+        if (!models.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 4; td.className = "muted";
+          td.textContent = "No model usage data in selected time range.";
+          tr.appendChild(td); tbody.appendChild(tr);
+        } else {
+          models.forEach(function (m) {
+            const tr = document.createElement("tr");
+            [
+              m.model || "-",
+              String(m.request_count || m.requests || 0),
+              String(m.total_tokens || 0),
+              m.estimated_cost_usd != null ? ("$" + Number(m.estimated_cost_usd).toFixed(4)) : "-"
+            ].forEach(function (v) {
+              const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+          });
+        }
+        const lat = an.latency_distribution || {};
+        $("an-latency-box").textContent = lat.count
+          ? ("Count: " + lat.count + " | Avg: " + Number(lat.avg_ms || 0).toFixed(1) + " ms | P95: " + Number(lat.p95_ms || 0).toFixed(1) + " ms | Max: " + Number(lat.max_ms || 0).toFixed(1) + " ms")
+          : "No latency samples available yet.";
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+    }
+
+    async function loadProjectOptimizations(pid) {
+      showAppView("app-view-optimizations");
+      try {
+        const [recRes, detRes] = await Promise.all([
+          apiFetch("/api/v1/recommendations?project_id=" + encodeURIComponent(pid)),
+          apiFetch("/api/v1/detections?project_id=" + encodeURIComponent(pid))
+        ]);
+        $("opt-guidance").textContent = recRes.guidance || "";
+        const recBox = $("opt-recs-list");
+        clearEl(recBox);
+        (recRes.recommendations || []).forEach(function (r) {
+          const c = document.createElement("div");
+          c.className = "card";
+          const t = document.createElement("strong"); t.textContent = r.title || r.category || "Optimization";
+          const d = document.createElement("p"); d.className = "muted"; d.textContent = r.description || r.summary || "";
+          c.appendChild(t); c.appendChild(d); recBox.appendChild(c);
+        });
+        const detBody = $("opt-detections-tbody");
+        clearEl(detBody);
+        const dets = detRes.detections || [];
+        if (!dets.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td"); td.colSpan = 4; td.className = "muted";
+          td.textContent = "No inefficiencies detected yet.";
+          tr.appendChild(td); detBody.appendChild(tr);
+        } else {
+          dets.forEach(function (item) {
+            const tr = document.createElement("tr");
+            [
+              item.detection_type || "-",
+              item.severity || "medium",
+              item.summary || item.title || "-",
+              String(item.created_at || "").slice(0, 19).replace("T", " ")
+            ].forEach(function (v) {
+              const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+            });
+            detBody.appendChild(tr);
+          });
+        }
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+    }
+
+    async function loadProjectSetup(pid) {
+      showAppView("app-view-setup");
+      try {
+        const setup = await apiFetch("/api/v1/projects/" + pid + "/sdk-setup");
+        renderSdkSnippets($("setup-snippets-box"), setup);
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+    }
+
+    async function loadProjectVerify(pid) {
+      showAppView("app-view-verify");
+      try {
+        const st = await apiFetch("/api/v1/projects/" + pid + "/connection-status");
+        setConnBadge($("verify-status-badge"), st);
+        $("verify-status-details").textContent = st.connected
+          ? ("Verified at " + st.verified_at + " via " + (st.source || "sdk_verify") + ". Last seen: " + st.last_connected_at)
+          : st.status === "connection_error"
+          ? ("Error: " + (st.last_error || "Connection check failed"))
+          : st.status === "waiting_for_event"
+          ? "Active API key configured. Run eco.verify_connection() or send your first event from the Python SDK."
+          : "No active API keys exist yet for this project. Create a key in API Keys & Settings.";
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+    }
+
+    async function loadProjectKeysAndSettings(pid) {
+      showAppView("app-view-api-keys");
+      try {
+        const [projRes, keysRes] = await Promise.all([
+          apiFetch("/api/v1/projects/" + pid),
+          apiFetch("/api/v1/projects/" + pid + "/keys")
+        ]);
+        const proj = projRes.project || {};
+        $("edit-proj-name").value = proj.name || "";
+        $("edit-proj-env").value = proj.environment || "production";
+        $("edit-proj-ret").value = proj.retention_days != null ? String(proj.retention_days) : "";
+        const tbody = $("keys-tbody");
+        clearEl(tbody);
+        (keysRes.keys || []).forEach(function (k) {
+          const tr = document.createElement("tr");
+          [
+            k.name || "-",
+            (k.key_prefix || "") + "...",
+            (k.scopes || []).join(", "),
+            String(k.created_at || "").slice(0, 10),
+            k.last_used_at ? String(k.last_used_at).slice(0, 19).replace("T", " ") : "Never",
+            k.is_active ? "Active" : "Revoked"
+          ].forEach(function (v) {
+            const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+          });
+          const actTd = document.createElement("td");
+          if (k.is_active) {
+            const rotBtn = document.createElement("button");
+            rotBtn.type = "button"; rotBtn.className = "btn btn-sm"; rotBtn.textContent = "Rotate";
+            rotBtn.addEventListener("click", async function () {
+              try {
+                const res = await apiFetch("/api/v1/projects/" + pid + "/keys/" + k.key_id + "/rotate", { method: "POST", body: { revoke_old: true } });
+                state.oneTimeApiKey = res.api_key;
+                $("keys-once-value").textContent = res.api_key;
+                $("keys-once-box").classList.remove("hidden");
+                await loadProjectKeysAndSettings(pid);
+              } catch (err) { showAlert("app-global-alert", err.message, "error"); }
+            });
+            const revBtn = document.createElement("button");
+            revBtn.type = "button"; revBtn.className = "btn btn-danger btn-sm"; revBtn.textContent = "Revoke";
+            revBtn.style.marginLeft = "6px";
+            revBtn.addEventListener("click", async function () {
+              try {
+                await apiFetch("/api/v1/projects/" + pid + "/keys/" + k.key_id, { method: "DELETE" });
+                await loadProjectKeysAndSettings(pid);
+              } catch (err) { showAlert("app-global-alert", err.message, "error"); }
+            });
+            actTd.appendChild(rotBtn);
+            actTd.appendChild(revBtn);
+          } else {
+            actTd.textContent = "-";
+          }
+          tr.appendChild(actTd);
+          tbody.appendChild(tr);
+        });
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+    }
+
+    async function loadOrganizationView() {
+      showAppView("app-view-organization");
+      try {
+        const res = await apiFetch("/api/v1/organizations/members");
+        $("org-summary-line").textContent = (state.organization ? state.organization.name : "") + " (" + (state.organization ? state.organization.org_id : "") + ")";
+        const tbody = $("org-members-tbody");
+        clearEl(tbody);
+        (res.members || []).forEach(function (m) {
+          const tr = document.createElement("tr");
+          [
+            m.email || "-",
+            m.role || "member",
+            m.is_active ? "Yes" : "Inactive",
+            String(m.joined_at || "").slice(0, 10)
+          ].forEach(function (v) {
+            const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+      } catch (err) {
+        showAlert("app-global-alert", err.message, "error");
+      }
+    }
+
+    async function routeApp() {
+      const path = window.location.pathname || "/";
+      state.route = path;
+      showAlert("app-global-alert", "");
+
+      if (path === "/" || path === "") {
+        const authed = await loadSessionAndWorkspace();
+        if (authed && state.user) {
+          const target = !state.user.onboarding_completed ? "/app/onboarding" : "/app/projects";
+          navigate(target, true);
+          return;
+        }
+        showTopLevel("page-landing");
+        return;
+      }
+      if (path === "/signup") {
+        showTopLevel("page-signup");
+        return;
+      }
+      if (path === "/login") {
+        showTopLevel("page-login");
+        return;
+      }
+
+      const authed = await loadSessionAndWorkspace();
+      if (!authed) {
+        navigate("/login", true);
+        return;
+      }
+      showTopLevel("page-app");
+
+      if (path === "/app" || path === "/app/") {
+        if (!state.user.onboarding_completed) {
+          navigate("/app/onboarding", true);
+        } else {
+          navigate("/app/projects", true);
+        }
+        return;
+      }
+      if (path === "/app/onboarding") {
+        await loadAndRenderOnboarding();
+        return;
+      }
+      if (path === "/app/projects") {
+        showAppView("app-view-projects");
+        renderProjectsGrid();
+        return;
+      }
+      if (path === "/app/projects/new") {
+        showAppView("app-view-new-project");
+        return;
+      }
+      if (path === "/app/organization") {
+        await loadOrganizationView();
+        return;
+      }
+      const m = path.match(/^\/app\/projects\/([^/]+)\/(.+)$/);
+      if (m) {
+        const pid = decodeURIComponent(m[1]);
+        const sub = m[2];
+        state.selectedProjectId = pid;
+        updateHeaderAndSidebar();
+        if (sub === "overview") return await loadProjectOverview(pid);
+        if (sub === "analytics") return await loadProjectAnalytics(pid);
+        if (sub === "optimizations") return await loadProjectOptimizations(pid);
+        if (sub === "setup") return await loadProjectSetup(pid);
+        if (sub === "verify") return await loadProjectVerify(pid);
+        if (sub === "settings/api-keys") return await loadProjectKeysAndSettings(pid);
+      }
+      showAppView("app-view-projects");
+      renderProjectsGrid();
+    }
+
+    function bindEvents() {
+      $("nav-brand").addEventListener("click", function () {
+        navigate(state.user ? "/app/projects" : "/");
+      });
+      $("btn-nav-login").addEventListener("click", function () { navigate("/login"); });
+      $("btn-hero-login").addEventListener("click", function () { navigate("/login"); });
+      $("btn-nav-signup").addEventListener("click", function () { navigate("/signup"); });
+      $("btn-hero-start").addEventListener("click", function () { navigate("/signup"); });
+      $("btn-pricing-start").addEventListener("click", function () { navigate("/signup"); });
+      $("link-to-login").addEventListener("click", function (e) { e.preventDefault(); navigate("/login"); });
+      $("link-to-signup").addEventListener("click", function (e) { e.preventDefault(); navigate("/signup"); });
+
+      $("btn-logout").addEventListener("click", async function () {
+        try { await apiFetch("/api/v1/auth/logout", { method: "POST" }); } catch (_err) {}
+        state.user = null; state.csrfToken = null; state.projects = []; state.selectedProjectId = null; state.oneTimeApiKey = null;
+        navigate("/login");
+      });
+
+      $("org-switcher").addEventListener("change", async function () {
+        try {
+          await apiFetch("/api/v1/organizations/switch", { method: "POST", body: { organization_id: $("org-switcher").value } });
+          state.selectedProjectId = null;
+          await loadSessionAndWorkspace();
+          navigate("/app/projects");
+        } catch (err) {
+          showAlert("app-global-alert", err.message, "error");
+        }
+      });
+
+      document.querySelectorAll("[data-app-nav]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          navigate("/app/" + btn.getAttribute("data-app-nav"));
+        });
+      });
+      document.querySelectorAll("[data-proj-nav]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          if (!state.selectedProjectId) return;
+          const seg = btn.getAttribute("data-proj-nav");
+          navigate("/app/projects/" + state.selectedProjectId + "/" + (seg === "api-keys" ? "settings/api-keys" : seg));
+        });
+      });
+
+      $("form-signup").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        showAlert("signup-alert", "");
+        const btn = $("btn-submit-signup");
+        btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/auth/signup", {
+            method: "POST",
+            body: {
+              name: $("signup-name").value.trim(),
+              organization_name: $("signup-org").value.trim(),
+              email: $("signup-email").value.trim(),
+              password: $("signup-password").value
+            }
+          });
+          state.csrfToken = res.csrf_token;
+          state.user = res.user;
+          navigate("/app/onboarding");
+        } catch (err) {
+          showAlert("signup-alert", err.message, "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("form-login").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        showAlert("login-alert", "");
+        const btn = $("btn-submit-login");
+        btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/auth/login", {
+            method: "POST",
+            body: {
+              email: $("login-email").value.trim(),
+              password: $("login-password").value
+            }
+          });
+          state.csrfToken = res.csrf_token;
+          state.user = res.user;
+          navigate(res.user && !res.user.onboarding_completed ? "/app/onboarding" : "/app/projects");
+        } catch (err) {
+          showAlert("login-alert", err.message, "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("btn-new-project").addEventListener("click", function () { navigate("/app/projects/new"); });
+      $("btn-empty-new-project").addEventListener("click", function () { navigate("/app/projects/new"); });
+      $("btn-cancel-new-project").addEventListener("click", function () { navigate("/app/projects"); });
+
+      $("form-new-project").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        const btn = $("btn-create-project-submit");
+        btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/projects", {
+            method: "POST",
+            body: {
+              name: $("new-proj-name").value.trim(),
+              environment: $("new-proj-env").value,
+              language: $("new-proj-lang").value
+            }
+          });
+          const pid = res.project.project_id;
+          state.selectedProjectId = pid;
+          navigate("/app/projects/" + pid + "/settings/api-keys");
+        } catch (err) {
+          showAlert("app-global-alert", err.message, "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("btn-onb-start").addEventListener("click", async function () {
+        try {
+          const res = await apiFetch("/api/v1/auth/onboarding", { method: "PATCH", body: { onboarding_step: "create_project" } });
+          state.user = res.user;
+          await loadAndRenderOnboarding();
+        } catch (err) { showAlert("app-global-alert", err.message, "error"); }
+      });
+
+      $("form-onb-project").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        const btn = $("btn-onb-create-project"); btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/projects", {
+            method: "POST",
+            body: {
+              name: $("onb-proj-name").value.trim(),
+              environment: $("onb-proj-env").value,
+              language: $("onb-proj-lang").value
+            }
+          });
+          state.selectedProjectId = res.project.project_id;
+          await loadSessionAndWorkspace();
+          await loadAndRenderOnboarding();
+        } catch (err) {
+          showAlert("app-global-alert", err.message, "error");
+        } finally { btn.disabled = false; }
+      });
+
+      $("form-onb-key").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        const pid = state.selectedProjectId || (state.projects[0] && state.projects[0].project_id);
+        if (!pid) return;
+        const btn = $("btn-onb-issue-key"); btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/v1/projects/" + pid + "/keys", {
+            method: "POST",
+            body: { name: $("onb-key-name").value.trim() || "sdk-onboarding", scopes: ["ingest", "dashboard"] }
+          });
+          state.oneTimeApiKey = res.api_key;
+          await loadSessionAndWorkspace();
+          await loadAndRenderOnboarding();
+        } catch (err) {
+          showAlert("app-global-alert", err.message, "error");
+        } finally { btn.disabled = false; }
+      });
+
+      $("btn-copy-onb-key").addEventListener("click", function () {
+        if (state.oneTimeApiKey && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(state.oneTimeApiKey).catch(function () {});
+        }
+      });
+      $("btn-copy-new-key").addEventListener("click", function () {
+        if (state.oneTimeApiKey && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(state.oneTimeApiKey).catch(function () {});
+        }
+      });
+
+      $("btn-onb-check-conn").addEventListener("click", async function () {
+        if (state.selectedProjectId) await refreshOnboardingConnStatus(state.selectedProjectId);
+      });
+
+      async function completeOnboardingToOverview() {
+        try {
+          await apiFetch("/api/v1/auth/onboarding", {
+            method: "PATCH",
+            body: { onboarding_step: "completed", onboarding_completed: true }
+          });
+          await loadSessionAndWorkspace();
+          if (state.selectedProjectId) navigate("/app/projects/" + state.selectedProjectId + "/overview");
+          else navigate("/app/projects");
+        } catch (err) { showAlert("app-global-alert", err.message, "error"); }
+      }
+      $("btn-onb-finish").addEventListener("click", completeOnboardingToOverview);
+      $("btn-onb-skip-to-dash").addEventListener("click", completeOnboardingToOverview);
+
+      $("btn-ov-refresh").addEventListener("click", function () {
+        if (state.selectedProjectId) loadProjectOverview(state.selectedProjectId);
+      });
+      $("btn-ov-go-setup").addEventListener("click", function () {
+        if (state.selectedProjectId) navigate("/app/projects/" + state.selectedProjectId + "/setup");
+      });
+      $("btn-ov-go-verify").addEventListener("click", function () {
+        if (state.selectedProjectId) navigate("/app/projects/" + state.selectedProjectId + "/verify");
+      });
+      $("analytics-range").addEventListener("change", function () {
+        if (state.selectedProjectId) loadProjectAnalytics(state.selectedProjectId);
+      });
+      $("btn-verify-refresh").addEventListener("click", function () {
+        if (state.selectedProjectId) loadProjectVerify(state.selectedProjectId);
+      });
+
+      $("form-create-key").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        if (!state.selectedProjectId) return;
+        const scopes = $("key-scope-select").value.split(",");
+        try {
+          const res = await apiFetch("/api/v1/projects/" + state.selectedProjectId + "/keys", {
+            method: "POST",
+            body: { name: $("key-name-input").value.trim(), scopes: scopes }
+          });
+          state.oneTimeApiKey = res.api_key;
+          $("keys-once-value").textContent = res.api_key;
+          $("keys-once-box").classList.remove("hidden");
+          $("key-name-input").value = "";
+          await loadProjectKeysAndSettings(state.selectedProjectId);
+        } catch (err) { showAlert("app-global-alert", err.message, "error"); }
+      });
+
+      $("form-update-project").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        if (!state.selectedProjectId) return;
+        const body = {
+          name: $("edit-proj-name").value.trim(),
+          environment: $("edit-proj-env").value
+        };
+        const retVal = $("edit-proj-ret").value.trim();
+        if (retVal) body.retention_days = Number(retVal);
+        try {
+          await apiFetch("/api/v1/projects/" + state.selectedProjectId, { method: "PATCH", body: body });
+          showAlert("app-global-alert", "Project settings updated.", "success");
+          await loadSessionAndWorkspace();
+        } catch (err) { showAlert("app-global-alert", err.message, "error"); }
+      });
+
+      $("btn-delete-project").addEventListener("click", async function () {
+        if (!state.selectedProjectId) return;
+        try {
+          await apiFetch("/api/v1/projects/" + state.selectedProjectId, { method: "DELETE" });
+          state.selectedProjectId = null;
+          await loadSessionAndWorkspace();
+          navigate("/app/projects");
+        } catch (err) { showAlert("app-global-alert", err.message, "error"); }
+      });
+
+      window.addEventListener("popstate", routeApp);
+    }
+
+    document.addEventListener("DOMContentLoaded", function () {
+      bindEvents();
+      routeApp();
+    });
+  </script>
+</body>
+</html>
