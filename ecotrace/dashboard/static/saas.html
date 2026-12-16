@@ -947,8 +947,8 @@ eco.verify_connection()</pre>
         $("kpi-latency").textContent = lat.avg_ms !== null && lat.avg_ms !== undefined ? (Number(lat.avg_ms).toFixed(1) + " ms") : "-";
         $("kpi-dups").textContent = String(dups.duplicate_requests || 0);
         $("kpi-dup-rate").textContent = (dups.duplicate_rate_pct !== null && dups.duplicate_rate_pct !== undefined ? Number(dups.duplicate_rate_pct).toFixed(1) : "0") + "%";
-        const verifiedSavings = savRes && savRes.verified && savRes.verified.total_cost_saved_usd;
-        $("kpi-savings").textContent = verifiedSavings ? ("$" + Number(verifiedSavings).toFixed(4)) : "$0.0000";
+        const verifiedSavings = savRes && savRes.verified && savRes.verified.actual_cost_saved_usd;
+        $("kpi-savings").textContent = verifiedSavings != null ? ("$" + Number(verifiedSavings).toFixed(4)) : "$0.0000";
         $("kpi-last-conn").textContent = conn.last_connected_at ? String(conn.last_connected_at).slice(0, 19).replace("T", " ") : "Never";
 
         const tbody = $("ov-events-tbody");
@@ -1013,8 +1013,10 @@ eco.verify_connection()</pre>
           });
         }
         const lat = an.latency_distribution || {};
-        $("an-latency-box").textContent = lat.count
-          ? ("Count: " + lat.count + " | Avg: " + Number(lat.avg_ms || 0).toFixed(1) + " ms | P95: " + Number(lat.p95_ms || 0).toFixed(1) + " ms | Max: " + Number(lat.max_ms || 0).toFixed(1) + " ms")
+        const latCount = lat.sample_count != null ? lat.sample_count : 0;
+        const p95Text = lat.p95_ms != null ? (Number(lat.p95_ms).toFixed(1) + " ms") : "-";
+        $("an-latency-box").textContent = latCount
+          ? ("Count: " + latCount + " | Avg: " + Number(lat.avg_ms || 0).toFixed(1) + " ms | P95: " + p95Text + " | Max: " + Number(lat.max_ms || 0).toFixed(1) + " ms")
           : "No latency samples available yet.";
       } catch (err) {
         showAlert("app-global-alert", err.message, "error");
@@ -1106,6 +1108,8 @@ eco.verify_connection()</pre>
         const tbody = $("keys-tbody");
         clearEl(tbody);
         (keysRes.keys || []).forEach(function (k) {
+          const isActive = k.active !== undefined ? Boolean(k.active) : Boolean(k.is_active);
+          const statusLabel = isActive ? "Active" : (k.expired ? "Expired" : "Revoked");
           const tr = document.createElement("tr");
           [
             k.name || "-",
@@ -1113,12 +1117,12 @@ eco.verify_connection()</pre>
             (k.scopes || []).join(", "),
             String(k.created_at || "").slice(0, 10),
             k.last_used_at ? String(k.last_used_at).slice(0, 19).replace("T", " ") : "Never",
-            k.is_active ? "Active" : "Revoked"
+            statusLabel
           ].forEach(function (v) {
             const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
           });
           const actTd = document.createElement("td");
-          if (k.is_active) {
+          if (isActive) {
             const rotBtn = document.createElement("button");
             rotBtn.type = "button"; rotBtn.className = "btn btn-sm"; rotBtn.textContent = "Rotate";
             rotBtn.addEventListener("click", async function () {

@@ -33,7 +33,15 @@ from ecotrace.platform.analytics import CloudAnalyticsEngine
 from ecotrace.platform.deployment import RetentionScheduler
 from ecotrace.platform.event_store import CloudTelemetryRepository
 from ecotrace.platform.pipeline import CloudDetectionEngine, DetectionConfig, EventProcessingPipeline
-from ecotrace.platform.security import DatabaseRateLimiter, RateLimiter, build_dashboard_csp, install_security_handlers
+from ecotrace.platform.security import (
+    DatabaseRateLimiter,
+    RateLimiter,
+    build_dashboard_csp,
+    extract_api_key_header,
+    extract_bearer_token,
+    find_duplicate_auth_header,
+    install_security_handlers,
+)
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.database import DatabaseAdapter
 from ecotrace.storage.postgres import PostgresStorage
@@ -90,6 +98,8 @@ def create_app(
                 backend="postgres",
                 dsn=cfg.database_url,
                 connect_fn=pg_connect_fn,
+                pool_size=cfg.db_pool_size,
+                max_overflow=cfg.db_max_overflow,
             )
         else:
             shared_db = DatabaseAdapter(backend="sqlite", db_path=effective_db_path)
@@ -207,12 +217,118 @@ def create_app(
         app.state.retention_scheduler = retention_scheduler
         app.state.deployment_config = cfg
 
+        _DASHBOARD_COOKIE_ONLY_ENDPOINTS = frozenset(
+            {
+                ("/api/v1/projects/me", "GET"),
+                ("/api/v1/projects/me", "PATCH"),
+                ("/api/v1/organizations/projects", "POST"),
+                ("/api/v1/organizations/users", "GET"),
+                ("/api/v1/organizations/users", "POST"),
+                ("/api/v1/ingest/events", "POST"),
+                ("/api/v1/ingest/batch", "POST"),
+                ("/api/v1/telemetry/traces", "POST"),
+            }
+        )
+        _FALLBACK_SESSION_ENDPOINTS = frozenset(
+            {
+                ("/api/v1/auth/session", "GET"),
+                ("/api/v1/auth/session", "DELETE"),
+                ("/api/v1/auth/logout", "POST"),
+            }
+        )
+
+        def _verify_rate_limit_identity(request: Request) -> Optional[str]:
+            if find_duplicate_auth_header(request.headers) is not None:
+                return None
+
+            path = request.url.path
+            method = request.method.upper()
+            adm_tok = (request.headers.get("x-admin-token") or "").strip()
+            bearer_tok = extract_bearer_token(request.headers.get("authorization"))
+
+            # Admin-registration endpoints prioritize X-Admin-Token / admin Bearer over API keys.
+            if path == "/api/v1/organizations" and method == "POST":
+                cand_adm = adm_tok or bearer_tok
+                if cand_adm and effective_admin and hmac.compare_digest(cand_adm, effective_admin):
+                    return "admin:token"
+                return None
+            if path == "/api/v1/projects" and method == "POST":
+                if adm_tok:
+                    if effective_admin and hmac.compare_digest(adm_tok, effective_admin):
+                        return "admin:token"
+                    return None
+                if bearer_tok and effective_admin and hmac.compare_digest(bearer_tok, effective_admin):
+                    return "admin:token"
+
+            # Note: POST /api/v1/auth/session with a JSON body {"api_key": ...} intentionally
+            # falls back to ip:<client_ip> because rate limiting runs before body buffering.
+            raw_tok = extract_api_key_header(request.headers) or bearer_tok
+            if raw_tok:
+                if effective_admin and hmac.compare_digest(raw_tok, effective_admin):
+                    return "admin:token"
+                rec = platform_store.verify_api_key(raw_tok, update_last_used=False)
+                if rec is not None:
+                    return f"key:{rec.key_id}"
+                return None
+
+            if adm_tok:
+                if effective_admin and hmac.compare_digest(adm_tok, effective_admin):
+                    return "admin:token"
+                return None
+
+            user_cookie = request.cookies.get("adomo_user_session")
+            dash_cookie = request.cookies.get("adomo_session")
+            endpoint = (path, method)
+
+            if endpoint in _DASHBOARD_COOKIE_ONLY_ENDPOINTS:
+                if dash_cookie:
+                    d_verified = platform_store.verify_dashboard_session(
+                        dash_cookie, cleanup_invalid=False
+                    )
+                    if d_verified is not None:
+                        return f"sess:{d_verified[0].session_id}"
+                return None
+
+            if endpoint in _FALLBACK_SESSION_ENDPOINTS:
+                if user_cookie:
+                    u_verified = platform_store.verify_user_session(
+                        user_cookie, cleanup_invalid=False
+                    )
+                    if u_verified is not None:
+                        return f"usess:{u_verified[0].session_id}"
+                if dash_cookie:
+                    d_verified = platform_store.verify_dashboard_session(
+                        dash_cookie, cleanup_invalid=False
+                    )
+                    if d_verified is not None:
+                        return f"sess:{d_verified[0].session_id}"
+                return None
+
+            if user_cookie:
+                u_verified = platform_store.verify_user_session(
+                    user_cookie, cleanup_invalid=False
+                )
+                if u_verified is not None:
+                    return f"usess:{u_verified[0].session_id}"
+                return None
+
+            if dash_cookie:
+                d_verified = platform_store.verify_dashboard_session(
+                    dash_cookie, cleanup_invalid=False
+                )
+                if d_verified is not None:
+                    return f"sess:{d_verified[0].session_id}"
+                return None
+
+            return None
+
         install_security_handlers(
             app,
             max_request_bytes=cfg.max_request_bytes,
             rate_limiter=effective_rate_limiter,
             auth_rate_limiter=effective_auth_rate_limiter,
             trusted_proxies=cfg.trusted_proxies,
+            credential_verifier=_verify_rate_limit_identity,
         )
 
         app.add_middleware(
@@ -523,6 +639,7 @@ def create_app(
             cost_calculator=service.cost_calculator,
             admin_token=effective_admin,
             allow_open_registration=effective_open_reg,
+            deployment_mode=cfg.mode,
             usage_ledger=usage_ledger,
             pipeline=pipeline,
             analytics_engine=analytics_engine,

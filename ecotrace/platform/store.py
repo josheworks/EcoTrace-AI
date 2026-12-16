@@ -202,8 +202,11 @@ class PlatformStore:
         clean_name = name.strip()
         if not clean_name:
             raise StorageError("Organization name must be non-empty")
-        base_slug = (slug or clean_name.lower().replace(" ", "-")).strip()
-        unique_slug = f"{base_slug}-{uuid.uuid4().hex[:6]}" if slug is None else base_slug
+        if slug is not None and not isinstance(slug, str):
+            raise ValidationError("Organization slug must be a string")
+        explicit_slug = slug.strip() if isinstance(slug, str) else ""
+        base_slug = explicit_slug or clean_name.lower().replace(" ", "-")
+        unique_slug = f"{base_slug}-{uuid.uuid4().hex[:6]}" if not explicit_slug else base_slug
         org = Organization(
             name=clean_name,
             org_id=org_id or f"org_{uuid.uuid4().hex[:16]}",
@@ -211,24 +214,43 @@ class PlatformStore:
             metadata=redact_secrets(metadata or {}),
         )
         try:
-            self._exec(
-                """
-                INSERT INTO organizations (org_id, name, slug, created_at, metadata)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    org.org_id,
-                    org.name,
-                    org.slug,
-                    org.created_at.isoformat(),
-                    json.dumps(org.metadata, default=str),
-                ),
-                conn=conn,
-            )
-            return org
-        except StorageError:
+            with self._tx(conn) as tx_conn:
+                existing = self._fetchone(
+                    "SELECT org_id FROM organizations WHERE slug = ?",
+                    (org.slug,),
+                    conn=tx_conn,
+                )
+                if existing is not None:
+                    raise TenantConflictError(
+                        f"Organization slug {org.slug!r} already exists"
+                    )
+                self._exec(
+                    """
+                    INSERT INTO organizations (org_id, name, slug, created_at, metadata)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        org.org_id,
+                        org.name,
+                        org.slug,
+                        org.created_at.isoformat(),
+                        json.dumps(org.metadata, default=str),
+                    ),
+                    conn=tx_conn,
+                )
+                return org
+        except (StorageError, TenantConflictError, ValidationError):
             raise
         except Exception as exc:
+            msg = str(exc).lower()
+            sqlstate = getattr(exc, "sqlstate", None)
+            is_unique = sqlstate == "23505" or any(
+                tok in msg for tok in ("unique", "duplicate key")
+            )
+            if is_unique and "org_id" not in msg and "organizations_pkey" not in msg:
+                raise TenantConflictError(
+                    f"Organization slug {org.slug!r} already exists"
+                ) from exc
             raise StorageError(
                 f"Failed to create organization: {sanitize_error_message(exc)}"
             ) from exc
@@ -690,7 +712,11 @@ class PlatformStore:
         return raw_token, sess
 
     def verify_user_session(
-        self, raw_session_token: str, *, conn: Any = None
+        self,
+        raw_session_token: str,
+        *,
+        conn: Any = None,
+        cleanup_invalid: bool = True,
     ) -> Optional[Tuple[UserSession, User, OrganizationMembership]]:
         """Verify an HttpOnly customer user session and ensure user and org membership are active."""
         if not raw_session_token or not raw_session_token.startswith("adomo_usess_"):
@@ -718,11 +744,13 @@ class PlatformStore:
             return None
         user = self.get_user_by_id(sess.user_id, conn=conn)
         if user is None or not user.is_active:
-            self.revoke_user_session(raw_session_token, conn=conn)
+            if cleanup_invalid:
+                self.revoke_user_session(raw_session_token, conn=conn)
             return None
         membership = self.get_membership(user.user_id, sess.active_org_id, conn=conn)
         if membership is None:
-            self.revoke_user_session(raw_session_token, conn=conn)
+            if cleanup_invalid:
+                self.revoke_user_session(raw_session_token, conn=conn)
             return None
         return sess, user, membership
 
@@ -1369,13 +1397,19 @@ class PlatformStore:
             last_used_at=_parse_dt(row["last_used_at"]),
         )
 
-    def verify_api_key(self, raw_key: str) -> Optional[APIKeyRecord]:
+    def verify_api_key(
+        self,
+        raw_key: str,
+        *,
+        update_last_used: bool = True,
+        conn: Any = None,
+    ) -> Optional[APIKeyRecord]:
         """Verify an incoming API key using constant-time digest comparison and expiry checks."""
         if not raw_key or not raw_key.startswith(ACCEPTED_KEY_PREFIXES):
             return None
         candidate_hash = hash_api_key(raw_key)
-        row = self._db.fetchone(
-            "SELECT * FROM api_keys WHERE key_hash = ?", (candidate_hash,)
+        row = self._fetchone(
+            "SELECT * FROM api_keys WHERE key_hash = ?", (candidate_hash,), conn=conn
         )
         if row is None:
             return None
@@ -1384,15 +1418,17 @@ class PlatformStore:
             return None
         if not hmac.compare_digest(record.key_hash, candidate_hash):
             return None
-        now = datetime.now(timezone.utc)
-        last_used = record.last_used_at
-        if last_used is None or (now - last_used).total_seconds() >= 300.0:
-            now_iso = now.isoformat()
-            self._db.execute(
-                "UPDATE api_keys SET last_used_at = ? WHERE key_id = ?",
-                (now_iso, record.key_id),
-            )
-            record.last_used_at = now
+        if update_last_used:
+            now = datetime.now(timezone.utc)
+            last_used = record.last_used_at
+            if last_used is None or (now - last_used).total_seconds() >= 300.0:
+                now_iso = now.isoformat()
+                self._exec(
+                    "UPDATE api_keys SET last_used_at = ? WHERE key_id = ?",
+                    (now_iso, record.key_id),
+                    conn=conn,
+                )
+                record.last_used_at = now
         return record
 
     def list_api_keys(
@@ -1564,14 +1600,19 @@ class PlatformStore:
         return raw_session_token, sess
 
     def verify_dashboard_session(
-        self, raw_session_token: str
+        self,
+        raw_session_token: str,
+        *,
+        cleanup_invalid: bool = True,
+        conn: Any = None,
     ) -> Optional[Tuple[DashboardSession, APIKeyRecord]]:
         """Verify an HttpOnly session token and ensure its backing API key remains active."""
         if not raw_session_token or not raw_session_token.startswith("adomo_sess_"):
             return None
-        row = self._db.fetchone(
+        row = self._fetchone(
             "SELECT * FROM dashboard_sessions WHERE session_token_hash = ?",
             (hash_api_key(raw_session_token),),
+            conn=conn,
         )
         if row is None:
             return None
@@ -1588,18 +1629,27 @@ class PlatformStore:
         )
         if not sess.is_active:
             return None
-        key_rec = self.get_api_key(sess.key_id, project_id=sess.project_id, tenant_id=sess.tenant_id)
+        key_rec = self.get_api_key(
+            sess.key_id,
+            project_id=sess.project_id,
+            tenant_id=sess.tenant_id,
+            conn=conn,
+        )
         if key_rec is None or not key_rec.is_active:
-            self.revoke_dashboard_session(raw_session_token)
+            if cleanup_invalid:
+                self.revoke_dashboard_session(raw_session_token, conn=conn)
             return None
         return sess, key_rec
 
-    def revoke_dashboard_session(self, raw_session_token: str) -> bool:
+    def revoke_dashboard_session(
+        self, raw_session_token: str, *, conn: Any = None
+    ) -> bool:
         if not raw_session_token:
             return False
-        affected = self._db.execute(
+        affected = self._exec(
             "UPDATE dashboard_sessions SET revoked = 1 WHERE session_token_hash = ?",
             (hash_api_key(raw_session_token),),
+            conn=conn,
         )
         return affected > 0
 

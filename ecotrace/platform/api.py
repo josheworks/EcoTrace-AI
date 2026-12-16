@@ -30,7 +30,7 @@ from ecotrace.platform.models import (
     UserSession,
 )
 from ecotrace.platform.pipeline import EventProcessingPipeline
-from ecotrace.platform.security import build_error_payload
+from ecotrace.platform.security import build_error_payload, find_duplicate_auth_header
 from ecotrace.platform.store import (
     ACCEPTED_KEY_PREFIXES,
     ALLOWED_SCOPES,
@@ -61,12 +61,29 @@ def _is_https_request(request: Request) -> bool:
 
 
 def _extract_bearer_token(
-    authorization: Optional[str], x_api_key: Optional[str]
+    authorization: Optional[str],
+    x_api_key: Optional[str],
+    *,
+    request: Optional[Request] = None,
 ) -> Optional[str]:
-    if x_api_key:
+    if request is not None:
+        dup_hdr = find_duplicate_auth_header(request.headers)
+        if dup_hdr is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duplicate authentication header {dup_hdr!r} is not permitted",
+            )
+    if x_api_key and x_api_key.strip():
         return x_api_key.strip()
+    if request is not None:
+        for hdr in ("x-ecotrace-key", "x-adomo-key"):
+            val = request.headers.get(hdr)
+            if val and val.strip():
+                return val.strip()
     if authorization and authorization.lower().startswith("bearer "):
-        return authorization[7:].strip()
+        tok = authorization[7:].strip()
+        if tok:
+            return tok
     return None
 
 
@@ -208,6 +225,7 @@ def create_platform_router(
     cost_calculator: Optional[CostCalculator] = None,
     admin_token: Optional[str] = None,
     allow_open_registration: bool = False,
+    deployment_mode: str = "self_hosted",
     usage_ledger: Optional[PersistentUsageLedger] = None,
     pipeline: Optional[EventProcessingPipeline] = None,
     analytics_engine: Optional[CloudAnalyticsEngine] = None,
@@ -238,7 +256,7 @@ def create_platform_router(
             x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
             x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
         ) -> APIKeyRecord:
-            raw = _extract_bearer_token(authorization, x_api_key)
+            raw = _extract_bearer_token(authorization, x_api_key, request=request)
             if raw:
                 record = platform_store.verify_api_key(raw)
                 if record is None:
@@ -287,7 +305,7 @@ def create_platform_router(
     ) -> Dict[str, Any]:
         """Exchange a dashboard-scoped API key once for an HttpOnly server session + CSRF token."""
         body = payload if isinstance(payload, dict) else {}
-        raw = _extract_bearer_token(authorization, x_api_key)
+        raw = _extract_bearer_token(authorization, x_api_key, request=request)
         if not raw and isinstance(body.get("api_key"), str):
             raw = body["api_key"].strip()
         if not raw:
@@ -416,6 +434,11 @@ def create_platform_router(
         payload: Dict[str, Any] = Body(...),
     ) -> Dict[str, Any]:
         """Register a new customer user, organization, owner membership, and session atomically."""
+        if deployment_mode != "saas" and not allow_open_registration:
+            raise HTTPException(
+                status_code=403,
+                detail="Customer registration is disabled in self_hosted mode unless ECOTRACE_ALLOW_OPEN_REGISTRATION=true",
+            )
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
         email = str(payload.get("email") or "")
@@ -476,39 +499,78 @@ def create_platform_router(
         _set_user_session_cookie(request, response, raw_tok, sess)
         return _build_user_auth_payload(sess, user, membership)
 
+    def _revoke_cookie_sessions(
+        request: Request,
+        response: Response,
+        x_csrf_token: Optional[str],
+        *,
+        audit_user_logout: bool,
+    ) -> Dict[str, Any]:
+        """Validate CSRF (user-first, dashboard-second) and atomically revoke active cookie sessions."""
+        user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
+        dash_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
+        u_verified = (
+            platform_store.verify_user_session(user_cookie, cleanup_invalid=False)
+            if user_cookie
+            else None
+        )
+        d_verified = (
+            platform_store.verify_dashboard_session(dash_cookie, cleanup_invalid=False)
+            if dash_cookie
+            else None
+        )
+
+        active_csrf: Optional[str] = None
+        if u_verified is not None:
+            active_csrf = u_verified[0].csrf_token
+        elif d_verified is not None:
+            active_csrf = d_verified[0].csrf_token
+
+        if active_csrf is not None:
+            if not x_csrf_token or not hmac.compare_digest(
+                x_csrf_token.strip(), active_csrf
+            ):
+                raise HTTPException(
+                    status_code=403, detail="Missing or invalid CSRF token"
+                )
+
+        if u_verified is not None or d_verified is not None:
+            with platform_store.transaction() as tx_conn:
+                if u_verified is not None and user_cookie:
+                    platform_store.revoke_user_session(user_cookie, conn=tx_conn)
+                    if audit_user_logout:
+                        sess, user, membership = u_verified
+                        platform_store.record_audit_log(
+                            tenant_id=membership.organization_id,
+                            actor_key_id=user.user_id,
+                            action="user.logged_out",
+                            resource_type="user_session",
+                            resource_id=sess.session_id,
+                            request_id=getattr(request.state, "request_id", None),
+                            conn=tx_conn,
+                        )
+                if d_verified is not None and dash_cookie:
+                    platform_store.revoke_dashboard_session(
+                        dash_cookie, conn=tx_conn
+                    )
+
+        response.delete_cookie(key=_USER_SESSION_COOKIE, path="/")
+        response.delete_cookie(key=_DASHBOARD_SESSION_COOKIE, path="/")
+        return {"authenticated": False, "revoked": True}
+
     @router.post("/auth/logout")
     def logout_customer(
         request: Request,
         response: Response,
         x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
     ) -> Dict[str, Any]:
-        """Revoke the active customer user session and clear its cookie."""
-        raw_tok = request.cookies.get(_USER_SESSION_COOKIE)
-        if raw_tok:
-            verified = platform_store.verify_user_session(raw_tok)
-            if verified is not None:
-                sess, user, membership = verified
-                if not x_csrf_token or not hmac.compare_digest(
-                    x_csrf_token.strip(), sess.csrf_token
-                ):
-                    raise HTTPException(
-                        status_code=403, detail="Missing or invalid CSRF token"
-                    )
-                with platform_store.transaction() as tx_conn:
-                    platform_store.revoke_user_session(raw_tok, conn=tx_conn)
-                    platform_store.record_audit_log(
-                        tenant_id=membership.organization_id,
-                        actor_key_id=user.user_id,
-                        action="user.logged_out",
-                        resource_type="user_session",
-                        resource_id=sess.session_id,
-                        request_id=getattr(request.state, "request_id", None),
-                        conn=tx_conn,
-                    )
-            else:
-                platform_store.revoke_user_session(raw_tok)
-        response.delete_cookie(key=_USER_SESSION_COOKIE, path="/")
-        return {"authenticated": False, "revoked": True}
+        """Revoke active customer user and/or dashboard sessions and clear cookies."""
+        return _revoke_cookie_sessions(
+            request,
+            response,
+            x_csrf_token,
+            audit_user_logout=True,
+        )
 
     @router.get("/auth/me")
     def get_current_customer(
@@ -578,7 +640,15 @@ def create_platform_router(
 
     @router.get("/auth/session")
     def get_dashboard_session(request: Request, response: Response) -> Dict[str, Any]:
-        """Check whether an active API-key or customer user session exists and return non-secret metadata + CSRF token."""
+        """Check whether an active customer user or API-key session exists and return non-secret metadata + CSRF token."""
+        user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
+        if user_cookie:
+            u_verified = platform_store.verify_user_session(user_cookie)
+            if u_verified is not None:
+                u_sess, user, membership = u_verified
+                return _build_user_auth_payload(u_sess, user, membership)
+            response.delete_cookie(key=_USER_SESSION_COOKIE, path="/")
+
         sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
         if sess_cookie:
             verified = platform_store.verify_dashboard_session(sess_cookie)
@@ -596,14 +666,6 @@ def create_platform_router(
                 }
             response.delete_cookie(key=_DASHBOARD_SESSION_COOKIE, path="/")
 
-        user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
-        if user_cookie:
-            u_verified = platform_store.verify_user_session(user_cookie)
-            if u_verified is not None:
-                u_sess, user, membership = u_verified
-                return _build_user_auth_payload(u_sess, user, membership)
-            response.delete_cookie(key=_USER_SESSION_COOKIE, path="/")
-
         return {"authenticated": False}
 
     @router.delete("/auth/session")
@@ -611,31 +673,26 @@ def create_platform_router(
         request: Request,
         response: Response,
         x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
-        authorization: Optional[str] = Header(None),
-        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        """Revoke the active HttpOnly dashboard session and clear the session cookie."""
-        sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
-        if sess_cookie:
-            verified = platform_store.verify_dashboard_session(sess_cookie)
-            if verified is not None:
-                sess, _rec = verified
-                raw_key = _extract_bearer_token(authorization, x_api_key)
-                if not raw_key:
-                    if not x_csrf_token or not hmac.compare_digest(
-                        x_csrf_token.strip(), sess.csrf_token
-                    ):
-                        raise HTTPException(
-                            status_code=403, detail="Missing or invalid CSRF token"
-                        )
-            platform_store.revoke_dashboard_session(sess_cookie)
-        response.delete_cookie(key=_DASHBOARD_SESSION_COOKIE, path="/")
-        return {"authenticated": False, "revoked": True}
+        """Revoke active HttpOnly dashboard/user sessions and clear session cookies."""
+        return _revoke_cookie_sessions(
+            request,
+            response,
+            x_csrf_token,
+            audit_user_logout=False,
+        )
 
     def _require_admin_registration(
+        request: Request,
         authorization: Optional[str] = Header(None),
         x_admin_token: Optional[str] = Header(None, alias="X-Admin-Token"),
     ) -> None:
+        dup_hdr = find_duplicate_auth_header(request.headers)
+        if dup_hdr is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duplicate authentication header {dup_hdr!r} is not permitted",
+            )
         if effective_admin_token is None:
             if not allow_open_registration:
                 raise HTTPException(
@@ -802,49 +859,54 @@ def create_platform_router(
         max_req = _validate_optional_quota(payload, "max_logical_requests")
         max_tok = _validate_optional_quota(payload, "max_reported_tokens")
         req_id = getattr(request.state, "request_id", None)
-        with platform_store.transaction() as tx_conn:
-            org = platform_store.create_organization(
-                name=name,
-                slug=payload.get("slug"),
-                metadata=payload.get("metadata") or {},
-                conn=tx_conn,
-            )
-            proj = platform_store.create_project(
-                name=proj_name,
-                tenant_id=org.org_id,
-                environment=str(payload.get("environment", "production")),
-                capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
-                max_logical_requests=max_req,
-                max_reported_tokens=max_tok,
-                conn=tx_conn,
-            )
-            raw_key, key_rec = platform_store.issue_api_key(
-                proj.project_id,
-                name="default-admin",
-                scopes=("ingest", "dashboard", "read", "write", "admin"),
-                key_prefix="et_live_",
-                conn=tx_conn,
-            )
-            platform_store.record_audit_log(
-                tenant_id=org.org_id,
-                project_id=proj.project_id,
-                actor_key_id=key_rec.key_id,
-                action="organization.created",
-                resource_type="organization",
-                resource_id=org.org_id,
-                request_id=req_id,
-                conn=tx_conn,
-            )
-            platform_store.record_audit_log(
-                tenant_id=org.org_id,
-                project_id=proj.project_id,
-                actor_key_id=key_rec.key_id,
-                action="project.created",
-                resource_type="project",
-                resource_id=proj.project_id,
-                request_id=req_id,
-                conn=tx_conn,
-            )
+        try:
+            with platform_store.transaction() as tx_conn:
+                org = platform_store.create_organization(
+                    name=name,
+                    slug=payload.get("slug"),
+                    metadata=payload.get("metadata") or {},
+                    conn=tx_conn,
+                )
+                proj = platform_store.create_project(
+                    name=proj_name,
+                    tenant_id=org.org_id,
+                    environment=str(payload.get("environment", "production")),
+                    capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+                    max_logical_requests=max_req,
+                    max_reported_tokens=max_tok,
+                    conn=tx_conn,
+                )
+                raw_key, key_rec = platform_store.issue_api_key(
+                    proj.project_id,
+                    name="default-admin",
+                    scopes=("ingest", "dashboard", "read", "write", "admin"),
+                    key_prefix="et_live_",
+                    conn=tx_conn,
+                )
+                platform_store.record_audit_log(
+                    tenant_id=org.org_id,
+                    project_id=proj.project_id,
+                    actor_key_id=key_rec.key_id,
+                    action="organization.created",
+                    resource_type="organization",
+                    resource_id=org.org_id,
+                    request_id=req_id,
+                    conn=tx_conn,
+                )
+                platform_store.record_audit_log(
+                    tenant_id=org.org_id,
+                    project_id=proj.project_id,
+                    actor_key_id=key_rec.key_id,
+                    action="project.created",
+                    resource_type="project",
+                    resource_id=proj.project_id,
+                    request_id=req_id,
+                    conn=tx_conn,
+                )
+        except TenantConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
             "organization": org.to_dict(),
             "project": proj.to_dict(),
@@ -859,11 +921,12 @@ def create_platform_router(
         authorization: Optional[str] = None,
         x_api_key: Optional[str] = None,
         x_csrf_token: Optional[str] = None,
+        conn: Any = None,
     ) -> tuple[str, Any]:
-        """Authenticate via API key, API-key dashboard session, or customer user session."""
-        raw = _extract_bearer_token(authorization, x_api_key)
+        """Authenticate via API key, customer user session, or API-key dashboard session."""
+        raw = _extract_bearer_token(authorization, x_api_key, request=request)
         if raw:
-            record = platform_store.verify_api_key(raw)
+            record = platform_store.verify_api_key(raw, conn=conn)
             if record is None:
                 raise HTTPException(status_code=401, detail="Invalid, expired, or revoked API key")
             if not record.has_scope(required_scope):
@@ -873,32 +936,9 @@ def create_platform_router(
                 )
             return ("api_key", record)
 
-        sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
-        if sess_cookie:
-            verified = platform_store.verify_dashboard_session(sess_cookie)
-            if verified is None:
-                raise HTTPException(
-                    status_code=401, detail="Invalid, expired, or revoked dashboard session"
-                )
-            sess, record = verified
-            if request.method.upper() in _STATE_CHANGING_METHODS:
-                if not x_csrf_token or not hmac.compare_digest(
-                    x_csrf_token.strip(), sess.csrf_token
-                ):
-                    raise HTTPException(
-                        status_code=403,
-                        detail="Missing or invalid CSRF token",
-                    )
-            if not record.has_scope(required_scope):
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Session lacks required scope: {required_scope}",
-                )
-            return ("api_key", record)
-
         user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
         if user_cookie:
-            u_verified = platform_store.verify_user_session(user_cookie)
+            u_verified = platform_store.verify_user_session(user_cookie, conn=conn)
             if u_verified is None:
                 raise HTTPException(
                     status_code=401,
@@ -919,6 +959,29 @@ def create_platform_router(
                     detail="Viewer role lacks permission for this action",
                 )
             return ("user", (u_sess, user, membership))
+
+        sess_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
+        if sess_cookie:
+            verified = platform_store.verify_dashboard_session(sess_cookie, conn=conn)
+            if verified is None:
+                raise HTTPException(
+                    status_code=401, detail="Invalid, expired, or revoked dashboard session"
+                )
+            sess, record = verified
+            if request.method.upper() in _STATE_CHANGING_METHODS:
+                if not x_csrf_token or not hmac.compare_digest(
+                    x_csrf_token.strip(), sess.csrf_token
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Missing or invalid CSRF token",
+                    )
+            if not record.has_scope(required_scope):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Session lacks required scope: {required_scope}",
+                )
+            return ("api_key", record)
 
         raise HTTPException(status_code=401, detail="Authentication required")
 
@@ -991,6 +1054,12 @@ def create_platform_router(
         """Register a project via admin token (with initial key) or customer user session (self-service)."""
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
+        dup_hdr = find_duplicate_auth_header(request.headers)
+        if dup_hdr is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duplicate authentication header {dup_hdr!r} is not permitted",
+            )
 
         has_admin_hdr = bool(x_admin_token and x_admin_token.strip()) or bool(
             authorization
@@ -1095,7 +1164,7 @@ def create_platform_router(
 
             return {"project": project.to_dict()}
 
-        _require_admin_registration(authorization=authorization, x_admin_token=x_admin_token)
+        _require_admin_registration(request=request, authorization=authorization, x_admin_token=x_admin_token)
         name = str(payload.get("name", "")).strip()
         if not name:
             raise HTTPException(status_code=422, detail="Project name is required")
@@ -1108,38 +1177,43 @@ def create_platform_router(
         max_tok = _validate_optional_quota(payload, "max_reported_tokens")
         req_id = getattr(request.state, "request_id", None)
 
-        with platform_store.transaction() as tx_conn:
-            project = platform_store.create_project(
-                name=name,
-                tenant_id=payload.get("tenant_id") or payload.get("org_id"),
-                slug=payload.get("slug"),
-                owner_id=payload.get("owner_id"),
-                environment=str(payload.get("environment", "production")),
-                language=str(payload.get("language", "python")),
-                retention_days=payload.get("retention_days"),
-                capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
-                max_logical_requests=max_req,
-                max_reported_tokens=max_tok,
-                metadata=redact_secrets(payload.get("metadata") or {}),
-                conn=tx_conn,
-            )
-            raw_key, key_rec = platform_store.issue_api_key(
-                project.project_id,
-                name=str(payload.get("key_name", "default")),
-                scopes=scopes,
-                key_prefix=key_prefix,
-                conn=tx_conn,
-            )
-            platform_store.record_audit_log(
-                tenant_id=project.tenant_id,
-                project_id=project.project_id,
-                actor_key_id=key_rec.key_id,
-                action="project.created",
-                resource_type="project",
-                resource_id=project.project_id,
-                request_id=req_id,
-                conn=tx_conn,
-            )
+        try:
+            with platform_store.transaction() as tx_conn:
+                project = platform_store.create_project(
+                    name=name,
+                    tenant_id=payload.get("tenant_id") or payload.get("org_id"),
+                    slug=payload.get("slug"),
+                    owner_id=payload.get("owner_id"),
+                    environment=str(payload.get("environment", "production")),
+                    language=str(payload.get("language", "python")),
+                    retention_days=payload.get("retention_days"),
+                    capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+                    max_logical_requests=max_req,
+                    max_reported_tokens=max_tok,
+                    metadata=redact_secrets(payload.get("metadata") or {}),
+                    conn=tx_conn,
+                )
+                raw_key, key_rec = platform_store.issue_api_key(
+                    project.project_id,
+                    name=str(payload.get("key_name", "default")),
+                    scopes=scopes,
+                    key_prefix=key_prefix,
+                    conn=tx_conn,
+                )
+                platform_store.record_audit_log(
+                    tenant_id=project.tenant_id,
+                    project_id=project.project_id,
+                    actor_key_id=key_rec.key_id,
+                    action="project.created",
+                    resource_type="project",
+                    resource_id=project.project_id,
+                    request_id=req_id,
+                    conn=tx_conn,
+                )
+        except TenantConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
             "project": project.to_dict(),
             "api_key": raw_key,
@@ -1294,37 +1368,42 @@ def create_platform_router(
         max_tok = _validate_optional_quota(payload, "max_reported_tokens")
         req_id = getattr(request.state, "request_id", None)
 
-        with platform_store.transaction() as tx_conn:
-            project = platform_store.create_project(
-                name=name,
-                tenant_id=auth.tenant_id,
-                slug=payload.get("slug"),
-                owner_id=payload.get("owner_id"),
-                environment=str(payload.get("environment", "production")),
-                retention_days=ret_days,
-                capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
-                max_logical_requests=max_req,
-                max_reported_tokens=max_tok,
-                metadata=redact_secrets(payload.get("metadata") or {}),
-                conn=tx_conn,
-            )
-            raw_key, key_rec = platform_store.issue_api_key(
-                project.project_id,
-                name=str(payload.get("key_name", "default")),
-                scopes=scopes,
-                key_prefix=key_prefix,
-                conn=tx_conn,
-            )
-            platform_store.record_audit_log(
-                tenant_id=auth.tenant_id,
-                project_id=project.project_id,
-                actor_key_id=auth.key_id,
-                action="project.created",
-                resource_type="project",
-                resource_id=project.project_id,
-                request_id=req_id,
-                conn=tx_conn,
-            )
+        try:
+            with platform_store.transaction() as tx_conn:
+                project = platform_store.create_project(
+                    name=name,
+                    tenant_id=auth.tenant_id,
+                    slug=payload.get("slug"),
+                    owner_id=payload.get("owner_id"),
+                    environment=str(payload.get("environment", "production")),
+                    retention_days=ret_days,
+                    capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+                    max_logical_requests=max_req,
+                    max_reported_tokens=max_tok,
+                    metadata=redact_secrets(payload.get("metadata") or {}),
+                    conn=tx_conn,
+                )
+                raw_key, key_rec = platform_store.issue_api_key(
+                    project.project_id,
+                    name=str(payload.get("key_name", "default")),
+                    scopes=scopes,
+                    key_prefix=key_prefix,
+                    conn=tx_conn,
+                )
+                platform_store.record_audit_log(
+                    tenant_id=auth.tenant_id,
+                    project_id=project.project_id,
+                    actor_key_id=auth.key_id,
+                    action="project.created",
+                    resource_type="project",
+                    resource_id=project.project_id,
+                    request_id=req_id,
+                    conn=tx_conn,
+                )
+        except TenantConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
             "project": project.to_dict(),
             "api_key": raw_key,
@@ -1392,6 +1471,7 @@ def create_platform_router(
         authorization: Optional[str] = None,
         x_api_key: Optional[str] = None,
         x_csrf_token: Optional[str] = None,
+        allowed_user_roles: Optional[Sequence[str]] = None,
         conn: Any = None,
     ) -> tuple[str, Project, str, str, Optional[User]]:
         """Resolve `(kind, project, tenant_id, actor_id, user_or_none)` for API key or user session."""
@@ -1401,6 +1481,7 @@ def create_platform_router(
             authorization=authorization,
             x_api_key=x_api_key,
             x_csrf_token=x_csrf_token,
+            conn=conn,
         )
         if kind == "api_key":
             auth: APIKeyRecord = auth_obj
@@ -1411,7 +1492,8 @@ def create_platform_router(
             return ("api_key", proj, auth.tenant_id, auth.key_id, None)
 
         u_sess, user, membership = auth_obj
-        if required_scope in ("write", "admin") and membership.role not in ("owner", "admin", "member"):
+        permitted_roles = tuple(allowed_user_roles) if allowed_user_roles is not None else ("owner", "admin", "member")
+        if required_scope in ("write", "admin") and membership.role not in permitted_roles:
             raise HTTPException(status_code=403, detail="Insufficient role permissions")
         q_proj = explicit_project_id.strip() if isinstance(explicit_project_id, str) and explicit_project_id.strip() else None
         b_proj = None
@@ -1479,6 +1561,7 @@ def create_platform_router(
                 authorization=authorization,
                 x_api_key=x_api_key,
                 x_csrf_token=x_csrf_token,
+                allowed_user_roles=("owner", "admin") if "admin" in scopes else ("owner", "admin", "member"),
                 conn=tx_conn,
             )
             raw_key, rec = platform_store.issue_api_key(
@@ -1530,7 +1613,7 @@ def create_platform_router(
         key_prefix = _validate_key_prefix(body, "et_live_")
         req_id = getattr(request.state, "request_id", None)
         with platform_store.transaction() as tx_conn:
-            _kind, target_project, tenant_id, actor_id, _user = _resolve_auth_project_and_actor(
+            kind, target_project, tenant_id, actor_id, user = _resolve_auth_project_and_actor(
                 request,
                 required_scope="admin",
                 explicit_project_id=project_id,
@@ -1540,6 +1623,18 @@ def create_platform_router(
                 x_csrf_token=x_csrf_token,
                 conn=tx_conn,
             )
+            old_key = platform_store.get_api_key(
+                key_id, project_id=target_project.project_id, tenant_id=tenant_id, conn=tx_conn
+            )
+            if old_key is None or old_key.revoked:
+                raise HTTPException(status_code=404, detail="Active API key not found in this project")
+            if kind == "user" and user is not None and "admin" in old_key.scopes:
+                membership = platform_store.get_membership(user.user_id, tenant_id, conn=tx_conn)
+                if membership is None or membership.role not in ("owner", "admin"):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Only organization owners or admins can rotate admin-scoped API keys",
+                    )
             rotated = platform_store.rotate_api_key(
                 key_id,
                 project_id=target_project.project_id,
@@ -1576,7 +1671,7 @@ def create_platform_router(
     ) -> Dict[str, Any]:
         req_id = getattr(request.state, "request_id", None)
         with platform_store.transaction() as tx_conn:
-            _kind, target_project, tenant_id, actor_id, _user = _resolve_auth_project_and_actor(
+            kind, target_project, tenant_id, actor_id, user = _resolve_auth_project_and_actor(
                 request,
                 required_scope="admin",
                 explicit_project_id=project_id,
@@ -1585,6 +1680,18 @@ def create_platform_router(
                 x_csrf_token=x_csrf_token,
                 conn=tx_conn,
             )
+            existing_key = platform_store.get_api_key(
+                key_id, project_id=target_project.project_id, tenant_id=tenant_id, conn=tx_conn
+            )
+            if existing_key is None:
+                raise HTTPException(status_code=404, detail="API key not found in this project")
+            if kind == "user" and user is not None and "admin" in existing_key.scopes:
+                membership = platform_store.get_membership(user.user_id, tenant_id, conn=tx_conn)
+                if membership is None or membership.role not in ("owner", "admin"):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Only organization owners or admins can revoke admin-scoped API keys",
+                    )
             revoked = platform_store.revoke_api_key(
                 key_id,
                 project_id=target_project.project_id,
@@ -1898,7 +2005,7 @@ def create_platform_router(
         x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
         """Authenticate a real SDK connection handshake without polluting workload analytics or quotas."""
-        raw_key = _extract_bearer_token(authorization, x_api_key)
+        raw_key = _extract_bearer_token(authorization, x_api_key, request=request)
         if not raw_key:
             raise HTTPException(
                 status_code=401,
@@ -2124,9 +2231,16 @@ def create_platform_router(
             authorization=authorization,
             x_api_key=x_api_key,
         )
-        tenant_id = (
-            auth_obj.tenant_id if kind == "api_key" else auth_obj[2].organization_id
-        )
+        if kind == "user":
+            membership = auth_obj[2]
+            if membership.role not in ("owner", "admin"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only organization owners or admins can view audit logs",
+                )
+            tenant_id = membership.organization_id
+        else:
+            tenant_id = auth_obj.tenant_id
         if project_id is not None:
             proj = platform_store.get_project(project_id, tenant_id=tenant_id)
             if proj is None:
@@ -2993,17 +3107,17 @@ def create_platform_router(
                         )
                 _save_trace_on_storage(conn)
                 inserted = usage_ledger.record_trace_ingestion(trace, conn=conn)
-                try:
-                    platform_store.record_sdk_verification(
-                        tenant_id=auth.tenant_id,
-                        project_id=project.project_id,
-                        key_id=auth.key_id,
-                        environment=project.environment,
-                        source="sdk_ingest",
-                    )
-                except Exception:
-                    pass
-                return ("ok", inserted)
+            try:
+                platform_store.record_sdk_verification(
+                    tenant_id=auth.tenant_id,
+                    project_id=project.project_id,
+                    key_id=auth.key_id,
+                    environment=project.environment,
+                    source="sdk_ingest",
+                )
+            except Exception:
+                pass
+            return ("ok", inserted)
 
         try:
             kind, outcome = await asyncio.to_thread(_save_trace_atomic)

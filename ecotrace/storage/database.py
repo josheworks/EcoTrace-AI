@@ -262,8 +262,16 @@ class DatabaseAdapter:
         self._connect_fn = connect_fn or (
             lambda d: _default_pg_connect(d, statement_timeout_ms=self._statement_timeout_ms)
         )
-        self._pool_size = max(1, pool_size)
-        self._max_overflow = max(0, max_overflow)
+        if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size <= 0:
+            raise StorageError("pool_size must be a positive integer")
+        if (
+            isinstance(max_overflow, bool)
+            or not isinstance(max_overflow, int)
+            or max_overflow < 0
+        ):
+            raise StorageError("max_overflow must be a non-negative integer")
+        self._pool_size = pool_size
+        self._max_overflow = max_overflow
         self._pool_timeout = max(0.1, float(pool_timeout))
         self._pool_pre_ping_interval = max(0.0, float(pool_pre_ping_interval))
         self._pool_max_age_seconds = max(1.0, float(pool_max_age_seconds))

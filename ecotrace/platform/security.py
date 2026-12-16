@@ -10,8 +10,8 @@ import threading
 import time
 import traceback
 import uuid
-from collections import defaultdict, deque
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple, Union
+from collections import OrderedDict, deque
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Request
@@ -25,7 +25,7 @@ _logger = logging.getLogger("ecotrace.api")
 
 
 class RateLimiter:
-    """Thread-safe sliding-window rate limiter keyed by API key hash or client IP."""
+    """Thread-safe sliding-window rate limiter with bounded memory and shared overflow protection."""
 
     def __init__(
         self,
@@ -37,7 +37,10 @@ class RateLimiter:
         self.window_seconds = max(1, window_seconds)
         self._max_buckets = max(100, max_buckets)
         self._lock = threading.Lock()
-        self._buckets: Dict[str, Deque[float]] = defaultdict(deque)
+        self._buckets: OrderedDict[str, Deque[float]] = OrderedDict()
+        # Shared fallback deque used once all max_buckets slots hold unexpired identities,
+        # preventing active-bucket eviction from resetting an attacker's quota mid-window.
+        self._overflow: Deque[float] = deque()
         self._ops = 0
 
     def _prune_stale(self, cutoff: float) -> None:
@@ -49,6 +52,19 @@ class RateLimiter:
                 stale_keys.append(bkey)
         for bkey in stale_keys:
             del self._buckets[bkey]
+        while self._overflow and self._overflow[0] <= cutoff:
+            self._overflow.popleft()
+
+    def _check_deque(self, dq: Deque[float], now: float, cutoff: float) -> Tuple[bool, int, int]:
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= self.limit:
+            reset_after = max(1, int(self.window_seconds - (now - dq[0])))
+            return False, 0, reset_after
+        dq.append(now)
+        remaining = max(0, self.limit - len(dq))
+        reset_after = max(1, int(self.window_seconds - (now - dq[0]))) if dq else self.window_seconds
+        return True, remaining, reset_after
 
     def check(self, key: str) -> Tuple[bool, int, int]:
         """Return `(allowed, remaining, reset_after_seconds)` for `key`."""
@@ -56,18 +72,21 @@ class RateLimiter:
         cutoff = now - self.window_seconds
         with self._lock:
             self._ops += 1
-            if self._ops % 256 == 0 or len(self._buckets) > self._max_buckets:
+            if self._ops % 256 == 0:
                 self._prune_stale(cutoff)
-            dq = self._buckets[key]
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
-            if len(dq) >= self.limit:
-                reset_after = max(1, int(self.window_seconds - (now - dq[0])))
-                return False, 0, reset_after
-            dq.append(now)
-            remaining = max(0, self.limit - len(dq))
-            reset_after = max(1, int(self.window_seconds - (now - dq[0]))) if dq else self.window_seconds
-            return True, remaining, reset_after
+            dq = self._buckets.get(key)
+            if dq is not None:
+                self._buckets.move_to_end(key)
+                return self._check_deque(dq, now, cutoff)
+            if len(self._buckets) >= self._max_buckets:
+                self._prune_stale(cutoff)
+                if len(self._buckets) >= self._max_buckets:
+                    return self._check_deque(self._overflow, now, cutoff)
+            while self._overflow and self._overflow[0] <= cutoff:
+                self._overflow.popleft()
+            dq = deque(self._overflow)
+            self._buckets[key] = dq
+            return self._check_deque(dq, now, cutoff)
 
 
 class DatabaseRateLimiter:
@@ -230,12 +249,18 @@ def _safe_client_ip(
     if not trusted_networks or not any(peer_ip in net for net in trusted_networks):
         return peer
 
-    fwd = request.headers.get("x-forwarded-for")
+    if hasattr(request.headers, "getlist"):
+        fwd_values = [str(v) for v in request.headers.getlist("x-forwarded-for") if v]
+        fwd = ",".join(fwd_values)
+    else:
+        fwd = request.headers.get("x-forwarded-for") or ""
     if not fwd:
         return peer
 
-    # Walk right-to-left and stop at the first hop not in trusted_networks
+    # Walk right-to-left across all header lines and stop at the first hop not in trusted_networks
     hops = [part.strip() for part in fwd.split(",") if part.strip()]
+    if not hops:
+        return peer
     for hop in reversed(hops):
         try:
             hop_ip = ipaddress.ip_address(hop)
@@ -256,17 +281,67 @@ _AUTH_REQUIRED_WRITE_PREFIXES = (
 )
 
 
+_API_KEY_HEADER_NAMES = ("x-api-key", "x-ecotrace-key", "x-adomo-key")
+_AUTH_SINGLETON_HEADER_NAMES = (
+    "x-api-key",
+    "x-ecotrace-key",
+    "x-adomo-key",
+    "authorization",
+    "x-admin-token",
+)
+
+
+def find_duplicate_auth_header(headers: Mapping[str, Any]) -> Optional[str]:
+    """Return the lowercase name of any duplicated authentication header, if present."""
+    getlist_fn = getattr(headers, "getlist", None)
+    if callable(getlist_fn):
+        for hdr in _AUTH_SINGLETON_HEADER_NAMES:
+            if len(getlist_fn(hdr)) > 1:
+                return hdr
+    return None
+
+
+def get_header_case_insensitive(
+    headers: Mapping[str, Any], name_lower: str
+) -> Optional[str]:
+    """Fetch a header value case-insensitively from ASGI Headers or a plain dict."""
+    val = headers.get(name_lower)
+    if val is not None:
+        return str(val)
+    for k, v in headers.items():
+        if str(k).lower() == name_lower and v is not None:
+            return str(v)
+    return None
+
+
+def extract_api_key_header(headers: Mapping[str, Any]) -> Optional[str]:
+    """Return the first non-whitespace API key across supported key headers."""
+    for hdr in _API_KEY_HEADER_NAMES:
+        raw = get_header_case_insensitive(headers, hdr)
+        if raw is not None:
+            stripped = raw.strip()
+            if stripped:
+                return stripped
+    return None
+
+
+def extract_bearer_token(authorization: Optional[str]) -> Optional[str]:
+    """Extract a non-empty Bearer token from an Authorization header value."""
+    if isinstance(authorization, str) and authorization.lower().startswith("bearer "):
+        tok = authorization[7:].strip()
+        if tok:
+            return tok
+    return None
+
+
 def _has_auth_material(request: Request) -> bool:
-    """Return True if request carries API key, admin token, bearer auth, or dashboard session cookie."""
-    if (
-        request.headers.get("x-api-key")
-        or request.headers.get("x-ecotrace-key")
-        or request.headers.get("x-adomo-key")
-        or request.headers.get("x-admin-token")
-    ):
+    """Return True if request carries non-empty API key, admin token, bearer auth, or session cookie."""
+    if extract_api_key_header(request.headers):
         return True
-    auth_h = (request.headers.get("authorization") or "").strip()
-    if auth_h.lower().startswith("bearer ") and len(auth_h) > 7:
+    adm = get_header_case_insensitive(request.headers, "x-admin-token")
+    if adm and adm.strip():
+        return True
+    if extract_bearer_token(get_header_case_insensitive(request.headers, "authorization")):
         return True
     if request.cookies.get("adomo_session") or request.cookies.get("adomo_user_session"):
         return True
@@ -295,6 +370,7 @@ def install_security_handlers(
     rate_limiter: Optional[Union[RateLimiter, DatabaseRateLimiter]] = None,
     auth_rate_limiter: Optional[Union[RateLimiter, DatabaseRateLimiter]] = None,
     trusted_proxies: Optional[Sequence[str]] = None,
+    credential_verifier: Optional[Callable[[Request], Optional[str]]] = None,
 ) -> None:
     """Attach correlation IDs, request-size guards, security headers, structured logging, and safe error handlers."""
     trusted_networks = _parse_trusted_networks(trusted_proxies)
@@ -340,31 +416,27 @@ def install_security_handlers(
             or request.url.path.startswith("/proxy/")
         )
 
-        # Rate limit /api/v1 and proxy endpoints BEFORE streaming/buffering request body
+        # Rate limit /api/v1 and proxy endpoints BEFORE streaming/buffering request body.
+        # Never trust unverified or duplicate credentials/cookies as bucket keys; fall back to client IP.
+        dup_auth_hdr = find_duplicate_auth_header(request.headers)
         rate_headers: Dict[str, str] = {}
         if (
             rate_limiter is not None
             and protected_path
-            and request.url.path != "/api/v1/health"
+            and request.url.path not in ("/api/v1/health", "/api/v1/ready")
         ):
-            raw_key = (
-                request.headers.get("x-api-key")
-                or request.headers.get("x-ecotrace-key")
-                or request.headers.get("x-adomo-key")
-                or request.headers.get("x-admin-token")
-                or request.cookies.get("adomo_session")
-                or request.cookies.get("adomo_user_session")
-                or ""
-            )
-            if not raw_key:
-                auth_h = request.headers.get("authorization") or ""
-                if auth_h.lower().startswith("bearer "):
-                    raw_key = auth_h[7:].strip()
-            # Never store raw key in rate-limit bucket key; use short non-secret prefix or IP
-            if raw_key:
-                import hashlib
-
-                bucket_id = "key:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+            verified_identity: Optional[str] = None
+            if (
+                dup_auth_hdr is None
+                and credential_verifier is not None
+                and _has_auth_material(request)
+            ):
+                try:
+                    verified_identity = await asyncio.to_thread(credential_verifier, request)
+                except Exception:
+                    verified_identity = None
+            if verified_identity:
+                bucket_id = verified_identity
             else:
                 bucket_id = "ip:" + _safe_client_ip(request, trusted_networks)
             if isinstance(rate_limiter, DatabaseRateLimiter):
@@ -396,6 +468,28 @@ def install_security_handlers(
                 )
                 _apply_security_headers(resp_429.headers, request.url.path)
                 return resp_429
+
+        if dup_auth_hdr is not None and (
+            protected_path
+            or request.url.path == "/api"
+            or request.url.path.startswith("/api/")
+        ):
+            resp_dup = JSONResponse(
+                status_code=400,
+                content=build_error_payload(
+                    code="duplicate_auth_header",
+                    message=f"Duplicate authentication header {dup_auth_hdr!r} is not permitted",
+                    request_id=req_id,
+                    trace_id=trace_id,
+                ),
+                headers={
+                    "X-Request-ID": req_id,
+                    "X-Trace-ID": trace_id,
+                    **rate_headers,
+                },
+            )
+            _apply_security_headers(resp_dup.headers, request.url.path)
+            return resp_dup
 
         # Dedicated tighter rate limit on sensitive customer auth mutation endpoints
         if (

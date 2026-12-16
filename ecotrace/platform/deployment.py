@@ -38,6 +38,20 @@ def _env_alias(ecotrace_name: str, default: Optional[str] = None) -> Optional[st
     return default
 
 
+def _parse_int_env(ecotrace_name: str, default: int) -> int:
+    """Parse an optional integer environment setting strictly, raising ConfigurationError on bad input."""
+    raw = _env_alias(ecotrace_name)
+    if raw is None or not str(raw).strip():
+        return default
+    cleaned = str(raw).strip()
+    try:
+        return int(cleaned)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Invalid integer value for {ecotrace_name}: {raw!r}"
+        ) from exc
+
+
 @dataclass
 class DeploymentConfig:
     """Environment-driven configuration for self-hosted or SaaS platform deployments."""
@@ -48,6 +62,8 @@ class DeploymentConfig:
     storage_backend: str = "sqlite"  # 'sqlite' or 'postgres'
     sqlite_path: str = "ecotrace.db"
     database_url: Optional[str] = None
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
     admin_token: Optional[str] = None
     allow_open_registration: bool = False
     require_dashboard_auth: Optional[bool] = None
@@ -93,6 +109,22 @@ class DeploymentConfig:
         if self.storage_backend == "postgres" and not self.database_url:
             raise ConfigurationError(
                 "database_url (ECOTRACE_DATABASE_URL) is required for postgres backend."
+            )
+        if (
+            isinstance(self.db_pool_size, bool)
+            or not isinstance(self.db_pool_size, int)
+            or self.db_pool_size <= 0
+        ):
+            raise ConfigurationError(
+                "db_pool_size (ECOTRACE_DB_POOL_SIZE) must be a positive integer"
+            )
+        if (
+            isinstance(self.db_max_overflow, bool)
+            or not isinstance(self.db_max_overflow, int)
+            or self.db_max_overflow < 0
+        ):
+            raise ConfigurationError(
+                "db_max_overflow (ECOTRACE_DB_MAX_OVERFLOW) must be a non-negative integer"
             )
         if self.require_dashboard_auth is None:
             self.require_dashboard_auth = self.mode == "saas"
@@ -156,6 +188,8 @@ class DeploymentConfig:
             storage_backend=_env_alias("ECOTRACE_STORAGE_BACKEND", "sqlite") or "sqlite",
             sqlite_path=_env_alias("ECOTRACE_DB_PATH", "ecotrace.db") or "ecotrace.db",
             database_url=_env_alias("ECOTRACE_DATABASE_URL"),
+            db_pool_size=_parse_int_env("ECOTRACE_DB_POOL_SIZE", 5),
+            db_max_overflow=_parse_int_env("ECOTRACE_DB_MAX_OVERFLOW", 10),
             admin_token=_env_alias("ECOTRACE_ADMIN_TOKEN") or None,
             allow_open_registration=(
                 (_env_alias("ECOTRACE_ALLOW_OPEN_REGISTRATION", "false") or "false").lower()

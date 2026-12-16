@@ -7,7 +7,7 @@ PostgreSQL driver (`psycopg` or `psycopg2`) is installed.
 
 from __future__ import annotations
 
-import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -16,7 +16,7 @@ import unittest
 import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import patch
 
@@ -25,7 +25,10 @@ from fastapi.testclient import TestClient
 
 from ecotrace import ProviderAttempt, Span, TelemetryStatus, Trace
 from ecotrace.dashboard.app import create_app
+from ecotrace.exceptions import StorageError, TenantConflictError, ValidationError
 from ecotrace.platform.deployment import DeploymentConfig
+from ecotrace.platform.security import DatabaseRateLimiter
+from ecotrace.platform.store import PlatformStore, hash_password, normalize_project_slug
 from ecotrace.storage.database import DatabaseAdapter
 from ecotrace.storage.postgres import PostgresStorage
 from ecotrace.utils.sanitization import sanitize_error_message
@@ -61,9 +64,14 @@ class TestLivePostgresIntegration(unittest.TestCase):
         self._created_proj_ids: list[str] = []
         self._created_trace_ids: list[str] = []
         self._created_bucket_keys: list[str] = []
+        self._created_schemas: list[str] = []
         self._created_apps: list[Any] = []
+        self._touched_admin_token = False
+        self._pre_admin_buckets: dict[int, tuple[int, str]] = {}
         self._test_body_failed = False
         self._baseline_failure_count = self._current_failure_count()
+        if _LIVE_PG_READY:
+            self._snapshot_admin_token_buckets()
 
     def _callTestMethod(self, method: Any) -> None:
         try:
@@ -118,10 +126,58 @@ class TestLivePostgresIntegration(unittest.TestCase):
             return True
         return self._current_failure_count() > getattr(self, "_baseline_failure_count", 0)
 
-    def _track_key_bucket(self, raw_api_key: str) -> None:
-        if raw_api_key:
-            digest = hashlib.sha256(raw_api_key.encode("utf-8")).hexdigest()[:16]
-            self._created_bucket_keys.append(f"key:{digest}")
+    def _snapshot_admin_token_buckets(self) -> None:
+        db: DatabaseAdapter | None = None
+        try:
+            db = DatabaseAdapter(
+                backend="postgres",
+                dsn=self.dsn,
+                pool_size=1,
+                max_overflow=0,
+                run_migrations=False,
+            )
+            rows = db.fetchall(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = current_schema() AND table_name = 'rate_limit_buckets'"
+            )
+            if not rows:
+                return
+            admin_rows = db.fetchall(
+                "SELECT window_start, request_count, updated_at "
+                "FROM rate_limit_buckets WHERE bucket_key = ?",
+                ("admin:token",),
+            )
+            self._pre_admin_buckets = {
+                int(r["window_start"]): (int(r["request_count"]), str(r["updated_at"]))
+                for r in admin_rows
+            }
+        except Exception:
+            self._pre_admin_buckets = {}
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+    def _track_bucket_key(self, bucket_key: str) -> None:
+        if bucket_key and bucket_key not in self._created_bucket_keys:
+            self._created_bucket_keys.append(bucket_key)
+
+    def _track_key_bucket(self, key_id: str) -> None:
+        if key_id:
+            self._track_bucket_key(f"key:{key_id}")
+
+    def _track_dashboard_session_bucket(self, session_id: str) -> None:
+        if session_id:
+            self._track_bucket_key(f"sess:{session_id}")
+
+    def _track_user_session_bucket(self, session_id: str) -> None:
+        if session_id:
+            self._track_bucket_key(f"usess:{session_id}")
+
+    def _track_admin_token_bucket(self) -> None:
+        self._touched_admin_token = True
 
     def tearDown(self) -> None:
         cleanup_errors: list[str] = []
@@ -138,10 +194,77 @@ class TestLivePostgresIntegration(unittest.TestCase):
                     max_overflow=0,
                     run_migrations=False,
                 )
+                for schema_name in list(getattr(self, "_created_schemas", ())):
+                    try:
+                        db.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                    except Exception as exc:
+                        cleanup_errors.append(
+                            f"DROP SCHEMA {schema_name}: {sanitize_error_message(str(exc))}"
+                        )
+
                 rows = db.fetchall(
                     "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
                 )
                 existing = {r["table_name"] for r in rows}
+
+                def _collect_bucket_ids(sql: str, params: list[str], prefix: str) -> None:
+                    if not params:
+                        return
+                    try:
+                        for row in db.fetchall(sql, tuple(params)):
+                            val = row[0]
+                            if val:
+                                self._track_bucket_key(f"{prefix}:{val}")
+                    except Exception as exc:
+                        cleanup_errors.append(
+                            f"SELECT {prefix} buckets: {sanitize_error_message(str(exc))}"
+                        )
+
+                if "api_keys" in existing:
+                    if self._created_proj_ids:
+                        ph = ", ".join(["?"] * len(self._created_proj_ids))
+                        _collect_bucket_ids(
+                            f"SELECT key_id FROM api_keys WHERE project_id IN ({ph})",
+                            self._created_proj_ids,
+                            "key",
+                        )
+                    if self._created_org_ids:
+                        ph = ", ".join(["?"] * len(self._created_org_ids))
+                        _collect_bucket_ids(
+                            f"SELECT key_id FROM api_keys WHERE tenant_id IN ({ph})",
+                            self._created_org_ids,
+                            "key",
+                        )
+
+                if "dashboard_sessions" in existing:
+                    if self._created_proj_ids:
+                        ph = ", ".join(["?"] * len(self._created_proj_ids))
+                        _collect_bucket_ids(
+                            f"SELECT session_id FROM dashboard_sessions WHERE project_id IN ({ph})",
+                            self._created_proj_ids,
+                            "sess",
+                        )
+                    if self._created_org_ids:
+                        ph = ", ".join(["?"] * len(self._created_org_ids))
+                        _collect_bucket_ids(
+                            f"SELECT session_id FROM dashboard_sessions WHERE tenant_id IN ({ph})",
+                            self._created_org_ids,
+                            "sess",
+                        )
+
+                if "user_sessions" in existing and self._created_org_ids:
+                    ph = ", ".join(["?"] * len(self._created_org_ids))
+                    _collect_bucket_ids(
+                        f"SELECT session_id FROM user_sessions WHERE active_org_id IN ({ph})",
+                        self._created_org_ids,
+                        "usess",
+                    )
+                    _collect_bucket_ids(
+                        f"SELECT s.session_id FROM user_sessions s "
+                        f"JOIN users u ON u.user_id = s.user_id WHERE u.org_id IN ({ph})",
+                        self._created_org_ids,
+                        "usess",
+                    )
 
                 def _del_if(tbl: str, col: str, vals: list[str]) -> None:
                     if tbl in existing and vals:
@@ -152,6 +275,8 @@ class TestLivePostgresIntegration(unittest.TestCase):
                             cleanup_errors.append(f"DELETE {tbl}: {sanitize_error_message(str(exc))}")
 
                 for tbl in (
+                    "project_sdk_verifications",
+                    "dashboard_sessions",
                     "unified_events",
                     "detections",
                     "optimization_records",
@@ -163,6 +288,18 @@ class TestLivePostgresIntegration(unittest.TestCase):
                 ):
                     _del_if(tbl, "project_id", self._created_proj_ids)
 
+                for tbl, col in (
+                    ("project_sdk_verifications", "tenant_id"),
+                    ("dashboard_sessions", "tenant_id"),
+                    ("user_sessions", "active_org_id"),
+                    ("organization_memberships", "organization_id"),
+                    ("users", "org_id"),
+                    ("audit_logs", "tenant_id"),
+                    ("api_keys", "tenant_id"),
+                    ("projects", "tenant_id"),
+                ):
+                    _del_if(tbl, col, self._created_org_ids)
+
                 _del_if("organizations", "org_id", self._created_org_ids)
                 for tbl in ("provider_attempts", "spans", "request_events", "traces"):
                     _del_if(tbl, "trace_id", self._created_trace_ids)
@@ -172,6 +309,34 @@ class TestLivePostgresIntegration(unittest.TestCase):
                     except Exception as exc:
                         cleanup_errors.append(f"DELETE traces by tag: {sanitize_error_message(str(exc))}")
                 _del_if("rate_limit_buckets", "bucket_key", self._created_bucket_keys)
+
+                if "rate_limit_buckets" in existing and getattr(self, "_touched_admin_token", False):
+                    try:
+                        pre_map = getattr(self, "_pre_admin_buckets", {}) or {}
+                        cur_rows = db.fetchall(
+                            "SELECT window_start, request_count, updated_at "
+                            "FROM rate_limit_buckets WHERE bucket_key = ?",
+                            ("admin:token",),
+                        )
+                        for r in cur_rows:
+                            win = int(r["window_start"])
+                            if win not in pre_map:
+                                db.execute(
+                                    "DELETE FROM rate_limit_buckets WHERE bucket_key = ? AND window_start = ?",
+                                    ("admin:token", win),
+                                )
+                            else:
+                                prev_cnt, prev_upd = pre_map[win]
+                                if int(r["request_count"]) != prev_cnt or str(r["updated_at"]) != prev_upd:
+                                    db.execute(
+                                        "UPDATE rate_limit_buckets SET request_count = ?, updated_at = ? "
+                                        "WHERE bucket_key = ? AND window_start = ?",
+                                        (prev_cnt, prev_upd, "admin:token", win),
+                                    )
+                    except Exception as exc:
+                        cleanup_errors.append(
+                            f"cleanup admin:token buckets: {sanitize_error_message(str(exc))}"
+                        )
             except Exception as exc:
                 cleanup_errors.append(f"cleanup connection/query failed: {sanitize_error_message(str(exc))}")
             finally:
@@ -191,20 +356,29 @@ class TestLivePostgresIntegration(unittest.TestCase):
     def _new_app(
         self,
         *,
+        mode: str = "saas",
+        allow_open_registration: bool = False,
+        admin_token: str | None = "live-pg-admin",
         rate_limit_requests: int = 300,
         rate_limit_window_seconds: int = 60,
+        auth_rate_limit_requests: int = 100,
+        trusted_proxies: list[str] | None = None,
         upstream_allowlist: list[str] | None = None,
         ingestion_timeout_seconds: float = 10.0,
     ) -> Any:
         cfg = DeploymentConfig(
-            mode="saas",
+            mode=mode,
             storage_backend="postgres",
             database_url=self.dsn,
-            admin_token="live-pg-admin",
+            admin_token=admin_token,
+            allow_open_registration=allow_open_registration,
+            require_dashboard_auth=True,
             workers=2,
             rate_limit_requests=rate_limit_requests,
             rate_limit_window_seconds=rate_limit_window_seconds,
             rate_limit_backend="database",
+            auth_rate_limit_requests=auth_rate_limit_requests,
+            trusted_proxies=trusted_proxies or [],
             ingestion_timeout_seconds=ingestion_timeout_seconds,
             proxy_allowed_upstreams=upstream_allowlist or [],
         )
@@ -365,9 +539,10 @@ class TestLivePostgresIntegration(unittest.TestCase):
             key_a = org_a["api_key"]
             key_b = org_b["api_key"]
             key_tok = org_tok["api_key"]
-            self._track_key_bucket(key_a)
-            self._track_key_bucket(key_b)
-            self._track_key_bucket(key_tok)
+            self._track_admin_token_bucket()
+            self._track_key_bucket(org_a["key_record"]["key_id"])
+            self._track_key_bucket(org_b["key_record"]["key_id"])
+            self._track_key_bucket(org_tok["key_record"]["key_id"])
 
             # 6 concurrent ingestion requests across 2 app instances with quota=3
             def _ingest(idx: int) -> tuple[int, str]:
@@ -489,7 +664,8 @@ class TestLivePostgresIntegration(unittest.TestCase):
             self._created_org_ids.append(org_p["organization"]["org_id"])
             self._created_proj_ids.append(org_p["project"]["project_id"])
             key_p = org_p["api_key"]
-            self._track_key_bucket(key_p)
+            self._track_admin_token_bucket()
+            self._track_key_bucket(org_p["key_record"]["key_id"])
 
             async def _fake_send(
                 self_client: httpx.AsyncClient, request: httpx.Request, **kwargs: Any
@@ -574,7 +750,8 @@ class TestLivePostgresIntegration(unittest.TestCase):
             self._created_org_ids.append(org["organization"]["org_id"])
             self._created_proj_ids.append(org["project"]["project_id"])
             key_rl = org["api_key"]
-            self._track_key_bucket(key_rl)
+            self._track_admin_token_bucket()
+            self._track_key_bucket(org["key_record"]["key_id"])
 
             def _hit(idx: int) -> int:
                 cli = c1 if idx % 2 == 0 else c2
@@ -611,8 +788,9 @@ class TestLivePostgresIntegration(unittest.TestCase):
             self._created_proj_ids.extend([org_a["project"]["project_id"], org_b["project"]["project_id"]])
             key_a = org_a["api_key"]
             key_b = org_b["api_key"]
-            self._track_key_bucket(key_a)
-            self._track_key_bucket(key_b)
+            self._track_admin_token_bucket()
+            self._track_key_bucket(org_a["key_record"]["key_id"])
+            self._track_key_bucket(org_b["key_record"]["key_id"])
 
             # Ingest 22 events into Org A in a single batch (20+ for P99, mixed reported+estimated cost,
             # 2 unhashed events, and 2 exact-duplicate prompt events)
@@ -739,6 +917,8 @@ class TestLivePostgresIntegration(unittest.TestCase):
             admin_key = org["api_key"]
             self._created_org_ids.append(org_id)
             self._created_proj_ids.append(proj_id)
+            self._track_admin_token_bucket()
+            self._track_key_bucket(org["key_record"]["key_id"])
 
             # Verify bounded statement_timeout is active on live PG connections
             row = app.state.db.fetchone("SHOW statement_timeout")
@@ -747,6 +927,7 @@ class TestLivePostgresIntegration(unittest.TestCase):
             # Session + CSRF key creation & listing
             sess_res = c.post("/api/v1/auth/session", headers={"X-API-Key": admin_key})
             self.assertEqual(sess_res.status_code, 200)
+            self._track_dashboard_session_bucket(sess_res.json()["session_id"])
             csrf = sess_res.json()["csrf_token"]
 
             self.assertEqual(
@@ -776,6 +957,1614 @@ class TestLivePostgresIntegration(unittest.TestCase):
                 self.assertEqual(fail_res.status_code, 500)
             keys_after = len(c.get("/api/v1/projects/keys").json()["keys"])
             self.assertEqual(keys_after, keys_before)
+        finally:
+            self._close_app(app)
+
+    def _new_isolated_client(
+        self,
+        app: Any,
+        *,
+        slot: int = 1,
+        raise_server_exceptions: bool = True,
+    ) -> tuple[TestClient, str]:
+        """Build a TestClient with a unique test-owned X-Forwarded-For IPv6 address and track its buckets."""
+        ip = str(
+            ipaddress.ip_address(
+                f"2001:db8:{self.run_tag[:4]}:{self.run_tag[4:8]}::{slot:x}"
+            )
+        )
+        self._track_bucket_key(f"ip:{ip}")
+        self._track_bucket_key(f"auth_ip:{ip}")
+        client = TestClient(
+            app,
+            client=("127.0.0.1", 50000 + slot),
+            headers={"X-Forwarded-For": ip},
+            raise_server_exceptions=raise_server_exceptions,
+        )
+        return client, ip
+
+    def _create_isolated_schema(self, prefix: str) -> tuple[str, Any]:
+        """Create a disposable PostgreSQL schema inside the connected database and return (name, connect_fn)."""
+        import psycopg
+
+        schema_name = f"adomo_mig_{prefix}_{self.run_tag}"
+        with psycopg.connect(self.dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f'CREATE SCHEMA "{schema_name}"')
+            conn.commit()
+        self._created_schemas.append(schema_name)
+
+        def _connect_schema(dsn_arg: str) -> Any:
+            conn = psycopg.connect(dsn_arg, options=f"-c search_path={schema_name}")
+            with conn.cursor() as cur:
+                cur.execute("SET statement_timeout = 120000")
+            conn.commit()
+            return conn
+
+        return schema_name, _connect_schema
+
+    def test_live_pg_c2_member_key_escalation_and_cross_project_isolation(self) -> None:
+        app = self._new_app(trusted_proxies=["127.0.0.1/32"])
+        client, _ = self._new_isolated_client(app, slot=1)
+        try:
+            owner_res = client.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": f"c2-owner-{self.run_tag}@example.com",
+                    "password": "StrongPass123",
+                    "name": "C2 Owner",
+                    "organization_name": f"C2 PG Org {self.run_tag}",
+                },
+            )
+            self.assertEqual(owner_res.status_code, 200, owner_res.text)
+            owner_data = owner_res.json()
+            owner_csrf = owner_data["csrf_token"]
+            org_id = owner_data["active_organization"]["org_id"]
+            self._created_org_ids.append(org_id)
+            self._track_user_session_bucket(owner_data["session_id"])
+
+            p1 = client.post(
+                "/api/v1/projects",
+                headers={"X-CSRF-Token": owner_csrf},
+                json={"name": f"C2 Project One {self.run_tag}"},
+            ).json()["project"]["project_id"]
+            p2 = client.post(
+                "/api/v1/projects",
+                headers={"X-CSRF-Token": owner_csrf},
+                json={"name": f"C2 Project Two {self.run_tag}"},
+            ).json()["project"]["project_id"]
+            self._created_proj_ids.extend([p1, p2])
+
+            adm_key_res = client.post(
+                f"/api/v1/projects/{p1}/keys",
+                headers={"X-CSRF-Token": owner_csrf},
+                json={"name": "owner-admin-key", "scopes": ["admin", "ingest", "dashboard"]},
+            )
+            self.assertEqual(adm_key_res.status_code, 200, adm_key_res.text)
+            adm_key_id = adm_key_res.json()["key_record"]["key_id"]
+            self._track_key_bucket(adm_key_id)
+
+            store = app.state.platform_store
+            with store.transaction() as conn:
+                store.create_user(
+                    org_id=org_id,
+                    email=f"c2-member-{self.run_tag}@example.com",
+                    password_hash=hash_password("MemberPass123"),
+                    role="member",
+                    conn=conn,
+                )
+                store.create_user(
+                    org_id=org_id,
+                    email=f"c2-admin-{self.run_tag}@example.com",
+                    password_hash=hash_password("AdminPass123"),
+                    role="admin",
+                    conn=conn,
+                )
+
+            # Rival organization + project for cross-tenant boundary check
+            client.cookies.clear()
+            rival_res = client.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": f"c2-rival-{self.run_tag}@example.com",
+                    "password": "StrongPass123",
+                    "name": "Rival Owner",
+                    "organization_name": f"Rival PG Org {self.run_tag}",
+                },
+            )
+            self.assertEqual(rival_res.status_code, 200, rival_res.text)
+            rival_data = rival_res.json()
+            self._created_org_ids.append(rival_data["active_organization"]["org_id"])
+            self._track_user_session_bucket(rival_data["session_id"])
+            rival_proj = client.post(
+                "/api/v1/projects",
+                headers={"X-CSRF-Token": rival_data["csrf_token"]},
+                json={"name": f"Rival Project {self.run_tag}"},
+            ).json()["project"]["project_id"]
+            self._created_proj_ids.append(rival_proj)
+
+            # Log in as organization member
+            client.cookies.clear()
+            m_login = client.post(
+                "/api/v1/auth/login",
+                json={
+                    "email": f"c2-member-{self.run_tag}@example.com",
+                    "password": "MemberPass123",
+                },
+            )
+            self.assertEqual(m_login.status_code, 200, m_login.text)
+            self._track_user_session_bucket(m_login.json()["session_id"])
+            m_csrf = m_login.json()["csrf_token"]
+
+            # 1. Member cannot mint admin-scoped keys via either route
+            for url in (f"/api/v1/projects/{p1}/keys", f"/api/v1/projects/keys?project_id={p1}"):
+                for bad_scopes in (["admin"], ["ingest", "admin"]):
+                    r_esc = client.post(
+                        url,
+                        headers={"X-CSRF-Token": m_csrf},
+                        json={"name": "escalate", "scopes": bad_scopes},
+                    )
+                    self.assertEqual(r_esc.status_code, 403, r_esc.text)
+
+            # Verify no extra keys persisted in PostgreSQL
+            self.assertEqual(len(store.list_api_keys(p1, tenant_id=org_id)), 1)
+
+            # 2. Member cannot rotate or revoke owner's admin-scoped key
+            self.assertEqual(
+                client.post(
+                    f"/api/v1/projects/{p1}/keys/{adm_key_id}/rotate",
+                    headers={"X-CSRF-Token": m_csrf},
+                    json={"revoke_old": True},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.delete(
+                    f"/api/v1/projects/{p1}/keys/{adm_key_id}",
+                    headers={"X-CSRF-Token": m_csrf},
+                ).status_code,
+                403,
+            )
+            adm_rec_db = store.get_api_key(adm_key_id, project_id=p1, tenant_id=org_id)
+            self.assertIsNotNone(adm_rec_db)
+            assert adm_rec_db is not None
+            self.assertFalse(adm_rec_db.revoked)
+
+            # 3. Member can create a non-admin SDK key on p1, and it cannot mutate p2 or org resources
+            m_sdk_res = client.post(
+                f"/api/v1/projects/{p1}/keys",
+                headers={"X-CSRF-Token": m_csrf},
+                json={"name": "member-sdk", "scopes": ["ingest", "dashboard"]},
+            )
+            self.assertEqual(m_sdk_res.status_code, 200, m_sdk_res.text)
+            m_sdk_key = m_sdk_res.json()["api_key"]
+            self._track_key_bucket(m_sdk_res.json()["key_record"]["key_id"])
+
+            self.assertEqual(
+                client.patch(
+                    f"/api/v1/projects/{p2}",
+                    headers={"X-API-Key": m_sdk_key},
+                    json={"name": "Cross Project Hijack"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.delete(
+                    f"/api/v1/projects/{p2}",
+                    headers={"X-API-Key": m_sdk_key},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/v1/organizations/projects",
+                    headers={"X-API-Key": m_sdk_key},
+                    json={"name": "Unauthorized Org Proj"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/v1/organizations/users",
+                    headers={"X-API-Key": m_sdk_key},
+                    json={"email": f"rogue-{self.run_tag}@example.com", "role": "owner"},
+                ).status_code,
+                403,
+            )
+
+            # 4. Member session cannot delete p1 or touch cross-org projects
+            self.assertEqual(
+                client.delete(
+                    f"/api/v1/projects/{p1}",
+                    headers={"X-CSRF-Token": m_csrf},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.patch(
+                    f"/api/v1/projects/{rival_proj}",
+                    headers={"X-CSRF-Token": m_csrf},
+                    json={"name": "Cross Org Hijack"},
+                ).status_code,
+                404,
+            )
+
+            # 5. Authorized org admin CAN create, rotate (cascading dashboard session revocation), and revoke admin keys
+            client.cookies.clear()
+            a_login = client.post(
+                "/api/v1/auth/login",
+                json={
+                    "email": f"c2-admin-{self.run_tag}@example.com",
+                    "password": "AdminPass123",
+                },
+            )
+            self.assertEqual(a_login.status_code, 200, a_login.text)
+            self._track_user_session_bucket(a_login.json()["session_id"])
+            a_csrf = a_login.json()["csrf_token"]
+
+            a_create = client.post(
+                f"/api/v1/projects/{p1}/keys",
+                headers={"X-CSRF-Token": a_csrf},
+                json={"name": "admin-created", "scopes": ["admin", "ingest", "dashboard"]},
+            )
+            self.assertEqual(a_create.status_code, 200, a_create.text)
+            a_kid = a_create.json()["key_record"]["key_id"]
+            a_raw = a_create.json()["api_key"]
+            self._track_key_bucket(a_kid)
+
+            # Bind a dashboard session to a_raw so we can verify rotation revokes it in PG
+            dash_cli, _ = self._new_isolated_client(app, slot=2)
+            d_sess = dash_cli.post("/api/v1/auth/session", headers={"X-API-Key": a_raw})
+            self.assertEqual(d_sess.status_code, 200, d_sess.text)
+            d_sid = d_sess.json()["session_id"]
+            self._track_dashboard_session_bucket(d_sid)
+
+            a_rot = client.post(
+                f"/api/v1/projects/{p1}/keys/{a_kid}/rotate",
+                headers={"X-CSRF-Token": a_csrf},
+                json={"revoke_old": True},
+            )
+            self.assertEqual(a_rot.status_code, 200, a_rot.text)
+            a_new_kid = a_rot.json()["key_record"]["key_id"]
+            self._track_key_bucket(a_new_kid)
+            self.assertEqual(a_rot.json()["key_record"]["rotated_from_key_id"], a_kid)
+
+            old_row = store.get_api_key(a_kid, project_id=p1, tenant_id=org_id)
+            self.assertIsNotNone(old_row)
+            assert old_row is not None
+            self.assertTrue(old_row.revoked)
+            ds_row = app.state.db.fetchone(
+                "SELECT revoked FROM dashboard_sessions WHERE session_id = ?", (d_sid,)
+            )
+            self.assertEqual(int(ds_row["revoked"]), 1)
+
+            a_rev = client.delete(
+                f"/api/v1/projects/{p1}/keys/{a_new_kid}",
+                headers={"X-CSRF-Token": a_csrf},
+            )
+            self.assertEqual(a_rev.status_code, 200, a_rev.text)
+            new_row = store.get_api_key(a_new_kid, project_id=p1, tenant_id=org_id)
+            self.assertIsNotNone(new_row)
+            assert new_row is not None
+            self.assertTrue(new_row.revoked)
+
+            audit_actions = [a.action for a in store.list_audit_logs(org_id, project_id=p1)]
+            self.assertIn("api_key.created", audit_actions)
+            self.assertIn("api_key.rotated", audit_actions)
+            self.assertIn("api_key.revoked", audit_actions)
+        finally:
+            self._close_app(app)
+
+    def test_live_pg_h2_credential_manipulation_rate_limit_and_shared_db_buckets(self) -> None:
+        app_admin = self._new_app(rate_limit_requests=300, trusted_proxies=["127.0.0.1/32"])
+        app1 = self._new_app(
+            rate_limit_requests=3,
+            rate_limit_window_seconds=60,
+            trusted_proxies=["127.0.0.1/32"],
+            upstream_allowlist=["mock.upstream.local"],
+        )
+        app2 = self._new_app(
+            rate_limit_requests=3,
+            rate_limit_window_seconds=60,
+            trusted_proxies=["127.0.0.1/32"],
+        )
+        c_admin, _ = self._new_isolated_client(app_admin, slot=10)
+        c1, ip1 = self._new_isolated_client(app1, slot=11)
+        c2, _ = self._new_isolated_client(app2, slot=11)  # Same IP across 2 instances
+        c1_parity, ip2 = self._new_isolated_client(app1, slot=12)
+        try:
+            with patch("ecotrace.platform.security.time.time", return_value=1_800_000_030.0):
+                self._track_admin_token_bucket()
+                org = c_admin.post(
+                    "/api/v1/organizations",
+                    headers={"X-Admin-Token": "live-pg-admin"},
+                    json={"name": f"H2 PG Org {self.run_tag}"},
+                ).json()
+                self._created_org_ids.append(org["organization"]["org_id"])
+                self._created_proj_ids.append(org["project"]["project_id"])
+                valid_key = org["api_key"]
+                key_id = org["key_record"]["key_id"]
+                self._track_key_bucket(key_id)
+
+                # Verify admin:token bucket was persisted in PostgreSQL
+                adm_bucket = app_admin.state.db.fetchone(
+                    "SELECT request_count FROM rate_limit_buckets WHERE bucket_key = ? AND window_start = ?",
+                    ("admin:token", 1_800_000_000),
+                )
+                self.assertIsNotNone(adm_bucket)
+                self.assertGreaterEqual(int(adm_bucket["request_count"]), 1)
+
+                # 1. Rotating forged credentials/cookies across app1 & app2 hits the same ip:<ip1> bucket
+                fake_attempts = [
+                    {"headers": {"X-API-Key": f"et_live_fake_{self.run_tag}_1"}},
+                    {"headers": {"X-EcoTrace-Key": f"et_live_fake_{self.run_tag}_2"}},
+                    {"headers": {"Authorization": f"Bearer et_live_fake_{self.run_tag}_3"}},
+                    {"headers": {"X-Adomo-Key": f"et_live_fake_{self.run_tag}_4"}},
+                    {"headers": {"X-Admin-Token": "wrong-admin-token-5"}},
+                ]
+                statuses = []
+                for idx, req_kw in enumerate(fake_attempts):
+                    cli = c1 if idx % 2 == 0 else c2
+                    if idx == 4:
+                        cli.cookies.set("adomo_session", f"adomo_sess_forged_{self.run_tag}")
+                    r = cli.get("/api/v1/projects/me", **req_kw)
+                    statuses.append(r.status_code)
+
+                self.assertEqual(statuses[:3], [401, 401, 401])
+                self.assertEqual(statuses[3], 429)
+                self.assertEqual(statuses[4], 429)
+
+                ip_row = app1.state.db.fetchone(
+                    "SELECT request_count FROM rate_limit_buckets WHERE bucket_key = ? AND window_start = ?",
+                    (f"ip:{ip1}", 1_800_000_000),
+                )
+                self.assertIsNotNone(ip_row)
+                self.assertEqual(int(ip_row["request_count"]), 4)
+                fake_key_rows = app1.state.db.fetchall(
+                    "SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key LIKE ?",
+                    (f"key:%fake_{self.run_tag}%",),
+                )
+                self.assertEqual(fake_key_rows, [])
+
+                # 2. Valid key gets its own key:{key_id} bucket across instances (not blocked by ip1 exhaustion)
+                c1.cookies.clear()
+                c2.cookies.clear()
+                self.assertEqual(
+                    c1.get("/api/v1/projects/me", headers={"X-API-Key": valid_key}).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    c2.get("/api/v1/projects/me", headers={"X-EcoTrace-Key": f"  {valid_key}  "}).status_code,
+                    200,
+                )
+                # Whitespace-only X-API-Key falls through to X-Adomo-Key on the same key:{key_id} bucket
+                self.assertEqual(
+                    c1.get(
+                        "/api/v1/projects/me",
+                        headers={"X-API-Key": "   \t  ", "X-Adomo-Key": valid_key},
+                    ).status_code,
+                    200,
+                )
+                # 4th valid request across instances hits 429 on shared key:{key_id} bucket
+                self.assertEqual(
+                    c2.get(
+                        "/api/v1/projects/me",
+                        headers={"Authorization": f"Bearer {valid_key}"},
+                    ).status_code,
+                    429,
+                )
+                key_row = app1.state.db.fetchone(
+                    "SELECT request_count FROM rate_limit_buckets WHERE bucket_key = ? AND window_start = ?",
+                    (f"key:{key_id}", 1_800_000_000),
+                )
+                self.assertIsNotNone(key_row)
+                self.assertEqual(int(key_row["request_count"]), 4)
+
+                # 3. Invalid primary X-API-Key + valid secondary X-EcoTrace-Key fails closed (401)
+                # on both platform API and proxy without touching key:{key_id}
+                res_bad_pri = c1_parity.get(
+                    "/api/v1/projects/me",
+                    headers={"X-API-Key": "et_live_invalid_primary", "X-EcoTrace-Key": valid_key},
+                )
+                self.assertEqual(res_bad_pri.status_code, 401)
+                res_proxy_bad = c1_parity.post(
+                    "/v1/chat/completions",
+                    headers={
+                        "X-API-Key": "et_live_invalid_primary",
+                        "X-EcoTrace-Key": valid_key,
+                        "X-Upstream-Authorization": "Bearer sk-upstream",
+                    },
+                    json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                self.assertEqual(res_proxy_bad.status_code, 401)
+                ip2_row = app1.state.db.fetchone(
+                    "SELECT request_count FROM rate_limit_buckets WHERE bucket_key = ? AND window_start = ?",
+                    (f"ip:{ip2}", 1_800_000_000),
+                )
+                self.assertIsNotNone(ip2_row)
+                self.assertEqual(int(ip2_row["request_count"]), 2)
+
+            # 4. Deterministic PostgreSQL DatabaseRateLimiter window rollover
+            det_bucket = f"key:det_{self.run_tag}"
+            self._track_bucket_key(det_bucket)
+            base_win = 1_700_000_040
+            clock = {"now": float(base_win + 59)}
+            limiter = DatabaseRateLimiter(app1.state.db, limit=3, window_seconds=60)
+            with patch("ecotrace.platform.security.time.time", side_effect=lambda: clock["now"]):
+                self.assertEqual(limiter.check(det_bucket), (True, 2, 1))
+                self.assertEqual(limiter.check(det_bucket), (True, 1, 1))
+                self.assertEqual(limiter.check(det_bucket), (True, 0, 1))
+                clock["now"] = float(base_win + 59.9)
+                self.assertEqual(limiter.check(det_bucket), (False, 0, 1))
+
+                clock["now"] = float(base_win + 60)
+                self.assertEqual(limiter.check(det_bucket), (True, 2, 60))
+                self.assertEqual(limiter.check(det_bucket), (True, 1, 60))
+                self.assertEqual(limiter.check(det_bucket), (True, 0, 60))
+                self.assertEqual(limiter.check(det_bucket), (False, 0, 60))
+        finally:
+            self._close_app(app_admin)
+            self._close_app(app1)
+            self._close_app(app2)
+
+    def test_live_pg_h5_dual_session_cookies_csrf_logout_and_atomicity(self) -> None:
+        app = self._new_app(trusted_proxies=["127.0.0.1/32"])
+        client, _ = self._new_isolated_client(app, slot=20)
+        try:
+            store = app.state.platform_store
+            self._track_admin_token_bucket()
+            org_res = client.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"H5 Dash Org {self.run_tag}"},
+            )
+            self.assertEqual(org_res.status_code, 200, org_res.text)
+            org = org_res.json()
+            self._created_org_ids.append(org["organization"]["org_id"])
+            self._created_proj_ids.append(org["project"]["project_id"])
+            legacy_api_key = org["api_key"]
+            legacy_key_id = org["key_record"]["key_id"]
+            self._track_key_bucket(legacy_key_id)
+
+            # 1. Create dashboard session (adomo_session)
+            dash_res = client.post("/api/v1/auth/session", headers={"X-API-Key": legacy_api_key})
+            self.assertEqual(dash_res.status_code, 200, dash_res.text)
+            dash_sid = dash_res.json()["session_id"]
+            dash_csrf = dash_res.json()["csrf_token"]
+            dash_cookie = client.cookies.get("adomo_session", "")
+            self._track_dashboard_session_bucket(dash_sid)
+            self.assertEqual(client.get("/api/v1/auth/session").json()["session_type"], "api_key")
+
+            # 2. Sign up user in same browser (adomo_user_session + adomo_session coexist)
+            user_signup = client.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": f"h5-dual-{self.run_tag}@example.com",
+                    "password": "StrongPass123",
+                    "name": "Dual User",
+                    "organization_name": f"H5 User Org {self.run_tag}",
+                },
+            )
+            self.assertEqual(user_signup.status_code, 200, user_signup.text)
+            u_data = user_signup.json()
+            u_org_id = u_data["active_organization"]["org_id"]
+            u_uid = u_data["user"]["user_id"]
+            u_sid = u_data["session_id"]
+            u_csrf = u_data["csrf_token"]
+            u_cookie = client.cookies.get("adomo_user_session", "")
+            self._created_org_ids.append(u_org_id)
+            self._track_user_session_bucket(u_sid)
+
+            client.cookies.set("adomo_session", dash_cookie)
+            client.cookies.set("adomo_user_session", u_cookie)
+
+            # /auth/me and /auth/session agree on session_type='user' and user CSRF
+            me = client.get("/api/v1/auth/me").json()
+            sess = client.get("/api/v1/auth/session").json()
+            self.assertEqual(sess["session_type"], "user")
+            self.assertEqual(sess["csrf_token"], me["csrf_token"])
+            self.assertEqual(sess["csrf_token"], u_csrf)
+
+            # State-changing request rejects dash_csrf (403) and accepts user_csrf (200)
+            self.assertEqual(
+                client.post(
+                    "/api/v1/projects",
+                    headers={"X-CSRF-Token": dash_csrf},
+                    json={"name": "Wrong CSRF Project"},
+                ).status_code,
+                403,
+            )
+            ok_proj = client.post(
+                "/api/v1/projects",
+                headers={"X-CSRF-Token": u_csrf},
+                json={"name": f"Dual Cookie Proj {self.run_tag}"},
+            )
+            self.assertEqual(ok_proj.status_code, 200, ok_proj.text)
+            self._created_proj_ids.append(ok_proj.json()["project"]["project_id"])
+
+            # Wrong CSRF or header bypass on logout/delete leaves BOTH sessions active in PostgreSQL
+            for bypass_hdrs in (
+                {"X-CSRF-Token": dash_csrf},
+                {"Authorization": "Bearer arbitrary"},
+                {"X-API-Key": legacy_api_key},
+            ):
+                self.assertEqual(
+                    client.post("/api/v1/auth/logout", headers=bypass_hdrs).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.delete("/api/v1/auth/session", headers=bypass_hdrs).status_code,
+                    403,
+                )
+                self.assertIsNotNone(store.verify_user_session(u_cookie))
+                self.assertIsNotNone(store.verify_dashboard_session(dash_cookie))
+
+            # 3. Atomic transaction rollback: simulated audit log failure rolls back BOTH revocations in PostgreSQL
+            with patch.object(store, "record_audit_log", side_effect=RuntimeError("pg logout failure")):
+                with self.assertRaises(RuntimeError):
+                    client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": u_csrf})
+            u_row_rb = app.state.db.fetchone(
+                "SELECT revoked FROM user_sessions WHERE session_id = ?", (u_sid,)
+            )
+            d_row_rb = app.state.db.fetchone(
+                "SELECT revoked FROM dashboard_sessions WHERE session_id = ?", (dash_sid,)
+            )
+            self.assertEqual(int(u_row_rb["revoked"]), 0)
+            self.assertEqual(int(d_row_rb["revoked"]), 0)
+
+            # Store-level transaction rollback for revoke_dashboard_session
+            with self.assertRaises(RuntimeError):
+                with store.transaction() as tx_conn:
+                    self.assertTrue(store.revoke_dashboard_session(dash_cookie, conn=tx_conn))
+                    raise RuntimeError("pg store rollback")
+            self.assertIsNotNone(store.verify_dashboard_session(dash_cookie))
+
+            # 4. Valid POST /auth/logout revokes BOTH sessions in PostgreSQL, logs audit event, clears cookies
+            r_out = client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": u_csrf})
+            self.assertEqual(r_out.status_code, 200)
+            set_cookies = "\n".join(r_out.headers.get_list("set-cookie"))
+            self.assertIn("adomo_user_session=", set_cookies)
+            self.assertIn("adomo_session=", set_cookies)
+
+            u_row_rev = app.state.db.fetchone(
+                "SELECT revoked FROM user_sessions WHERE session_id = ?", (u_sid,)
+            )
+            d_row_rev = app.state.db.fetchone(
+                "SELECT revoked FROM dashboard_sessions WHERE session_id = ?", (dash_sid,)
+            )
+            self.assertEqual(int(u_row_rev["revoked"]), 1)
+            self.assertEqual(int(d_row_rev["revoked"]), 1)
+            audit_out = app.state.db.fetchone(
+                "SELECT action FROM audit_logs WHERE tenant_id = ? AND actor_key_id = ? AND action = 'user.logged_out'",
+                (u_org_id, u_uid),
+            )
+            self.assertIsNotNone(audit_out)
+
+            # Replaying revoked cookies fails
+            client.cookies.clear()
+            client.cookies.set("adomo_user_session", u_cookie)
+            self.assertEqual(client.get("/api/v1/auth/me").status_code, 401)
+            client.cookies.clear()
+            client.cookies.set("adomo_session", dash_cookie)
+            self.assertEqual(client.get("/api/v1/projects/me").status_code, 401)
+
+            # 5. Dual-session DELETE /api/v1/auth/session revokes both & clears cookies
+            client.cookies.clear()
+            l2 = client.post(
+                "/api/v1/auth/login",
+                json={"email": f"h5-dual-{self.run_tag}@example.com", "password": "StrongPass123"},
+            )
+            self.assertEqual(l2.status_code, 200, l2.text)
+            u_sid2 = l2.json()["session_id"]
+            u_csrf2 = l2.json()["csrf_token"]
+            u_cookie2 = client.cookies.get("adomo_user_session", "")
+            self._track_user_session_bucket(u_sid2)
+
+            d2 = client.post("/api/v1/auth/session", headers={"X-API-Key": legacy_api_key})
+            self.assertEqual(d2.status_code, 200, d2.text)
+            d_sid2 = d2.json()["session_id"]
+            d_cookie2 = client.cookies.get("adomo_session", "")
+            self._track_dashboard_session_bucket(d_sid2)
+
+            client.cookies.set("adomo_user_session", u_cookie2)
+            client.cookies.set("adomo_session", d_cookie2)
+            del_res = client.delete("/api/v1/auth/session", headers={"X-CSRF-Token": u_csrf2})
+            self.assertEqual(del_res.status_code, 200)
+            self.assertFalse(client.get("/api/v1/auth/session").json()["authenticated"])
+            self.assertIsNone(store.verify_user_session(u_cookie2))
+            self.assertIsNone(store.verify_dashboard_session(d_cookie2))
+
+            # 6. Read-only rate-limit cookie check (cleanup_invalid=False) does not revoke invalid sessions in PG
+            client.cookies.clear()
+            l3 = client.post(
+                "/api/v1/auth/login",
+                json={"email": f"h5-dual-{self.run_tag}@example.com", "password": "StrongPass123"},
+            )
+            u_sid3 = l3.json()["session_id"]
+            u_tok3 = client.cookies.get("adomo_user_session", "")
+            self._track_user_session_bucket(u_sid3)
+
+            d3 = client.post("/api/v1/auth/session", headers={"X-API-Key": legacy_api_key})
+            d_sid3 = d3.json()["session_id"]
+            d_tok3 = client.cookies.get("adomo_session", "")
+            self._track_dashboard_session_bucket(d_sid3)
+
+            app.state.db.execute("UPDATE users SET is_active = 0 WHERE user_id = ?", (u_uid,))
+            past_iso = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+            app.state.db.execute(
+                "UPDATE api_keys SET expires_at = ? WHERE key_id = ?",
+                (past_iso, legacy_key_id),
+            )
+
+            # Middleware runs _verify_rate_limit_identity(cleanup_invalid=False) before /sdk/verify (401)
+            client.cookies.clear()
+            client.cookies.set("adomo_user_session", u_tok3)
+            self.assertEqual(client.post("/api/v1/sdk/verify").status_code, 401)
+            self.assertEqual(
+                int(
+                    app.state.db.fetchone(
+                        "SELECT revoked FROM user_sessions WHERE session_id = ?", (u_sid3,)
+                    )["revoked"]
+                ),
+                0,
+            )
+            client.cookies.clear()
+            client.cookies.set("adomo_session", d_tok3)
+            self.assertEqual(client.post("/api/v1/sdk/verify").status_code, 401)
+            self.assertEqual(
+                int(
+                    app.state.db.fetchone(
+                        "SELECT revoked FROM dashboard_sessions WHERE session_id = ?", (d_sid3,)
+                    )["revoked"]
+                ),
+                0,
+            )
+
+            # Normal auth endpoints still revoke invalid sessions in PG
+            client.cookies.clear()
+            client.cookies.set("adomo_user_session", u_tok3)
+            self.assertEqual(client.get("/api/v1/auth/me").status_code, 401)
+            self.assertEqual(
+                int(
+                    app.state.db.fetchone(
+                        "SELECT revoked FROM user_sessions WHERE session_id = ?", (u_sid3,)
+                    )["revoked"]
+                ),
+                1,
+            )
+            client.cookies.clear()
+            client.cookies.set("adomo_session", d_tok3)
+            self.assertEqual(client.get("/api/v1/projects/me").status_code, 401)
+            self.assertEqual(
+                int(
+                    app.state.db.fetchone(
+                        "SELECT revoked FROM dashboard_sessions WHERE session_id = ?", (d_sid3,)
+                    )["revoked"]
+                ),
+                1,
+            )
+        finally:
+            self._close_app(app)
+
+    def test_live_pg_h7_self_hosted_open_registration_enforcement(self) -> None:
+        # 1. self_hosted + allow_open_registration=False -> blocks /auth/signup (403) without DB writes
+        app_closed = self._new_app(
+            mode="self_hosted",
+            allow_open_registration=False,
+            trusted_proxies=["127.0.0.1/32"],
+        )
+        c_closed, _ = self._new_isolated_client(app_closed, slot=30)
+        try:
+            blocked_email = f"h7-blocked-{self.run_tag}@selfhosted.local"
+            r_block = c_closed.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": blocked_email,
+                    "password": "StrongPassword123",
+                    "organization_name": f"H7 Blocked {self.run_tag}",
+                },
+            )
+            self.assertEqual(r_block.status_code, 403)
+            self.assertIn("disabled", r_block.text.lower())
+            self.assertIsNone(app_closed.state.platform_store.get_user_by_email(blocked_email))
+
+            # Admin provisioning still works and persists in PG
+            self._track_admin_token_bucket()
+            r_adm_org = c_closed.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"H7 Admin Org {self.run_tag}"},
+            )
+            self.assertEqual(r_adm_org.status_code, 200, r_adm_org.text)
+            adm_org = r_adm_org.json()
+            self._created_org_ids.append(adm_org["organization"]["org_id"])
+            self._created_proj_ids.append(adm_org["project"]["project_id"])
+            self._track_key_bucket(adm_org["key_record"]["key_id"])
+        finally:
+            self._close_app(app_closed)
+
+        # 2. self_hosted + allow_open_registration=True -> allows /auth/signup & persists in PG
+        app_open = self._new_app(
+            mode="self_hosted",
+            allow_open_registration=True,
+            trusted_proxies=["127.0.0.1/32"],
+        )
+        c_open, _ = self._new_isolated_client(app_open, slot=31)
+        try:
+            allowed_email = f"h7-allowed-{self.run_tag}@selfhosted.local"
+            r_open = c_open.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": allowed_email,
+                    "password": "StrongPassword123",
+                    "organization_name": f"H7 Open Org {self.run_tag}",
+                },
+            )
+            self.assertEqual(r_open.status_code, 200, r_open.text)
+            self._created_org_ids.append(r_open.json()["active_organization"]["org_id"])
+            self._track_user_session_bucket(r_open.json()["session_id"])
+            self.assertIsNotNone(app_open.state.platform_store.get_user_by_email(allowed_email))
+        finally:
+            self._close_app(app_open)
+
+        # 3. saas + allow_open_registration=False -> customer /auth/signup remains enabled
+        app_saas = self._new_app(
+            mode="saas",
+            allow_open_registration=False,
+            trusted_proxies=["127.0.0.1/32"],
+        )
+        c_saas, _ = self._new_isolated_client(app_saas, slot=32)
+        try:
+            saas_email = f"h7-saas-{self.run_tag}@saas.ai"
+            r_saas = c_saas.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": saas_email,
+                    "password": "StrongPassword123",
+                    "organization_name": f"H7 SaaS Org {self.run_tag}",
+                },
+            )
+            self.assertEqual(r_saas.status_code, 200, r_saas.text)
+            self._created_org_ids.append(r_saas.json()["active_organization"]["org_id"])
+            self._track_user_session_bucket(r_saas.json()["session_id"])
+            self.assertIsNotNone(app_saas.state.platform_store.get_user_by_email(saas_email))
+        finally:
+            self._close_app(app_saas)
+
+    def test_live_pg_m6_audit_logs_rbac_and_api_key_header_parity(self) -> None:
+        app = self._new_app(trusted_proxies=["127.0.0.1/32"])
+        client, _ = self._new_isolated_client(app, slot=40)
+        try:
+            owner_res = client.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": f"m6-owner-{self.run_tag}@example.com",
+                    "password": "StrongPass123",
+                    "name": "M6 Owner",
+                    "organization_name": f"M6 PG Org {self.run_tag}",
+                },
+            )
+            self.assertEqual(owner_res.status_code, 200, owner_res.text)
+            owner_data = owner_res.json()
+            owner_csrf = owner_data["csrf_token"]
+            org_id = owner_data["active_organization"]["org_id"]
+            self._created_org_ids.append(org_id)
+            self._track_user_session_bucket(owner_data["session_id"])
+
+            proj_id = client.post(
+                "/api/v1/projects",
+                headers={"X-CSRF-Token": owner_csrf},
+                json={"name": f"M6 Project {self.run_tag}"},
+            ).json()["project"]["project_id"]
+            self._created_proj_ids.append(proj_id)
+
+            adm_key_res = client.post(
+                f"/api/v1/projects/{proj_id}/keys",
+                headers={"X-CSRF-Token": owner_csrf},
+                json={"name": "m6-admin-key", "scopes": ["admin", "ingest", "dashboard"]},
+            ).json()
+            adm_key = adm_key_res["api_key"]
+            self._track_key_bucket(adm_key_res["key_record"]["key_id"])
+
+            # Create a second org/project to verify cross-tenant audit denial
+            client.cookies.clear()
+            other_res = client.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": f"m6-other-{self.run_tag}@example.com",
+                    "password": "StrongPass123",
+                    "name": "M6 Other",
+                    "organization_name": f"M6 Other Org {self.run_tag}",
+                },
+            )
+            self.assertEqual(other_res.status_code, 200, other_res.text)
+            self._created_org_ids.append(other_res.json()["active_organization"]["org_id"])
+            self._track_user_session_bucket(other_res.json()["session_id"])
+            other_proj = client.post(
+                "/api/v1/projects",
+                headers={"X-CSRF-Token": other_res.json()["csrf_token"]},
+                json={"name": f"M6 Other Proj {self.run_tag}"},
+            ).json()["project"]["project_id"]
+            self._created_proj_ids.append(other_proj)
+
+            store = app.state.platform_store
+            with store.transaction() as conn:
+                for role in ("admin", "member", "viewer"):
+                    store.create_user(
+                        org_id=org_id,
+                        email=f"m6-{role}-{self.run_tag}@example.com",
+                        password_hash=hash_password("UserPass123"),
+                        role=role,
+                        conn=conn,
+                    )
+
+            # Owner & admin can read audit logs; cross-tenant project_id denied (403)
+            client.cookies.clear()
+            o_login = client.post(
+                "/api/v1/auth/login",
+                json={"email": f"m6-owner-{self.run_tag}@example.com", "password": "StrongPass123"},
+            )
+            self.assertEqual(o_login.status_code, 200)
+            self._track_user_session_bucket(o_login.json()["session_id"])
+            r_owner_logs = client.get("/api/v1/audit-logs")
+            self.assertEqual(r_owner_logs.status_code, 200)
+            self.assertGreaterEqual(r_owner_logs.json()["total"], 3)
+            self.assertEqual(
+                client.get(f"/api/v1/audit-logs?project_id={other_proj}").status_code,
+                403,
+            )
+
+            client.cookies.clear()
+            a_login = client.post(
+                "/api/v1/auth/login",
+                json={"email": f"m6-admin-{self.run_tag}@example.com", "password": "UserPass123"},
+            )
+            self.assertEqual(a_login.status_code, 200)
+            self._track_user_session_bucket(a_login.json()["session_id"])
+            self.assertEqual(client.get("/api/v1/audit-logs").status_code, 200)
+
+            # Member and Viewer are denied (403)
+            for role in ("member", "viewer"):
+                client.cookies.clear()
+                u_login = client.post(
+                    "/api/v1/auth/login",
+                    json={"email": f"m6-{role}-{self.run_tag}@example.com", "password": "UserPass123"},
+                )
+                self.assertEqual(u_login.status_code, 200)
+                self._track_user_session_bucket(u_login.json()["session_id"])
+                self.assertEqual(client.get("/api/v1/audit-logs").status_code, 403)
+
+            # Consistent API key header extraction across all 4 header forms on PostgreSQL
+            client.cookies.clear()
+            for hdr_name, hdr_val in (
+                ("X-API-Key", adm_key),
+                ("X-EcoTrace-Key", adm_key),
+                ("X-Adomo-Key", adm_key),
+                ("Authorization", f"Bearer {adm_key}"),
+            ):
+                self.assertEqual(
+                    client.get("/api/v1/audit-logs", headers={hdr_name: hdr_val}).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.get(f"/api/v1/projects/{proj_id}/keys", headers={hdr_name: hdr_val}).status_code,
+                    200,
+                )
+                r_verif = client.post("/api/v1/sdk/verify", headers={hdr_name: hdr_val})
+                self.assertEqual(r_verif.status_code, 200)
+                self.assertTrue(r_verif.json()["connected"])
+                self.assertEqual(
+                    client.get("/api/v1/overview", headers={hdr_name: hdr_val}).status_code,
+                    200,
+                )
+
+            verif_row = app.state.db.fetchone(
+                "SELECT status, key_id FROM project_sdk_verifications WHERE project_id = ?",
+                (proj_id,),
+            )
+            self.assertIsNotNone(verif_row)
+            self.assertEqual(verif_row["status"], "connected")
+            self.assertEqual(verif_row["key_id"], adm_key_res["key_record"]["key_id"])
+        finally:
+            self._close_app(app)
+
+    def test_live_pg_migrations_108_109_110_incremental_and_schema_semantics(self) -> None:
+        schema_name, connect_schema = self._create_isolated_schema("inc")
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # 1. Establish controlled pre-108 state (migrations 100..107 applied only)
+        import psycopg
+
+        with psycopg.connect(self.dsn, options=f"-c search_path={schema_name}") as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version    INTEGER PRIMARY KEY,
+                        name       TEXT NOT NULL,
+                        applied_at TEXT NOT NULL
+                    );
+                    """
+                )
+                for ver in (108, 109, 110):
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (%s, %s, %s)",
+                        (ver, "pending_test_marker", now_iso),
+                    )
+            conn.commit()
+
+        adp_107 = DatabaseAdapter(
+            backend="postgres",
+            dsn=self.dsn,
+            connect_fn=connect_schema,
+            pool_size=1,
+            max_overflow=0,
+            run_migrations=True,
+        )
+        try:
+            adp_107.execute("DELETE FROM schema_migrations WHERE version >= 108")
+            self.assertEqual(
+                adp_107.get_applied_versions(),
+                [100, 101, 102, 103, 104, 105, 106, 107],
+            )
+            # Verify 108-110 tables/columns do NOT exist yet
+            pre_tables = {
+                r["table_name"]
+                for r in adp_107.fetchall(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
+                )
+            }
+            self.assertNotIn("organization_memberships", pre_tables)
+            self.assertNotIn("user_sessions", pre_tables)
+            self.assertNotIn("project_sdk_verifications", pre_tables)
+            pre_user_cols = {
+                r["column_name"]
+                for r in adp_107.fetchall(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'users'"
+                )
+            }
+            self.assertNotIn("password_hash", pre_user_cols)
+
+            # Insert pre-108 organization, user, and pre-109 project rows
+            adp_107.execute(
+                "INSERT INTO organizations (org_id, name, slug, created_at, metadata) VALUES (?, ?, ?, ?, ?)",
+                ("org_legacy_1", "Legacy Org", "legacy-org", now_iso, "{}"),
+            )
+            adp_107.execute(
+                "INSERT INTO users (user_id, org_id, email, name, role, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("usr_legacy_1", "org_legacy_1", "legacy@example.com", "Legacy", "owner", now_iso),
+            )
+            adp_107.execute(
+                "INSERT INTO projects (project_id, tenant_id, name, slug, environment, capture_content_allowed, created_at, metadata) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("proj_legacy_1", "org_legacy_1", "Legacy Proj", "legacy-proj", "production", 0, now_iso, "{}"),
+            )
+        finally:
+            adp_107.close()
+
+        # 2. Apply migrations 108, 109, and 110 incrementally using real DatabaseAdapter startup
+        adp = DatabaseAdapter(
+            backend="postgres",
+            dsn=self.dsn,
+            connect_fn=connect_schema,
+            pool_size=2,
+            max_overflow=1,
+            run_migrations=True,
+        )
+        try:
+            self.assertEqual(
+                adp.get_applied_versions(),
+                [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
+            )
+
+            # Migration 108 schema & backfill verification
+            user_cols = {
+                r["column_name"]
+                for r in adp.fetchall(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'users'"
+                )
+            }
+            for col in (
+                "password_hash",
+                "is_active",
+                "email_verified",
+                "last_login_at",
+                "updated_at",
+                "onboarding_step",
+                "onboarding_completed",
+            ):
+                self.assertIn(col, user_cols)
+
+            legacy_user = adp.fetchone("SELECT * FROM users WHERE user_id = ?", ("usr_legacy_1",))
+            self.assertIsNotNone(legacy_user)
+            self.assertEqual(int(legacy_user["is_active"]), 1)
+            self.assertEqual(int(legacy_user["email_verified"]), 0)
+            self.assertEqual(legacy_user["onboarding_step"], "welcome")
+            self.assertEqual(int(legacy_user["onboarding_completed"]), 0)
+
+            mem_row = adp.fetchone(
+                "SELECT * FROM organization_memberships WHERE organization_id = ? AND user_id = ?",
+                ("org_legacy_1", "usr_legacy_1"),
+            )
+            self.assertIsNotNone(mem_row)
+            self.assertEqual(mem_row["membership_id"], "mem_usr_legacy_1")
+            self.assertEqual(mem_row["role"], "owner")
+
+            tables_after = {
+                r["table_name"]
+                for r in adp.fetchall(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
+                )
+            }
+            self.assertIn("user_sessions", tables_after)
+            self.assertIn("project_sdk_verifications", tables_after)
+
+            # Migration 109 schema, slug uniqueness, duplicate & invalid slug handling
+            proj_cols = {
+                r["column_name"]
+                for r in adp.fetchall(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'projects'"
+                )
+            }
+            self.assertIn("language", proj_cols)
+            self.assertIn("updated_at", proj_cols)
+
+            idx_names = {
+                r["indexname"]
+                for r in adp.fetchall(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()"
+                )
+            }
+            for idx in (
+                "idx_projects_owner",
+                "idx_projects_tenant_slug",
+                "idx_sdk_verif_tenant",
+                "idx_sdk_verif_project",
+            ):
+                self.assertIn(idx, idx_names)
+
+            store = PlatformStore(db=adp)
+            org_b = store.create_organization("Second Org", slug="second-org")
+
+            # Normalization & duplicate rejection within same tenant
+            p_slug = store.create_project("Alpha App", tenant_id="org_legacy_1", slug="Core App!!")
+            self.assertEqual(p_slug.slug, "core-app")
+            with self.assertRaises(TenantConflictError):
+                store.create_project("Alpha Dup", tenant_id="org_legacy_1", slug="core-app")
+
+            # Same slug in a different tenant is permitted
+            p_other_tenant = store.create_project("Beta App", tenant_id=org_b.org_id, slug="core-app")
+            self.assertEqual(p_other_tenant.slug, "core-app")
+
+            # Direct SQL duplicate non-empty slug violates PostgreSQL partial unique index idx_projects_tenant_slug
+            with self.assertRaises(Exception):
+                adp.execute(
+                    "INSERT INTO projects (project_id, tenant_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)",
+                    ("proj_sql_dup", "org_legacy_1", "SQL Dup", "core-app", now_iso),
+                )
+
+            # Empty slugs are exempt from idx_projects_tenant_slug (WHERE slug != '')
+            p_empty_1 = store.create_project("No Slug 1", tenant_id="org_legacy_1", auto_slug=False)
+            p_empty_2 = store.create_project("No Slug 2", tenant_id="org_legacy_1", auto_slug=False)
+            self.assertEqual(p_empty_1.slug, "")
+            self.assertEqual(p_empty_2.slug, "")
+
+            # Auto-slug deduplication & invalid name/slug handling
+            p_auto = store.create_project("Core App", tenant_id="org_legacy_1", auto_slug=True)
+            self.assertEqual(p_auto.slug, "core-app-2")
+            with self.assertRaises(ValidationError):
+                store.create_project("   ", tenant_id="org_legacy_1")
+            self.assertEqual(normalize_project_slug("!!!"), "project")
+            self.assertEqual(normalize_project_slug("  My App!! 123 "), "my-app-123")
+
+            # Migration 110: project_sdk_verifications creation, upsert, uniqueness, FK & cascade
+            st1 = store.record_sdk_verification(
+                tenant_id="org_legacy_1",
+                project_id=p_slug.project_id,
+                sdk_name="ecotrace-python",
+                sdk_version="0.1.2",
+                environment="production",
+                source="sdk_verify",
+            )
+            self.assertEqual(st1["status"], "connected")
+            self.assertTrue(st1["connected"])
+            first_verif = st1["verified_at"]
+
+            st2 = store.record_sdk_verification(
+                tenant_id="org_legacy_1",
+                project_id=p_slug.project_id,
+                sdk_name="ecotrace-python",
+                sdk_version="0.1.3",
+                source="sdk_ingest",
+            )
+            self.assertEqual(st2["verified_at"], first_verif)
+            self.assertEqual(st2["sdk_version"], "0.1.3")
+
+            # SQL UNIQUE(project_id) enforcement
+            with self.assertRaises(Exception):
+                adp.execute(
+                    "INSERT INTO project_sdk_verifications "
+                    "(verification_id, tenant_id, project_id, status, verified_at, last_seen_at) "
+                    "VALUES (?, ?, ?, 'connected', ?, ?)",
+                    ("verif_dup", "org_legacy_1", p_slug.project_id, now_iso, now_iso),
+                )
+
+            # SQL Foreign Key enforcement (invalid tenant_id / invalid project_id)
+            with self.assertRaises(Exception):
+                adp.execute(
+                    "INSERT INTO project_sdk_verifications "
+                    "(verification_id, tenant_id, project_id, status, verified_at, last_seen_at) "
+                    "VALUES (?, ?, ?, 'connected', ?, ?)",
+                    ("verif_bad_fk_1", "org_nonexistent", p_auto.project_id, now_iso, now_iso),
+                )
+            with self.assertRaises(Exception):
+                adp.execute(
+                    "INSERT INTO project_sdk_verifications "
+                    "(verification_id, tenant_id, project_id, status, verified_at, last_seen_at) "
+                    "VALUES (?, ?, ?, 'connected', ?, ?)",
+                    ("verif_bad_fk_2", "org_legacy_1", "proj_nonexistent", now_iso, now_iso),
+                )
+
+            # ON DELETE CASCADE from projects -> project_sdk_verifications
+            adp.execute("DELETE FROM projects WHERE project_id = ?", (p_slug.project_id,))
+            self.assertIsNone(
+                adp.fetchone(
+                    "SELECT verification_id FROM project_sdk_verifications WHERE project_id = ?",
+                    (p_slug.project_id,),
+                )
+            )
+
+            # ON DELETE CASCADE from organizations -> project_sdk_verifications (via tenant_id FK)
+            store.record_sdk_connection_error(
+                tenant_id=org_b.org_id,
+                project_id=p_other_tenant.project_id,
+                error_message="Connection timed out",
+            )
+            self.assertIsNotNone(
+                adp.fetchone(
+                    "SELECT verification_id FROM project_sdk_verifications WHERE tenant_id = ?",
+                    (org_b.org_id,),
+                )
+            )
+            adp.execute("DELETE FROM organizations WHERE org_id = ?", (org_b.org_id,))
+            self.assertIsNone(
+                adp.fetchone(
+                    "SELECT verification_id FROM project_sdk_verifications WHERE tenant_id = ?",
+                    (org_b.org_id,),
+                )
+            )
+            # Clean up project row explicitly (projects.tenant_id has no FK cascade in Migration 100)
+            self.assertTrue(store.delete_project(p_other_tenant.project_id, tenant_id=org_b.org_id))
+        finally:
+            adp.close()
+
+    def test_live_pg_migration_failure_rollback(self) -> None:
+        schema_name, connect_schema = self._create_isolated_schema("rb")
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        import psycopg
+
+        with psycopg.connect(self.dsn, options=f"-c search_path={schema_name}") as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version    INTEGER PRIMARY KEY,
+                        name       TEXT NOT NULL,
+                        applied_at TEXT NOT NULL
+                    );
+                    """
+                )
+                for ver in (109, 110):
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (%s, %s, %s)",
+                        (ver, "pending_test_marker", now_iso),
+                    )
+            conn.commit()
+
+        # Apply migrations 100..108 cleanly, then seed duplicate project slugs (valid in 108, invalid in 109)
+        adp_108 = DatabaseAdapter(
+            backend="postgres",
+            dsn=self.dsn,
+            connect_fn=connect_schema,
+            pool_size=1,
+            max_overflow=0,
+            run_migrations=True,
+        )
+        try:
+            adp_108.execute("DELETE FROM schema_migrations WHERE version >= 109")
+            adp_108.execute(
+                "INSERT INTO organizations (org_id, name, slug, created_at, metadata) VALUES (?, ?, ?, ?, ?)",
+                ("org_rb_1", "RB Org", "rb-org", now_iso, "{}"),
+            )
+            adp_108.execute(
+                "INSERT INTO projects (project_id, tenant_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("proj_rb_1", "org_rb_1", "Proj 1", "dup-slug", now_iso),
+            )
+            adp_108.execute(
+                "INSERT INTO projects (project_id, tenant_id, name, slug, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("proj_rb_2", "org_rb_1", "Proj 2", "dup-slug", now_iso),
+            )
+        finally:
+            adp_108.close()
+
+        # Running migrations now MUST fail inside Migration 109 (CREATE UNIQUE INDEX idx_projects_tenant_slug)
+        with self.assertRaises(Exception):
+            DatabaseAdapter(
+                backend="postgres",
+                dsn=self.dsn,
+                connect_fn=connect_schema,
+                pool_size=1,
+                max_overflow=0,
+                run_migrations=True,
+            )
+
+        # Verify PostgreSQL rolled back ALL Migration 109 DDL (columns, indexes) & did not record 109/110
+        adp_verify = DatabaseAdapter(
+            backend="postgres",
+            dsn=self.dsn,
+            connect_fn=connect_schema,
+            pool_size=1,
+            max_overflow=0,
+            run_migrations=False,
+        )
+        try:
+            self.assertEqual(
+                adp_verify.get_applied_versions(),
+                [100, 101, 102, 103, 104, 105, 106, 107, 108],
+            )
+            proj_cols = {
+                r["column_name"]
+                for r in adp_verify.fetchall(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'projects'"
+                )
+            }
+            self.assertNotIn("language", proj_cols)
+            self.assertNotIn("updated_at", proj_cols)
+
+            idx_names = {
+                r["indexname"]
+                for r in adp_verify.fetchall(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()"
+                )
+            }
+            self.assertNotIn("idx_projects_owner", idx_names)
+            self.assertNotIn("idx_projects_tenant_slug", idx_names)
+
+            tbl_names = {
+                r["table_name"]
+                for r in adp_verify.fetchall(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
+                )
+            }
+            self.assertNotIn("project_sdk_verifications", tbl_names)
+
+            # Resolve the duplicate slug and confirm incremental migration now succeeds
+            adp_verify.execute(
+                "UPDATE projects SET slug = ? WHERE project_id = ?",
+                ("dup-slug-2", "proj_rb_2"),
+            )
+        finally:
+            adp_verify.close()
+
+        adp_recovered = DatabaseAdapter(
+            backend="postgres",
+            dsn=self.dsn,
+            connect_fn=connect_schema,
+            pool_size=1,
+            max_overflow=0,
+            run_migrations=True,
+        )
+        try:
+            self.assertEqual(
+                adp_recovered.get_applied_versions(),
+                [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
+            )
+        finally:
+            adp_recovered.close()
+
+    def test_live_pg_duplicate_auth_headers_rejected_and_isolated(self) -> None:
+        import asyncio
+        from starlette.types import Receive, Scope
+
+        app = self._new_app(
+            rate_limit_requests=50,
+            trusted_proxies=["127.0.0.1/32"],
+            upstream_allowlist=["mock.upstream.local"],
+        )
+        cli, _ = self._new_isolated_client(app, slot=50)
+        try:
+            self._track_admin_token_bucket()
+            org = cli.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"Live PG DupHdr {self.run_tag}"},
+            ).json()
+            self._created_org_ids.append(org["organization"]["org_id"])
+            self._created_proj_ids.append(org["project"]["project_id"])
+            valid_key = org["api_key"]
+            key_id = org["key_record"]["key_id"]
+            self._track_key_bucket(key_id)
+
+            ip = str(
+                ipaddress.ip_address(f"2001:db8:{self.run_tag[:4]}:{self.run_tag[4:8]}::51")
+            )
+            self._track_bucket_key(f"ip:{ip}")
+            upstream_calls = 0
+
+            async def _spy_send(
+                self_client: httpx.AsyncClient, request: httpx.Request, **kwargs: Any
+            ) -> httpx.Response:
+                nonlocal upstream_calls
+                upstream_calls += 1
+                raise AssertionError("Upstream must not be called")
+
+            async def _raw_asgi_post(raw_hdrs: list[tuple[bytes, bytes]]) -> tuple[int, dict[str, Any]]:
+                body = json.dumps(
+                    {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+                ).encode("utf-8")
+                scope: Scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/v1/chat/completions",
+                    "raw_path": b"/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": raw_hdrs,
+                    "client": ("127.0.0.1", 55051),
+                    "server": ("testserver", 80),
+                }
+                sent = False
+
+                async def _receive() -> Receive:  # type: ignore[return]
+                    nonlocal sent
+                    if not sent:
+                        sent = True
+                        return {"type": "http.request", "body": body, "more_body": False}  # type: ignore[return-value]
+                    return {"type": "http.disconnect"}  # type: ignore[return-value]
+
+                status_code = 0
+                chunks: list[bytes] = []
+
+                async def _send(msg: Any) -> None:
+                    nonlocal status_code
+                    if msg["type"] == "http.response.start":
+                        status_code = int(msg["status"])
+                    elif msg["type"] == "http.response.body":
+                        chunks.append(msg.get("body", b""))
+
+                await app(scope, _receive, _send)  # type: ignore[arg-type]
+                return status_code, json.loads(b"".join(chunks).decode("utf-8"))
+
+            with (
+                patch("ecotrace.platform.proxy._resolve_and_validate_ips", return_value="93.184.216.34"),
+                patch.object(httpx.AsyncClient, "send", new=_spy_send),
+            ):
+                for first_v, second_v in (
+                    (b"et_live_invalid_pg", valid_key.encode("ascii")),
+                    (valid_key.encode("ascii"), b"et_live_invalid_pg"),
+                ):
+                    st, res_body = asyncio.run(
+                        _raw_asgi_post(
+                            [
+                                (b"content-type", b"application/json"),
+                                (b"x-forwarded-for", ip.encode("ascii")),
+                                (b"x-api-key", first_v),
+                                (b"x-api-key", second_v),
+                                (b"x-ecotrace-upstream-url", b"https://mock.upstream.local/v1/chat/completions"),
+                                (b"authorization", b"Bearer sk-upstream-dummy"),
+                            ]
+                        )
+                    )
+                    self.assertEqual(st, 400, res_body)
+                    self.assertEqual(upstream_calls, 0)
+
+            self.assertIsNone(
+                app.state.db.fetchone(
+                    "SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key = ?",
+                    (f"key:{key_id}",),
+                )
+            )
+            self.assertIsNotNone(
+                app.state.db.fetchone(
+                    "SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key = ?",
+                    (f"ip:{ip}",),
+                )
+            )
+        finally:
+            self._close_app(app)
+
+    def test_live_pg_pool_concurrency_keys_and_trace_ingestion(self) -> None:
+        tight_db = DatabaseAdapter(
+            backend="postgres",
+            dsn=self.dsn,
+            pool_size=2,
+            max_overflow=1,
+            pool_timeout=5.0,
+        )
+        cfg = DeploymentConfig(
+            mode="saas",
+            storage_backend="postgres",
+            database_url=self.dsn,
+            admin_token="live-pg-admin",
+            require_dashboard_auth=True,
+            workers=2,
+            rate_limit_requests=500,
+            rate_limit_backend="database",
+            trusted_proxies=["127.0.0.1/32"],
+        )
+        app = create_app(deployment_config=cfg, db=tight_db)
+        self._created_apps.append(app)
+        cli, _ = self._new_isolated_client(app, slot=60, raise_server_exceptions=False)
+        try:
+            self._track_admin_token_bucket()
+            org = cli.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"Live PG TightPool {self.run_tag}"},
+            ).json()
+            org_id = org["organization"]["org_id"]
+            proj_id = org["project"]["project_id"]
+            adm_key = org["api_key"]
+            self._created_org_ids.append(org_id)
+            self._created_proj_ids.append(proj_id)
+            self._track_key_bucket(org["key_record"]["key_id"])
+
+            def _worker(idx: int) -> list[int]:
+                c_res = cli.post(
+                    f"/api/v1/projects/{proj_id}/keys",
+                    headers={"X-API-Key": adm_key},
+                    json={"name": f"pg-pool-k-{idx}", "scopes": ["ingest"]},
+                )
+                if c_res.status_code != 200:
+                    return [c_res.status_code]
+                kid = c_res.json()["key_record"]["key_id"]
+                r_res = cli.post(
+                    f"/api/v1/projects/{proj_id}/keys/{kid}/rotate",
+                    headers={"X-API-Key": adm_key},
+                    json={"revoke_old": True},
+                )
+                if r_res.status_code != 200:
+                    return [c_res.status_code, r_res.status_code]
+                new_kid = r_res.json()["key_record"]["key_id"]
+                d_res = cli.delete(
+                    f"/api/v1/projects/{proj_id}/keys/{new_kid}",
+                    headers={"X-API-Key": adm_key},
+                )
+                tid = f"tr_pg_pool_{self.run_tag}_{idx}"
+                self._created_trace_ids.append(tid)
+                t_res = cli.post(
+                    "/api/v1/telemetry/traces",
+                    headers={"X-API-Key": adm_key},
+                    json={"trace_id": tid, "name": "pg_pool_trace", "spans": []},
+                )
+                return [c_res.status_code, r_res.status_code, d_res.status_code, t_res.status_code]
+
+            # 8 concurrent workers contending over a max-3-connection PG pool
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outcomes = list(pool.map(_worker, range(8)))
+            for out in outcomes:
+                self.assertEqual(out, [200, 200, 200, 200], outcomes)
+
+            # Failure path releases connection & rolls back cleanly
+            with patch.object(
+                app.state.platform_store,
+                "record_audit_log",
+                side_effect=RuntimeError("simulated pg failure"),
+            ):
+                fail_res = cli.post(
+                    f"/api/v1/projects/{proj_id}/keys",
+                    headers={"X-API-Key": adm_key},
+                    json={"name": "pg-pool-fail", "scopes": ["ingest"]},
+                )
+                self.assertEqual(fail_res.status_code, 500)
+
+            assert tight_db._pg_semaphore is not None
+            self.assertEqual(tight_db._pg_semaphore._value, 3)
+        finally:
+            self._close_app(app)
+            tight_db.close()
+
+    def test_live_pg_phase12b_ready_exemption_pool_sizing_and_org_slug_conflict(self) -> None:
+        env_updates = {
+            "ECOTRACE_MODE": "saas",
+            "ECOTRACE_STORAGE_BACKEND": "postgres",
+            "ECOTRACE_DATABASE_URL": self.dsn,
+            "ECOTRACE_ADMIN_TOKEN": "live-pg-admin",
+            "ECOTRACE_REQUIRE_DASHBOARD_AUTH": "true",
+            "ECOTRACE_WORKERS": "2",
+            "ECOTRACE_RATE_LIMIT_REQUESTS": "5",
+            "ECOTRACE_RATE_LIMIT_WINDOW_SECONDS": "60",
+            "ECOTRACE_RATE_LIMIT_BACKEND": "database",
+            "ECOTRACE_DB_POOL_SIZE": "3",
+            "ECOTRACE_DB_MAX_OVERFLOW": "2",
+            "ECOTRACE_TRUSTED_PROXIES": "127.0.0.1/32",
+        }
+        with patch.dict(os.environ, env_updates):
+            cfg = DeploymentConfig.from_env()
+        self.assertEqual(cfg.db_pool_size, 3)
+        self.assertEqual(cfg.db_max_overflow, 2)
+
+        app = create_app(deployment_config=cfg)
+        self._created_apps.append(app)
+        cli, _ = self._new_isolated_client(app, slot=70, raise_server_exceptions=False)
+        try:
+            self.assertEqual(app.state.db._pool_size, 3)
+            self.assertEqual(app.state.db._max_overflow, 2)
+            assert app.state.db._pg_semaphore is not None
+            self.assertEqual(app.state.db._pg_semaphore._value, 5)
+
+            # 1. Exhaust IP bucket on ordinary endpoint; /api/v1/ready and /api/v1/health remain exempt
+            for _ in range(5):
+                self.assertEqual(cli.get("/api/v1/projects").status_code, 401)
+            self.assertEqual(cli.get("/api/v1/projects").status_code, 429)
+
+            r_ready = cli.get("/api/v1/ready")
+            self.assertEqual(r_ready.status_code, 200)
+            self.assertEqual(r_ready.json()["status"], "ready")
+            self.assertEqual(r_ready.json()["checks"]["migrations"], "ok")
+
+            r_health = cli.get("/api/v1/health")
+            self.assertEqual(r_health.status_code, 200)
+
+            with patch.object(app.state.db, "get_applied_versions", return_value=[100]):
+                self.assertEqual(cli.get("/api/v1/ready").status_code, 503)
+
+            # 2. Organization slug conflict -> 409 + clean rollback + non-conflict DB errors stay 500
+            self._track_admin_token_bucket()
+            slug = f"live-org-{self.run_tag}"
+            r_ok = cli.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"Live Slug Org 1 {self.run_tag}", "slug": slug},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            org_id = r_ok.json()["organization"]["org_id"]
+            self._created_org_ids.append(org_id)
+            self._created_proj_ids.append(r_ok.json()["project"]["project_id"])
+            self._track_key_bucket(r_ok.json()["key_record"]["key_id"])
+
+            pre_orgs = app.state.db.fetchone("SELECT COUNT(*) FROM organizations")[0]
+            pre_audits = app.state.db.fetchone("SELECT COUNT(*) FROM audit_logs")[0]
+
+            r_dup = cli.post(
+                "/api/v1/organizations",
+                headers={"X-Admin-Token": "live-pg-admin"},
+                json={"name": f"Live Slug Org 2 {self.run_tag}", "slug": slug},
+            )
+            self.assertEqual(r_dup.status_code, 409)
+            self.assertIn("slug", r_dup.json()["detail"].lower())
+            self.assertEqual(app.state.db.fetchone("SELECT COUNT(*) FROM organizations")[0], pre_orgs)
+            self.assertEqual(app.state.db.fetchone("SELECT COUNT(*) FROM audit_logs")[0], pre_audits)
+
+            # Direct PostgreSQL UniqueViolation race past SELECT pre-check also maps to 409 without leaking raw PG details
+            with patch.object(app.state.platform_store, "_fetchone", return_value=None):
+                r_race = cli.post(
+                    "/api/v1/organizations",
+                    headers={"X-Admin-Token": "live-pg-admin"},
+                    json={"name": f"Live Slug Race {self.run_tag}", "slug": slug},
+                )
+                self.assertEqual(r_race.status_code, 409)
+                self.assertNotIn("organizations_slug_key", r_race.text)
+
+            with patch.object(
+                app.state.platform_store,
+                "_exec",
+                side_effect=RuntimeError("PG fatal internal connection lost"),
+            ):
+                r_err = cli.post(
+                    "/api/v1/organizations",
+                    headers={"X-Admin-Token": "live-pg-admin"},
+                    json={"name": f"Live Err Org {self.run_tag}", "slug": f"{slug}-err"},
+                )
+                self.assertEqual(r_err.status_code, 500)
+                self.assertEqual(r_err.json()["error"]["code"], "internal_error")
         finally:
             self._close_app(app)
 
@@ -1362,3 +3151,103 @@ class TestPostgresLiveCleanupHelpers(unittest.TestCase):
         self.assertNotIn("p@ss", sanitized)
         self.assertIn("postgresql://[REDACTED]@host.example.com:5432/db", sanitized)
         self.assertIn("user@example.com", sanitized)
+
+    def test_teardown_cleans_key_sess_usess_and_admin_token_buckets_without_touching_unrelated(
+        self,
+    ) -> None:
+        executed: list[tuple[str, tuple[Any, ...]]] = []
+
+        class _FakeCleanupDB:
+            def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+                if "information_schema.tables" in sql:
+                    return [
+                        {"table_name": t}
+                        for t in (
+                            "organizations",
+                            "users",
+                            "organization_memberships",
+                            "user_sessions",
+                            "dashboard_sessions",
+                            "project_sdk_verifications",
+                            "projects",
+                            "api_keys",
+                            "audit_logs",
+                            "rate_limit_buckets",
+                        )
+                    ]
+                if "FROM api_keys WHERE project_id" in sql:
+                    return [("key_owned_1",)]
+                if "FROM dashboard_sessions WHERE project_id" in sql:
+                    return [("sess_owned_1",)]
+                if "FROM user_sessions WHERE active_org_id" in sql:
+                    return [("usess_owned_1",)]
+                if "FROM rate_limit_buckets WHERE bucket_key = ?" in sql:
+                    return [
+                        {"window_start": 1000, "request_count": 3, "updated_at": "t_new"},
+                        {"window_start": 2000, "request_count": 2, "updated_at": "t_cur"},
+                    ]
+                return []
+
+            def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+                executed.append((sql, tuple(params)))
+                return 1
+
+            def close(self) -> None:
+                return None
+
+        case = TestLivePostgresIntegration("runTest")
+        with patch("tests.test_postgres_live._LIVE_PG_READY", False):
+            case.setUp()
+        case._created_org_ids.append("org_owned_1")
+        case._created_proj_ids.append("proj_owned_1")
+        case._track_key_bucket("key_explicit_1")
+        case._track_dashboard_session_bucket("sess_explicit_1")
+        case._track_user_session_bucket("usess_explicit_1")
+        case._track_admin_token_bucket()
+        case._pre_admin_buckets = {1000: (1, "t_old")}
+
+        with patch("tests.test_postgres_live._LIVE_PG_READY", True), patch(
+            "tests.test_postgres_live.DatabaseAdapter",
+            return_value=_FakeCleanupDB(),
+        ):
+            case.tearDown()
+
+        bucket_del = [
+            params
+            for sql, params in executed
+            if "DELETE FROM rate_limit_buckets WHERE bucket_key IN" in sql
+        ]
+        self.assertEqual(len(bucket_del), 1)
+        deleted_keys = set(bucket_del[0])
+        self.assertEqual(
+            deleted_keys,
+            {
+                "key:key_explicit_1",
+                "key:key_owned_1",
+                "sess:sess_explicit_1",
+                "sess:sess_owned_1",
+                "usess:usess_explicit_1",
+                "usess:usess_owned_1",
+            },
+        )
+        # Window 1000 (existed pre-test) was restored; window 2000 (created by test) was deleted
+        self.assertTrue(
+            any(
+                "UPDATE rate_limit_buckets SET request_count = ?, updated_at = ?" in sql
+                and params == (1, "t_old", "admin:token", 1000)
+                for sql, params in executed
+            )
+        )
+        self.assertTrue(
+            any(
+                "DELETE FROM rate_limit_buckets WHERE bucket_key = ? AND window_start = ?" in sql
+                and params == ("admin:token", 2000)
+                for sql, params in executed
+            )
+        )
+        self.assertTrue(
+            any(
+                "DELETE FROM audit_logs WHERE tenant_id IN" in sql and params == ("org_owned_1",)
+                for sql, params in executed
+            )
+        )

@@ -21,7 +21,13 @@ from ecotrace.events.proxy import build_proxy_unified_event
 from ecotrace.exceptions import ConfigurationError, StorageError
 from ecotrace.platform.models import APIKeyRecord, Project
 from ecotrace.platform.pipeline import EventProcessingPipeline
-from ecotrace.platform.security import build_error_payload
+from ecotrace.platform.security import (
+    build_error_payload,
+    extract_api_key_header,
+    extract_bearer_token,
+    find_duplicate_auth_header,
+    get_header_case_insensitive,
+)
 from ecotrace.platform.store import ACCEPTED_KEY_PREFIXES, PlatformStore
 from ecotrace.platform.usage import PersistentUsageLedger, QuotaPolicy
 from ecotrace.utils.sanitization import sanitize_error_message
@@ -394,28 +400,26 @@ def _extract_proxy_auth_and_upstream_auth(
     headers: Dict[str, str],
 ) -> Tuple[Optional[str], Optional[str]]:
     """Separate Adomo API key from upstream provider Authorization."""
-    adomo_key = (
-        headers.get("x-api-key")
-        or headers.get("x-ecotrace-key")
-        or headers.get("x-adomo-key")
-    )
-    auth_header = headers.get("authorization")
+    adomo_key = extract_api_key_header(headers)
+    auth_header = get_header_case_insensitive(headers, "authorization")
+    auth_val = auth_header.strip() if isinstance(auth_header, str) and auth_header.strip() else None
 
-    if not adomo_key and auth_header and auth_header.lower().startswith("bearer "):
-        cand = auth_header[7:].strip()
-        if cand.startswith(ACCEPTED_KEY_PREFIXES):
+    if not adomo_key:
+        cand = extract_bearer_token(auth_header)
+        if cand and cand.startswith(ACCEPTED_KEY_PREFIXES):
             adomo_key = cand
-            auth_header = None
+            auth_val = None
 
-    upstream_auth = headers.get("x-upstream-authorization")
+    raw_upstream = get_header_case_insensitive(headers, "x-upstream-authorization")
+    upstream_auth = raw_upstream.strip() if isinstance(raw_upstream, str) and raw_upstream.strip() else None
     if not upstream_auth:
-        provider_key = headers.get("x-provider-api-key")
-        if provider_key:
+        provider_key = get_header_case_insensitive(headers, "x-provider-api-key")
+        if isinstance(provider_key, str) and provider_key.strip():
             upstream_auth = f"Bearer {provider_key.strip()}"
-        elif auth_header:
-            upstream_auth = auth_header
+        elif auth_val:
+            upstream_auth = auth_val
 
-    return (adomo_key.strip() if adomo_key else None, upstream_auth)
+    return (adomo_key, upstream_auth)
 
 
 def _resolve_upstream_target(
@@ -719,7 +723,15 @@ def create_proxy_router(
         request: Request,
         path_provider: Optional[str] = None,
     ) -> Response:
-        headers_lower = {k.lower(): v for k, v in request.headers.items()}
+        dup_auth_hdr = find_duplicate_auth_header(request.headers)
+        if dup_auth_hdr is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duplicate authentication header {dup_auth_hdr!r} is not permitted",
+            )
+        headers_lower: Dict[str, str] = {}
+        for k, v in request.headers.items():
+            headers_lower.setdefault(k.lower(), v)
         _auth, project, upstream_auth = _authenticate_proxy(headers_lower)
         req_id = getattr(request.state, "request_id", None)
         trace_id = getattr(request.state, "trace_id", None)
