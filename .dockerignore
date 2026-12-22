@@ -5,6 +5,15 @@ __pycache__
 *.db
 *.db-wal
 *.db-shm
+.coverage
+**/.coverage
+.env
+**/.env
+.env.*
+**/.env.*
+*.zip
+build
 dist
 *.egg-info
 .venv
+tests/manual
