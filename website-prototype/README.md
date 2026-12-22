@@ -1,52 +1,22 @@
-# EcoTrace AI — Brand Identity & Website Prototype (LIME × BLACK EDITION)
+# ADOMO Cloud — Intelligence Loom Website Prototype
 
-An isolated brand identity and frontend prototype for **EcoTrace AI**, built on the existing website's zero-build stack (HTML5, CSS3, vanilla JavaScript).
+Isolated frontend prototype for the **ADOMO Cloud Intelligence Loom** landing page, built on the repository's zero-build HTML5 / CSS3 / vanilla JavaScript stack.
 
-> **Isolation notice:** This prototype lives strictly in `website-prototype/` inside `EcoTrace-AI`. It does **not** modify or deploy the production website (`https://ecotrace-website-2oei.onrender.com/`), nor does it alter the EcoTrace Python SDK or FastAPI backend.
+> **Isolation notice:** Lives strictly in `website-prototype/` on branch `feat/adomo-intelligence-loom`. Does not alter `ecotrace/dashboard/static/saas.html`, FastAPI backend logic, database schemas, or Render deployment config.
 
-## Official Brand System
+## Visual & Interactive Architecture
 
-- **Primary Colours:**
-  - **LIME:** `#C6FF33`
-  - **BLACK:** `#000000`
-  - **WHITE (supporting readability on dark surfaces):** `#FFFFFF`
-- **Target Colour Balance:** ~55% Lime / ~40% Black / ~5% White & hairline structural rules.
-- **Typography:**
-  - **Display (Wordmark, Hero, Section Headlines, Brand Statements):** `Moldie` (when licensed font files are supplied), falling back cleanly to `Inter` without mislabeling any fallback font as Moldie.
-  - **Body / UI:** `Inter`
-  - **Technical / Telemetry / Code:** `JetBrains Mono`
+- **Palette:** Obsidian cosmic void (`#030504`) + secondary `#111811` + electric lime `#C7FF4A`.
+- **Rendering:** Three.js (`0.170.0` ES module via `modulepreload` + dynamic ESM import) with custom GLSL shaders + GSAP ScrollTrigger (`3.12.5`) loaded via jsDelivr with SRI (`sha384`) hashes, plus an automatic self-contained Canvas2D fallback when offline, blocked, or without WebGL.
+- **Interwoven Intelligence Core (Option D):** Counter-rotating multi-ring toroidal weave and pulsing energy nexus.
+- **Interactions:** Smooth pointer-reactive filament bending, node illumination, fast-pointer spark trails, click-triggered energy ripples, 0–5.5s non-blocking opening sequence, and scroll transition into structured data lanes.
+- **Accessibility & Performance:** Respects `prefers-reduced-motion`, adapts DPR/density for mobile, pauses when tab hidden, zero audio, keyboard accessible, and clearly labels illustrative sample telemetry.
 
-## Moldie Font Setup
-
-No licensed `Moldie` font file is included in this repository. Once you supply the licensed files (`Moldie.woff2`, `Moldie.woff`, or `Moldie.otf`):
-
-1. Place the files inside `assets/fonts/`.
-2. Uncomment the `@font-face` block at the top of `css/style.css`.
-
-## Structure
-
-```text
-website-prototype/
-├── index.html
-├── README.md
-├── assets/
-│   ├── brand/
-│   │   └── ecotrace-mark.svg
-│   └── fonts/
-│       └── README.md
-├── css/
-│   ├── style.css
-│   └── responsive.css
-└── js/
-    └── main.js
-```
-
-## Run Locally
-
-From inside `website-prototype/`:
+## Local Preview
 
 ```bash
+cd website-prototype
 python3 -m http.server 5505
 ```
 
-Then open [http://localhost:5505](http://localhost:5505) in your browser.
+Open `http://localhost:5505`.
