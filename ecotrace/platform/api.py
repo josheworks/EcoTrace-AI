@@ -7,10 +7,12 @@ import hmac
 import inspect
 import logging
 import os
+import re
 import threading
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -30,7 +32,13 @@ from ecotrace.platform.models import (
     UserSession,
 )
 from ecotrace.platform.pipeline import EventProcessingPipeline
-from ecotrace.platform.security import build_error_payload, find_duplicate_auth_header
+from ecotrace.platform.security import (
+    build_error_payload,
+    extract_api_key_header,
+    extract_bearer_token,
+    find_duplicate_auth_cookie,
+    find_duplicate_auth_header,
+)
 from ecotrace.platform.store import (
     ACCEPTED_KEY_PREFIXES,
     ALLOWED_SCOPES,
@@ -218,6 +226,39 @@ def _validate_optional_quota(payload: Dict[str, Any], field_name: str) -> Option
     return val
 
 
+_SAAS_DEFAULT_PUBLIC_BASE_URL = "https://adomo.cloud"
+_HOST_HEADER_RE = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?$"
+)
+_LOOPBACK_TEST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "testserver", "testserver.local"})
+
+
+def _extract_valid_host_header(raw_host: Optional[str]) -> Optional[tuple[str, str]]:
+    """Return `(netloc, hostname_lower)` if `Host` is syntactically safe, else `None`."""
+    if not raw_host or not isinstance(raw_host, str):
+        return None
+    cleaned = raw_host.strip()
+    if not cleaned or len(cleaned) > 255:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    if any(bad in cleaned for bad in ("@", "/", "?", "#", "\\")):
+        return None
+    m = _HOST_HEADER_RE.match(cleaned)
+    if not m:
+        return None
+    port_str = m.group(1)
+    if port_str is not None:
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+    parsed = urlsplit(f"http://{cleaned}")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return None
+    return cleaned, hostname
+
+
 def create_platform_router(
     *,
     storage: BaseStorage,
@@ -233,10 +274,21 @@ def create_platform_router(
     max_batch_size: int = 100,
     ingestion_timeout_seconds: float = 10.0,
     rate_limiter: Optional[Any] = None,
+    public_base_url: Optional[str] = None,
+    cors_origins: Optional[Sequence[str]] = None,
 ) -> APIRouter:
     """Create the `/api/v1` FastAPI router with strict tenant & project isolation."""
     router = APIRouter()
     effective_admin_token = admin_token if admin_token else None
+    configured_public_base_url = public_base_url.strip().rstrip("/") if isinstance(public_base_url, str) and public_base_url.strip() else None
+    allowed_saas_hosts: set[str] = set(_LOOPBACK_TEST_HOSTS)
+    for origin in cors_origins or ():
+        try:
+            o_host = urlsplit(str(origin).strip()).hostname
+            if o_host:
+                allowed_saas_hosts.add(o_host.lower())
+        except Exception:
+            continue
     repo = CloudTelemetryRepository(platform_store.db)
     eff_pipeline = pipeline or EventProcessingPipeline(
         platform_store.db,
@@ -247,6 +299,14 @@ def create_platform_router(
         platform_store.db, cost_calculator=cost_calculator
     )
 
+    def _reject_duplicate_auth_cookie(request: Request) -> None:
+        dup_cookie = find_duplicate_auth_cookie(request.headers)
+        if dup_cookie is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duplicate authentication cookie {dup_cookie!r} is not permitted",
+            )
+
     def _authenticate(
         required_scope: str,
     ) -> Callable[..., APIKeyRecord]:
@@ -256,6 +316,7 @@ def create_platform_router(
             x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
             x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
         ) -> APIKeyRecord:
+            _reject_duplicate_auth_cookie(request)
             raw = _extract_bearer_token(authorization, x_api_key, request=request)
             if raw:
                 record = platform_store.verify_api_key(raw)
@@ -406,6 +467,7 @@ def create_platform_router(
             request: Request,
             x_csrf_token: Optional[str] = Header(None, alias="X-CSRF-Token"),
         ) -> tuple[UserSession, User, OrganizationMembership]:
+            _reject_duplicate_auth_cookie(request)
             raw_tok = request.cookies.get(_USER_SESSION_COOKIE)
             if not raw_tok:
                 raise HTTPException(status_code=401, detail="Authentication required")
@@ -507,6 +569,7 @@ def create_platform_router(
         audit_user_logout: bool,
     ) -> Dict[str, Any]:
         """Validate CSRF (user-first, dashboard-second) and atomically revoke active cookie sessions."""
+        _reject_duplicate_auth_cookie(request)
         user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
         dash_cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
         u_verified = (
@@ -641,6 +704,7 @@ def create_platform_router(
     @router.get("/auth/session")
     def get_dashboard_session(request: Request, response: Response) -> Dict[str, Any]:
         """Check whether an active customer user or API-key session exists and return non-secret metadata + CSRF token."""
+        _reject_duplicate_auth_cookie(request)
         user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
         if user_cookie:
             u_verified = platform_store.verify_user_session(user_cookie)
@@ -924,6 +988,7 @@ def create_platform_router(
         conn: Any = None,
     ) -> tuple[str, Any]:
         """Authenticate via API key, customer user session, or API-key dashboard session."""
+        _reject_duplicate_auth_cookie(request)
         raw = _extract_bearer_token(authorization, x_api_key, request=request)
         if raw:
             record = platform_store.verify_api_key(raw, conn=conn)
@@ -1060,14 +1125,19 @@ def create_platform_router(
                 status_code=400,
                 detail=f"Duplicate authentication header {dup_hdr!r} is not permitted",
             )
+        _reject_duplicate_auth_cookie(request)
 
-        has_admin_hdr = bool(x_admin_token and x_admin_token.strip()) or bool(
-            authorization
-            and authorization.lower().startswith("bearer ")
-            and effective_admin_token
-            and hmac.compare_digest(authorization[7:].strip(), effective_admin_token)
-        )
+        has_x_admin = bool(x_admin_token and x_admin_token.strip())
+        bearer_tok = extract_bearer_token(authorization)
+        has_api_key_hdr = bool(extract_api_key_header(request.headers))
+        has_admin_hdr = has_x_admin or bool(bearer_tok)
         user_cookie = request.cookies.get(_USER_SESSION_COOKIE)
+
+        if has_api_key_hdr and not has_admin_hdr:
+            raise HTTPException(
+                status_code=403,
+                detail="API keys are not accepted for POST /api/v1/projects; use admin token or user session",
+            )
 
         if user_cookie and not has_admin_hdr:
             u_verified = platform_store.verify_user_session(user_cookie)
@@ -1492,7 +1562,12 @@ def create_platform_router(
             return ("api_key", proj, auth.tenant_id, auth.key_id, None)
 
         u_sess, user, membership = auth_obj
-        permitted_roles = tuple(allowed_user_roles) if allowed_user_roles is not None else ("owner", "admin", "member")
+        if allowed_user_roles is not None:
+            permitted_roles = tuple(allowed_user_roles)
+        elif required_scope == "admin":
+            permitted_roles = ("owner", "admin")
+        else:
+            permitted_roles = ("owner", "admin", "member")
         if required_scope in ("write", "admin") and membership.role not in permitted_roles:
             raise HTTPException(status_code=403, detail="Insufficient role permissions")
         q_proj = explicit_project_id.strip() if isinstance(explicit_project_id, str) and explicit_project_id.strip() else None
@@ -1856,6 +1931,21 @@ def create_platform_router(
             x_csrf_token=x_csrf_token,
         )
 
+    def _resolve_sdk_setup_endpoint(request: Request) -> str:
+        """Resolve a safe public endpoint URL for SDK setup snippets (never reflecting spoofed Host)."""
+        if configured_public_base_url:
+            return configured_public_base_url
+        parsed_host = _extract_valid_host_header(request.headers.get("host"))
+        if parsed_host is None:
+            return _SAAS_DEFAULT_PUBLIC_BASE_URL if deployment_mode == "saas" else f"{request.url.scheme}://127.0.0.1"
+        netloc, hostname = parsed_host
+        if deployment_mode == "saas" and hostname not in allowed_saas_hosts:
+            return _SAAS_DEFAULT_PUBLIC_BASE_URL
+        scheme = "https" if _is_https_request(request) else request.url.scheme
+        if scheme not in ("http", "https"):
+            scheme = "https"
+        return f"{scheme}://{netloc}".rstrip("/")
+
     @router.get("/projects/{project_id}/sdk-setup")
     def get_project_sdk_setup(
         request: Request,
@@ -1873,9 +1963,7 @@ def create_platform_router(
             x_api_key=x_api_key,
             x_csrf_token=x_csrf_token,
         )
-        scheme = "https" if _is_https_request(request) else request.url.scheme
-        host = request.headers.get("host") or "adomo.cloud"
-        endpoint_url = f"{scheme}://{host}".rstrip("/")
+        endpoint_url = _resolve_sdk_setup_endpoint(request)
         env_block = (
             f"ADOMO_API_KEY=your_project_api_key\n"
             f"ADOMO_ENDPOINT={endpoint_url}\n"
@@ -2094,8 +2182,11 @@ def create_platform_router(
                 raise HTTPException(status_code=403, detail="Cross-project mutation denied")
         else:
             _u_sess, user, membership = auth_obj
-            if membership.role not in ("owner", "admin", "member"):
-                raise HTTPException(status_code=403, detail="Insufficient role to update project")
+            if membership.role not in ("owner", "admin"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only organization owners or admins can update project settings",
+                )
             tenant_id = membership.organization_id
             actor_id = user.user_id
 

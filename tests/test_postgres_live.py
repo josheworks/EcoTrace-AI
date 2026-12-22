@@ -1186,7 +1186,7 @@ class TestLivePostgresIntegration(unittest.TestCase):
                     headers={"X-CSRF-Token": m_csrf},
                     json={"name": "Cross Org Hijack"},
                 ).status_code,
-                404,
+                403,
             )
 
             # 5. Authorized org admin CAN create, rotate (cascading dashboard session revocation), and revoke admin keys
@@ -1455,6 +1455,7 @@ class TestLivePostgresIntegration(unittest.TestCase):
             self._created_org_ids.append(u_org_id)
             self._track_user_session_bucket(u_sid)
 
+            client.cookies.clear()
             client.cookies.set("adomo_session", dash_cookie)
             client.cookies.set("adomo_user_session", u_cookie)
 
@@ -1566,6 +1567,7 @@ class TestLivePostgresIntegration(unittest.TestCase):
             d_cookie2 = client.cookies.get("adomo_session", "")
             self._track_dashboard_session_bucket(d_sid2)
 
+            client.cookies.clear()
             client.cookies.set("adomo_user_session", u_cookie2)
             client.cookies.set("adomo_session", d_cookie2)
             del_res = client.delete("/api/v1/auth/session", headers={"X-CSRF-Token": u_csrf2})

@@ -291,6 +291,9 @@ _AUTH_SINGLETON_HEADER_NAMES = (
 )
 
 
+_AUTH_COOKIE_NAMES = ("adomo_user_session", "adomo_session")
+
+
 def find_duplicate_auth_header(headers: Mapping[str, Any]) -> Optional[str]:
     """Return the lowercase name of any duplicated authentication header, if present."""
     getlist_fn = getattr(headers, "getlist", None)
@@ -298,6 +301,31 @@ def find_duplicate_auth_header(headers: Mapping[str, Any]) -> Optional[str]:
         for hdr in _AUTH_SINGLETON_HEADER_NAMES:
             if len(getlist_fn(hdr)) > 1:
                 return hdr
+    return None
+
+
+def find_duplicate_auth_cookie(headers: Mapping[str, Any]) -> Optional[str]:
+    """Return the name of any duplicated authentication cookie across raw Cookie headers."""
+    getlist_fn = getattr(headers, "getlist", None)
+    if callable(getlist_fn):
+        raw_cookie_headers = [str(v) for v in getlist_fn("cookie") if v]
+    else:
+        raw = get_header_case_insensitive(headers, "cookie")
+        raw_cookie_headers = [raw] if raw else []
+    if not raw_cookie_headers:
+        return None
+    counts: Dict[str, int] = {}
+    for header_val in raw_cookie_headers:
+        for chunk in header_val.split(";"):
+            item = chunk.strip()
+            if not item or "=" not in item:
+                continue
+            name, _val = item.split("=", 1)
+            clean_name = name.strip()
+            if clean_name in _AUTH_COOKIE_NAMES:
+                counts[clean_name] = counts.get(clean_name, 0) + 1
+                if counts[clean_name] > 1:
+                    return clean_name
     return None
 
 
@@ -419,6 +447,7 @@ def install_security_handlers(
         # Rate limit /api/v1 and proxy endpoints BEFORE streaming/buffering request body.
         # Never trust unverified or duplicate credentials/cookies as bucket keys; fall back to client IP.
         dup_auth_hdr = find_duplicate_auth_header(request.headers)
+        dup_auth_cookie = find_duplicate_auth_cookie(request.headers)
         rate_headers: Dict[str, str] = {}
         if (
             rate_limiter is not None
@@ -428,6 +457,7 @@ def install_security_handlers(
             verified_identity: Optional[str] = None
             if (
                 dup_auth_hdr is None
+                and dup_auth_cookie is None
                 and credential_verifier is not None
                 and _has_auth_material(request)
             ):
@@ -490,6 +520,28 @@ def install_security_handlers(
             )
             _apply_security_headers(resp_dup.headers, request.url.path)
             return resp_dup
+
+        if dup_auth_cookie is not None and (
+            protected_path
+            or request.url.path == "/api"
+            or request.url.path.startswith("/api/")
+        ):
+            resp_dup_ck = JSONResponse(
+                status_code=400,
+                content=build_error_payload(
+                    code="duplicate_auth_cookie",
+                    message=f"Duplicate authentication cookie {dup_auth_cookie!r} is not permitted",
+                    request_id=req_id,
+                    trace_id=trace_id,
+                ),
+                headers={
+                    "X-Request-ID": req_id,
+                    "X-Trace-ID": trace_id,
+                    **rate_headers,
+                },
+            )
+            _apply_security_headers(resp_dup_ck.headers, request.url.path)
+            return resp_dup_ck
 
         # Dedicated tighter rate limit on sensitive customer auth mutation endpoints
         if (
