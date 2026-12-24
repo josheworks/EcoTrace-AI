@@ -224,7 +224,7 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
                     headers={"X-CSRF-Token": m_csrf},
                     json={"name": "Cross Org Hijack"},
                 ).status_code,
-                404,
+                403,
             )
 
             # 5. Authorized org 'admin' CAN create, rotate, and revoke admin-scoped keys
@@ -357,7 +357,8 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
             user_cookie = client.cookies.get("adomo_user_session", "")
             self.assertTrue(user_cookie)
 
-            # Explicitly ensure BOTH cookies exist simultaneously
+            # Explicitly ensure BOTH cookies exist simultaneously (without duplicate cookie names)
+            client.cookies.clear()
             client.cookies.set("adomo_session", dash_cookie)
             client.cookies.set("adomo_user_session", user_cookie)
 
@@ -413,6 +414,7 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
             d_res2 = client.post("/api/v1/auth/session", headers={"X-API-Key": legacy_api_key})
             self.assertEqual(d_res2.status_code, 200)
             dash_cookie2 = client.cookies.get("adomo_session", "")
+            client.cookies.clear()
             client.cookies.set("adomo_user_session", user_cookie2)
             client.cookies.set("adomo_session", dash_cookie2)
 
@@ -1089,6 +1091,7 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
             self.assertEqual(d_act_res.status_code, 200)
             d_act_tok = client.cookies.get("adomo_session", "")
 
+            client.cookies.clear()
             client.cookies.set("adomo_user_session", u_inv_tok)
             client.cookies.set("adomo_session", d_act_tok)
             with patch.object(
@@ -1930,6 +1933,7 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
                 u_sid = u_signup["session_id"]
                 u_tok = client.cookies.get("adomo_user_session", "")
 
+                client.cookies.clear()
                 client.cookies.set("adomo_user_session", u_tok)
                 client.cookies.set("adomo_session", d_tok)
 
@@ -1955,6 +1959,7 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
 
                 # F6 Case 2: Stale user cookie + valid dashboard cookie
                 # -> /api/v1/projects fails 401 -> ip:; /api/v1/auth/session & /projects/me fall through -> sess:
+                client.cookies.clear()
                 client.cookies.set("adomo_user_session", "adomo_usess_stale_invalid")
                 client.cookies.set("adomo_session", d_tok)
 

@@ -605,6 +605,15 @@ eco.verify_connection()</pre>
               <button type="button" class="btn btn-danger btn-sm" id="btn-delete-project">Delete Project</button>
             </div>
           </form>
+          <div id="delete-project-confirm-box" class="alert alert-error hidden mt-12">
+            <strong>Confirm permanent project deletion</strong>
+            <p class="muted mt-12" id="delete-project-confirm-label" style="margin-bottom:8px;">Type the project name or ID to confirm deletion.</p>
+            <div class="row-gap">
+              <input id="delete-project-confirm-input" type="text" placeholder="Project name or project_id" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0b111c;color:var(--text);min-width:240px;" />
+              <button type="button" class="btn btn-danger btn-sm" id="btn-confirm-delete-project" disabled>Confirm Delete Project</button>
+              <button type="button" class="btn btn-sm" id="btn-cancel-delete-project">Cancel</button>
+            </div>
+          </div>
         </div>
       </section>
     </main>
@@ -619,11 +628,55 @@ eco.verify_connection()</pre>
       memberships: [],
       projects: [],
       selectedProjectId: null,
+      selectedProjectName: null,
       csrfToken: null,
-      oneTimeApiKey: null,
+      oneTimeApiKey: null, // Scoped: { key, projectId, orgId }
+      pendingRevokeKeyId: null,
       sdkSetup: null,
       route: "/"
     };
+
+    function getCurrentOrgId() {
+      return state.organization ? state.organization.org_id : null;
+    }
+
+    function setOneTimeApiKey(rawKey, projectId, orgId) {
+      if (!rawKey || !projectId || !orgId) {
+        clearOneTimeApiKey();
+        return;
+      }
+      state.oneTimeApiKey = { key: String(rawKey), projectId: String(projectId), orgId: String(orgId) };
+    }
+
+    function getScopedOneTimeKey(projectId) {
+      const entry = state.oneTimeApiKey;
+      const curOrgId = getCurrentOrgId();
+      if (!entry || typeof entry !== "object") return null;
+      if (!projectId || !curOrgId) return null;
+      if (entry.projectId !== projectId || entry.orgId !== curOrgId) return null;
+      return entry.key || null;
+    }
+
+    function clearOneTimeApiKey() {
+      state.oneTimeApiKey = null;
+      const onbBox = $("onb-once-key-box");
+      const onbVal = $("onb-once-key-value");
+      if (onbBox) onbBox.classList.add("hidden");
+      if (onbVal) onbVal.textContent = "";
+      const keysBox = $("keys-once-box");
+      const keysVal = $("keys-once-value");
+      if (keysBox) keysBox.classList.add("hidden");
+      if (keysVal) keysVal.textContent = "";
+    }
+
+    function resetDeleteProjectConfirm() {
+      const box = $("delete-project-confirm-box");
+      const input = $("delete-project-confirm-input");
+      const btn = $("btn-confirm-delete-project");
+      if (box) box.classList.add("hidden");
+      if (input) input.value = "";
+      if (btn) btn.disabled = true;
+    }
 
     function $(id) { return document.getElementById(id); }
 
@@ -763,10 +816,10 @@ eco.verify_connection()</pre>
       }
     }
 
-    function renderSdkSnippets(container, setup) {
+    function renderSdkSnippets(container, setup, projectId) {
       clearEl(container);
       if (!setup) return;
-      const keyVal = state.oneTimeApiKey || "your_project_api_key";
+      const keyVal = getScopedOneTimeKey(projectId || state.selectedProjectId) || "your_project_api_key";
       const envText = String(setup.env_vars || "").replace("your_project_api_key", keyVal);
       const blocks = [
         ["1. Install Python SDK", setup.install_command],
@@ -836,7 +889,12 @@ eco.verify_connection()</pre>
         openBtn.className = "btn btn-primary btn-sm";
         openBtn.textContent = "Open Dashboard";
         openBtn.addEventListener("click", function () {
+          if (state.selectedProjectId !== p.project_id) {
+            clearOneTimeApiKey();
+            state.pendingRevokeKeyId = null;
+          }
           state.selectedProjectId = p.project_id;
+          state.selectedProjectName = p.name || null;
           navigate("/app/projects/" + p.project_id + "/overview");
         });
         const setupBtn = document.createElement("button");
@@ -844,7 +902,12 @@ eco.verify_connection()</pre>
         setupBtn.className = "btn btn-sm";
         setupBtn.textContent = "SDK & Keys";
         setupBtn.addEventListener("click", function () {
+          if (state.selectedProjectId !== p.project_id) {
+            clearOneTimeApiKey();
+            state.pendingRevokeKeyId = null;
+          }
           state.selectedProjectId = p.project_id;
+          state.selectedProjectName = p.name || null;
           navigate("/app/projects/" + p.project_id + "/setup");
         });
         actions.appendChild(openBtn);
@@ -886,15 +949,17 @@ eco.verify_connection()</pre>
         return;
       }
       $("onb-step-verify").classList.remove("hidden");
-      if (state.oneTimeApiKey) {
+      const scopedOnbKey = getScopedOneTimeKey(pid);
+      if (scopedOnbKey) {
         $("onb-once-key-box").classList.remove("hidden");
-        $("onb-once-key-value").textContent = state.oneTimeApiKey;
+        $("onb-once-key-value").textContent = scopedOnbKey;
       } else {
         $("onb-once-key-box").classList.add("hidden");
+        $("onb-once-key-value").textContent = "";
       }
       try {
         const setup = await apiFetch("/api/v1/projects/" + pid + "/sdk-setup");
-        renderSdkSnippets($("onb-sdk-snippets"), setup);
+        renderSdkSnippets($("onb-sdk-snippets"), setup, pid);
       } catch (err) {
         showAlert("app-global-alert", err.message, "error");
       }
@@ -1033,13 +1098,45 @@ eco.verify_connection()</pre>
         $("opt-guidance").textContent = recRes.guidance || "";
         const recBox = $("opt-recs-list");
         clearEl(recBox);
-        (recRes.recommendations || []).forEach(function (r) {
-          const c = document.createElement("div");
-          c.className = "card";
-          const t = document.createElement("strong"); t.textContent = r.title || r.category || "Optimization";
-          const d = document.createElement("p"); d.className = "muted"; d.textContent = r.description || r.summary || "";
-          c.appendChild(t); c.appendChild(d); recBox.appendChild(c);
-        });
+        const recs = recRes.recommendations || [];
+        if (!recs.length) {
+          const emptyP = document.createElement("p");
+          emptyP.className = "muted";
+          emptyP.textContent = "No optimization recommendations generated yet.";
+          recBox.appendChild(emptyP);
+        } else {
+          recs.forEach(function (r) {
+            const c = document.createElement("div");
+            c.className = "card";
+            const t = document.createElement("strong");
+            t.textContent = r.title || r.category || "Optimization";
+            c.appendChild(t);
+            const mainText = r.finding || r.explanation || r.description || r.summary || "";
+            if (mainText) {
+              const d = document.createElement("p");
+              d.className = "muted";
+              d.textContent = mainText;
+              c.appendChild(d);
+            }
+            if (r.finding && r.explanation) {
+              const ex = document.createElement("p");
+              ex.className = "muted";
+              ex.textContent = r.explanation;
+              c.appendChild(ex);
+            }
+            const metaParts = [];
+            if (r.expected_benefit) metaParts.push("Expected benefit: " + r.expected_benefit);
+            if (r.confidence_label) metaParts.push("Confidence: " + r.confidence_label);
+            if (metaParts.length) {
+              const meta = document.createElement("p");
+              meta.className = "muted";
+              meta.style.fontSize = "12px";
+              meta.textContent = metaParts.join(" | ");
+              c.appendChild(meta);
+            }
+            recBox.appendChild(c);
+          });
+        }
         const detBody = $("opt-detections-tbody");
         clearEl(detBody);
         const dets = detRes.detections || [];
@@ -1071,7 +1168,7 @@ eco.verify_connection()</pre>
       showAppView("app-view-setup");
       try {
         const setup = await apiFetch("/api/v1/projects/" + pid + "/sdk-setup");
-        renderSdkSnippets($("setup-snippets-box"), setup);
+        renderSdkSnippets($("setup-snippets-box"), setup, pid);
       } catch (err) {
         showAlert("app-global-alert", err.message, "error");
       }
@@ -1096,12 +1193,22 @@ eco.verify_connection()</pre>
 
     async function loadProjectKeysAndSettings(pid) {
       showAppView("app-view-api-keys");
+      resetDeleteProjectConfirm();
+      const scopedKey = getScopedOneTimeKey(pid);
+      if (scopedKey) {
+        $("keys-once-value").textContent = scopedKey;
+        $("keys-once-box").classList.remove("hidden");
+      } else {
+        $("keys-once-value").textContent = "";
+        $("keys-once-box").classList.add("hidden");
+      }
       try {
         const [projRes, keysRes] = await Promise.all([
           apiFetch("/api/v1/projects/" + pid),
           apiFetch("/api/v1/projects/" + pid + "/keys")
         ]);
         const proj = projRes.project || {};
+        state.selectedProjectName = proj.name || null;
         $("edit-proj-name").value = proj.name || "";
         $("edit-proj-env").value = proj.environment || "production";
         $("edit-proj-ret").value = proj.retention_days != null ? String(proj.retention_days) : "";
@@ -1127,24 +1234,43 @@ eco.verify_connection()</pre>
             rotBtn.type = "button"; rotBtn.className = "btn btn-sm"; rotBtn.textContent = "Rotate";
             rotBtn.addEventListener("click", async function () {
               try {
+                state.pendingRevokeKeyId = null;
                 const res = await apiFetch("/api/v1/projects/" + pid + "/keys/" + k.key_id + "/rotate", { method: "POST", body: { revoke_old: true } });
-                state.oneTimeApiKey = res.api_key;
-                $("keys-once-value").textContent = res.api_key;
-                $("keys-once-box").classList.remove("hidden");
-                await loadProjectKeysAndSettings(pid);
-              } catch (err) { showAlert("app-global-alert", err.message, "error"); }
-            });
-            const revBtn = document.createElement("button");
-            revBtn.type = "button"; revBtn.className = "btn btn-danger btn-sm"; revBtn.textContent = "Revoke";
-            revBtn.style.marginLeft = "6px";
-            revBtn.addEventListener("click", async function () {
-              try {
-                await apiFetch("/api/v1/projects/" + pid + "/keys/" + k.key_id, { method: "DELETE" });
+                setOneTimeApiKey(res.api_key, pid, getCurrentOrgId());
                 await loadProjectKeysAndSettings(pid);
               } catch (err) { showAlert("app-global-alert", err.message, "error"); }
             });
             actTd.appendChild(rotBtn);
-            actTd.appendChild(revBtn);
+            if (state.pendingRevokeKeyId === k.key_id) {
+              const confirmRevBtn = document.createElement("button");
+              confirmRevBtn.type = "button"; confirmRevBtn.className = "btn btn-danger btn-sm"; confirmRevBtn.textContent = "Confirm Revoke";
+              confirmRevBtn.style.marginLeft = "6px";
+              confirmRevBtn.addEventListener("click", async function () {
+                try {
+                  state.pendingRevokeKeyId = null;
+                  await apiFetch("/api/v1/projects/" + pid + "/keys/" + k.key_id, { method: "DELETE" });
+                  await loadProjectKeysAndSettings(pid);
+                } catch (err) { showAlert("app-global-alert", err.message, "error"); }
+              });
+              const cancelRevBtn = document.createElement("button");
+              cancelRevBtn.type = "button"; cancelRevBtn.className = "btn btn-sm"; cancelRevBtn.textContent = "Cancel";
+              cancelRevBtn.style.marginLeft = "6px";
+              cancelRevBtn.addEventListener("click", function () {
+                state.pendingRevokeKeyId = null;
+                loadProjectKeysAndSettings(pid);
+              });
+              actTd.appendChild(confirmRevBtn);
+              actTd.appendChild(cancelRevBtn);
+            } else {
+              const revBtn = document.createElement("button");
+              revBtn.type = "button"; revBtn.className = "btn btn-danger btn-sm"; revBtn.textContent = "Revoke";
+              revBtn.style.marginLeft = "6px";
+              revBtn.addEventListener("click", function () {
+                state.pendingRevokeKeyId = k.key_id;
+                loadProjectKeysAndSettings(pid);
+              });
+              actTd.appendChild(revBtn);
+            }
           } else {
             actTd.textContent = "-";
           }
@@ -1240,7 +1366,14 @@ eco.verify_connection()</pre>
       if (m) {
         const pid = decodeURIComponent(m[1]);
         const sub = m[2];
+        if (state.selectedProjectId !== pid) {
+          clearOneTimeApiKey();
+          state.pendingRevokeKeyId = null;
+          resetDeleteProjectConfirm();
+        }
         state.selectedProjectId = pid;
+        const matchedProj = state.projects.find(function (p) { return p.project_id === pid; });
+        state.selectedProjectName = matchedProj ? matchedProj.name : null;
         updateHeaderAndSidebar();
         if (sub === "overview") return await loadProjectOverview(pid);
         if (sub === "analytics") return await loadProjectAnalytics(pid);
@@ -1267,14 +1400,29 @@ eco.verify_connection()</pre>
 
       $("btn-logout").addEventListener("click", async function () {
         try { await apiFetch("/api/v1/auth/logout", { method: "POST" }); } catch (_err) {}
-        state.user = null; state.csrfToken = null; state.projects = []; state.selectedProjectId = null; state.oneTimeApiKey = null;
+        state.user = null;
+        state.organization = null;
+        state.memberships = [];
+        state.csrfToken = null;
+        state.projects = [];
+        state.selectedProjectId = null;
+        state.selectedProjectName = null;
+        state.pendingRevokeKeyId = null;
+        state.sdkSetup = null;
+        clearOneTimeApiKey();
+        resetDeleteProjectConfirm();
         navigate("/login");
       });
 
       $("org-switcher").addEventListener("change", async function () {
         try {
+          clearOneTimeApiKey();
+          state.pendingRevokeKeyId = null;
+          state.sdkSetup = null;
+          resetDeleteProjectConfirm();
           await apiFetch("/api/v1/organizations/switch", { method: "POST", body: { organization_id: $("org-switcher").value } });
           state.selectedProjectId = null;
+          state.selectedProjectName = null;
           await loadSessionAndWorkspace();
           navigate("/app/projects");
         } catch (err) {
@@ -1361,7 +1509,10 @@ eco.verify_connection()</pre>
             }
           });
           const pid = res.project.project_id;
+          clearOneTimeApiKey();
+          state.pendingRevokeKeyId = null;
           state.selectedProjectId = pid;
+          state.selectedProjectName = res.project.name || null;
           navigate("/app/projects/" + pid + "/settings/api-keys");
         } catch (err) {
           showAlert("app-global-alert", err.message, "error");
@@ -1408,7 +1559,7 @@ eco.verify_connection()</pre>
             method: "POST",
             body: { name: $("onb-key-name").value.trim() || "sdk-onboarding", scopes: ["ingest", "dashboard"] }
           });
-          state.oneTimeApiKey = res.api_key;
+          setOneTimeApiKey(res.api_key, pid, getCurrentOrgId());
           await loadSessionAndWorkspace();
           await loadAndRenderOnboarding();
         } catch (err) {
@@ -1417,13 +1568,15 @@ eco.verify_connection()</pre>
       });
 
       $("btn-copy-onb-key").addEventListener("click", function () {
-        if (state.oneTimeApiKey && navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(state.oneTimeApiKey).catch(function () {});
+        const key = getScopedOneTimeKey(state.selectedProjectId);
+        if (key && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(key).catch(function () {});
         }
       });
       $("btn-copy-new-key").addEventListener("click", function () {
-        if (state.oneTimeApiKey && navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(state.oneTimeApiKey).catch(function () {});
+        const key = getScopedOneTimeKey(state.selectedProjectId);
+        if (key && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(key).catch(function () {});
         }
       });
 
@@ -1464,17 +1617,16 @@ eco.verify_connection()</pre>
       $("form-create-key").addEventListener("submit", async function (e) {
         e.preventDefault();
         if (!state.selectedProjectId) return;
+        const pid = state.selectedProjectId;
         const scopes = $("key-scope-select").value.split(",");
         try {
-          const res = await apiFetch("/api/v1/projects/" + state.selectedProjectId + "/keys", {
+          const res = await apiFetch("/api/v1/projects/" + pid + "/keys", {
             method: "POST",
             body: { name: $("key-name-input").value.trim(), scopes: scopes }
           });
-          state.oneTimeApiKey = res.api_key;
-          $("keys-once-value").textContent = res.api_key;
-          $("keys-once-box").classList.remove("hidden");
+          setOneTimeApiKey(res.api_key, pid, getCurrentOrgId());
           $("key-name-input").value = "";
-          await loadProjectKeysAndSettings(state.selectedProjectId);
+          await loadProjectKeysAndSettings(pid);
         } catch (err) { showAlert("app-global-alert", err.message, "error"); }
       });
 
@@ -1486,19 +1638,66 @@ eco.verify_connection()</pre>
           environment: $("edit-proj-env").value
         };
         const retVal = $("edit-proj-ret").value.trim();
-        if (retVal) body.retention_days = Number(retVal);
+        if (retVal === "") {
+          body.retention_days = null;
+        } else {
+          const parsedRet = Number(retVal);
+          if (!Number.isInteger(parsedRet) || parsedRet < 0) {
+            showAlert("app-global-alert", "Retention days must be a non-negative integer or blank for default.", "error");
+            return;
+          }
+          body.retention_days = parsedRet;
+        }
         try {
           await apiFetch("/api/v1/projects/" + state.selectedProjectId, { method: "PATCH", body: body });
           showAlert("app-global-alert", "Project settings updated.", "success");
           await loadSessionAndWorkspace();
+          await loadProjectKeysAndSettings(state.selectedProjectId);
         } catch (err) { showAlert("app-global-alert", err.message, "error"); }
       });
 
-      $("btn-delete-project").addEventListener("click", async function () {
+      function isDeleteConfirmMatched(val) {
+        const cleaned = String(val || "").trim();
+        if (!cleaned) return false;
+        const pid = state.selectedProjectId || "";
+        const pname = state.selectedProjectName || "";
+        return (pid && cleaned === pid) || (pname && cleaned === pname);
+      }
+
+      $("btn-delete-project").addEventListener("click", function () {
         if (!state.selectedProjectId) return;
+        const label = state.selectedProjectName
+          ? ("Type \"" + state.selectedProjectName + "\" or \"" + state.selectedProjectId + "\" to permanently delete this project.")
+          : ("Type \"" + state.selectedProjectId + "\" to permanently delete this project.");
+        $("delete-project-confirm-label").textContent = label;
+        $("delete-project-confirm-input").value = "";
+        $("btn-confirm-delete-project").disabled = true;
+        $("delete-project-confirm-box").classList.remove("hidden");
+        $("delete-project-confirm-input").focus();
+      });
+
+      $("delete-project-confirm-input").addEventListener("input", function () {
+        $("btn-confirm-delete-project").disabled = !isDeleteConfirmMatched($("delete-project-confirm-input").value);
+      });
+
+      $("btn-cancel-delete-project").addEventListener("click", function () {
+        resetDeleteProjectConfirm();
+      });
+
+      $("btn-confirm-delete-project").addEventListener("click", async function () {
+        if (!state.selectedProjectId) return;
+        if (!isDeleteConfirmMatched($("delete-project-confirm-input").value)) return;
+        const pid = state.selectedProjectId;
         try {
-          await apiFetch("/api/v1/projects/" + state.selectedProjectId, { method: "DELETE" });
+          await apiFetch(
+            "/api/v1/projects/" + encodeURIComponent(pid) + "?confirm=" + encodeURIComponent(pid),
+            { method: "DELETE" }
+          );
+          clearOneTimeApiKey();
+          resetDeleteProjectConfirm();
+          state.pendingRevokeKeyId = null;
           state.selectedProjectId = null;
+          state.selectedProjectName = null;
           await loadSessionAndWorkspace();
           navigate("/app/projects");
         } catch (err) { showAlert("app-global-alert", err.message, "error"); }
