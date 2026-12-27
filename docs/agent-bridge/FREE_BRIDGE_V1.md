@@ -1,7 +1,7 @@
 # ADOMO Agent Bridge — Free v1
 
-Status: design / implementation handoff  
-Target: local development on Linux Mint; no paid API services  
+Status: design / implementation handoff
+Target: local development on Linux Mint; no paid API services
 Repository: `josheworks/EcoTrace-AI`
 
 ## 1. Goal
