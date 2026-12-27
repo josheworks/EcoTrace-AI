@@ -125,6 +125,10 @@ class AgyCliExecutor(TaskExecutor):
             raise ExecutorError(
                 f"Invalid agy --mode {mode!r}; expected one of {sorted(VALID_AGY_MODES)}."
             )
+        if mode != "plan" and not sandbox:
+            raise ExecutorError(
+                "Non-plan agy execution modes require --sandbox to remain enabled."
+            )
         if print_timeout_seconds < 0:
             raise ExecutorError("print_timeout_seconds must be non-negative.")
         self._binary_path = binary_path
@@ -173,13 +177,13 @@ class AgyCliExecutor(TaskExecutor):
         cmd = self.build_command(agy_bin, task, worktree_path)
         display_cmd = " ".join(cmd[:-1]) + " <task-prompt>"
 
-        if dry_run or not self._allow_execute:
+        if dry_run:
             return ExecutionResult(
                 executor_name=self.name,
-                status="dry_run" if dry_run else "handoff",
+                status="dry_run",
                 dry_run=True,
                 summary=(
-                    "Dry-run / opt-in guard active: prepared verified `agy --print` command "
+                    "Dry-run guard active: prepared verified `agy --print` command "
                     "without executing."
                 ),
                 handoff_instruction=display_cmd,
@@ -191,13 +195,26 @@ class AgyCliExecutor(TaskExecutor):
                 ),
             )
 
+        if not self._allow_execute:
+            return ExecutionResult(
+                executor_name=self.name,
+                status="failed",
+                dry_run=False,
+                summary="Execution refused: AgyCliExecutor requires explicit allow_execute=True opt-in.",
+                handoff_instruction=display_cmd,
+                commands=(
+                    CommandResult(command=display_cmd, exit_code=None, executed=False),
+                ),
+                known_gaps=("Missing explicit allow_execute=True opt-in.",),
+            )
+
         resolved_bin = self.resolve_binary()
         if not resolved_bin:
             return ExecutionResult(
                 executor_name=self.name,
-                status="handoff",
+                status="failed",
                 dry_run=False,
-                summary="Installed `agy` CLI not found; falling back to safe handoff.",
+                summary="Execution failed: installed `agy` CLI was not found in PATH.",
                 handoff_instruction=build_task_handoff_prompt(task, worktree_path),
                 known_gaps=("`agy` binary not found in PATH.",),
             )

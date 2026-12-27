@@ -27,6 +27,7 @@ from tools.agent_bridge.models import (
     InvalidStateTransitionError,
     PreflightError,
     PreflightResult,
+    ScopeCheckResult,
     StateRecord,
     TaskValidationError,
     WorkerReport,
@@ -36,10 +37,12 @@ from tools.agent_bridge.models import (
 )
 from tools.agent_bridge.parser import parse_task_body, validate_task_issue
 from tools.agent_bridge.preflight import (
+    collect_worktree_changed_paths,
     inspect_worktree,
     is_path_allowed,
     run_preflight,
     validate_changed_paths,
+    verify_post_execution_scope,
 )
 from tools.agent_bridge.redaction import redact_mapping, redact_text, redact_value
 from tools.agent_bridge.worker import AgentBridgeWorker, StateMachineTracker, main
@@ -69,12 +72,14 @@ __all__ = [
     "PreflightResult",
     "ReviewerAdapter",
     "ReviewerDecision",
+    "ScopeCheckResult",
     "StateMachineTracker",
     "StateRecord",
     "TaskExecutor",
     "TaskValidationError",
     "WorkerReport",
     "WorktreeStatus",
+    "collect_worktree_changed_paths",
     "extract_bridge_state",
     "inspect_worktree",
     "is_path_allowed",
@@ -87,4 +92,5 @@ __all__ = [
     "validate_changed_paths",
     "validate_task_issue",
     "validate_transition",
+    "verify_post_execution_scope",
 ]

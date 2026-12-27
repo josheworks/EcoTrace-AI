@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import getpass
 import json
 import socket
@@ -26,14 +27,16 @@ from tools.agent_bridge.models import (
     STATE_RUNNING,
     BridgeError,
     BridgeTask,
+    ExecutionResult,
     GitHubIssue,
     PreflightResult,
+    ScopeCheckResult,
     StateRecord,
     WorkerReport,
     validate_transition,
 )
 from tools.agent_bridge.parser import validate_task_issue
-from tools.agent_bridge.preflight import run_preflight
+from tools.agent_bridge.preflight import run_preflight, verify_post_execution_scope
 from tools.agent_bridge.redaction import redact_text, redact_value
 
 
@@ -120,12 +123,14 @@ class AgentBridgeWorker:
         changed_files: Sequence[str] | None = None,
         dry_run: bool = True,
         execute: bool = False,
+        allow_high_risk: bool = False,
     ) -> WorkerReport:
         """Discover, validate, preflight, and execute (if opted-in) a single issue."""
         effective_dry_run = dry_run or not execute
         timestamp = _utc_now()
         errors: list[str] = []
         preflight: PreflightResult | None = None
+        post_check: ScopeCheckResult | None = None
         tracker: StateMachineTracker | None = None
 
         try:
@@ -163,7 +168,7 @@ class AgentBridgeWorker:
             expected_head=expected_head,
             changed_files=changed_files,
         )
-        if not preflight.ok:
+        if not preflight.ok or preflight.worktree is None:
             tracker.transition(
                 STATE_BLOCKED,
                 reason="Preflight safety check failed: " + "; ".join(preflight.errors),
@@ -179,7 +184,32 @@ class AgentBridgeWorker:
                 preflight=preflight,
                 execution=None,
                 transitions=tuple(tracker.history),
-                errors=preflight.errors,
+                errors=tuple(redact_text(err) for err in preflight.errors),
+            )
+
+        if (
+            not effective_dry_run
+            and task.risk_level == "high"
+            and self._executor.name != "noop"
+            and not allow_high_risk
+        ):
+            msg = (
+                "Execution refused: high-risk task requires explicit "
+                "allow_high_risk=True (--allow-high-risk) opt-in."
+            )
+            tracker.transition(STATE_BLOCKED, reason=msg)
+            return WorkerReport(
+                issue_number=task.issue_number,
+                repository=task.repository,
+                target_branch=task.target_branch,
+                dry_run=effective_dry_run,
+                final_state=tracker.current_state,
+                worker_id=self._worker_id,
+                timestamp_utc=timestamp,
+                preflight=preflight,
+                execution=None,
+                transitions=tuple(tracker.history),
+                errors=(msg,),
             )
 
         tracker.transition(
@@ -191,32 +221,90 @@ class AgentBridgeWorker:
             ),
         )
 
-        execution = self._executor.execute(
-            task, worktree_path, dry_run=effective_dry_run
+        try:
+            execution = self._executor.execute(
+                task, worktree_path, dry_run=effective_dry_run
+            )
+        except Exception as exc:
+            redacted_exc = redact_text(str(exc))
+            execution = ExecutionResult(
+                executor_name=getattr(self._executor, "name", "unknown"),
+                status="failed",
+                dry_run=effective_dry_run,
+                summary=f"Executor raised {type(exc).__name__}: {redacted_exc}",
+                known_gaps=("Execution aborted due to unhandled executor exception.",),
+            )
+
+        baseline_wt = preflight.worktree
+        post_check = verify_post_execution_scope(
+            task,
+            worktree_path,
+            baseline_branch=baseline_wt.branch,
+            baseline_head=baseline_wt.head_sha,
+            reported_changed_files=execution.changed_files,
         )
 
-        if execution.status == "failed":
-            tracker.transition(STATE_BLOCKED, reason=execution.summary)
+        if effective_dry_run and post_check.changed_files:
+            post_check = ScopeCheckResult(
+                ok=False,
+                changed_files=post_check.changed_files,
+                violations=(
+                    *post_check.violations,
+                    "Dry-run invariant violated: worktree was modified during dry-run.",
+                ),
+                head_sha=post_check.head_sha,
+                branch=post_check.branch,
+            )
+
+        real_commit_sha = (
+            post_check.head_sha
+            if (post_check.head_sha and post_check.head_sha != baseline_wt.head_sha)
+            else execution.commit_sha
+        )
+        execution = replace(
+            execution,
+            summary=redact_text(execution.summary),
+            handoff_instruction=redact_text(execution.handoff_instruction),
+            changed_files=post_check.changed_files or execution.changed_files,
+            commit_sha=real_commit_sha,
+            known_gaps=tuple(redact_text(g) for g in execution.known_gaps),
+        )
+
+        if execution.status not in ("dry_run", "handoff", "executed"):
             errors.append(redact_text(execution.summary))
-        elif execution.status in ("dry_run", "handoff", "executed"):
+        if not post_check.ok:
+            errors.extend(redact_text(v) for v in post_check.violations)
+
+        if errors:
+            tracker.transition(STATE_BLOCKED, reason="; ".join(errors))
+        else:
             tracker.transition(STATE_REVIEW, reason=execution.summary)
 
         known_gaps = list(execution.known_gaps)
-        reviewer_decision = self._reviewer.review(
-            WorkerReport(
-                issue_number=task.issue_number,
-                repository=task.repository,
-                target_branch=task.target_branch,
-                dry_run=effective_dry_run,
-                final_state=tracker.current_state,
-                worker_id=self._worker_id,
-                timestamp_utc=timestamp,
-                preflight=preflight,
-                execution=execution,
-            )
+        provisional_report = WorkerReport(
+            issue_number=task.issue_number,
+            repository=task.repository,
+            target_branch=task.target_branch,
+            dry_run=effective_dry_run,
+            final_state=tracker.current_state,
+            worker_id=self._worker_id,
+            timestamp_utc=timestamp,
+            preflight=preflight,
+            execution=execution,
+            transitions=tuple(tracker.history),
+            errors=tuple(errors),
+            post_check=post_check,
         )
-        if reviewer_decision.status == "disabled":
-            known_gaps.append(reviewer_decision.summary)
+        try:
+            reviewer_decision = self._reviewer.review(provisional_report)
+            reviewer_status = reviewer_decision.status
+            if reviewer_decision.status == "disabled":
+                known_gaps.append(redact_text(reviewer_decision.summary))
+        except Exception as exc:
+            reviewer_status = "blocked"
+            known_gaps.append(
+                f"Reviewer adapter raised {type(exc).__name__}: {redact_text(str(exc))}"
+            )
 
         return WorkerReport(
             issue_number=task.issue_number,
@@ -230,8 +318,9 @@ class AgentBridgeWorker:
             execution=execution,
             transitions=tuple(tracker.history),
             errors=tuple(errors),
-            reviewer_status=reviewer_decision.status,
-            known_gaps=tuple(dict.fromkeys(known_gaps)),
+            reviewer_status=reviewer_status,
+            known_gaps=tuple(dict.fromkeys(redact_text(g) for g in known_gaps)),
+            post_check=post_check,
         )
 
 
@@ -265,6 +354,17 @@ def _report_to_dict(report: WorkerReport) -> dict[str, object]:
                 "is_clean": report.preflight.worktree.is_clean if report.preflight.worktree else None,
             }
             if report.preflight is not None
+            else None
+        ),
+        "post_check": (
+            {
+                "ok": report.post_check.ok,
+                "changed_files": list(report.post_check.changed_files),
+                "violations": list(report.post_check.violations),
+                "branch": report.post_check.branch,
+                "head_sha": report.post_check.head_sha,
+            }
+            if report.post_check is not None
             else None
         ),
         "execution": (
@@ -322,6 +422,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Explicitly opt out of dry-run mode (still refuses dirty worktrees).",
+    )
+    parser.add_argument(
+        "--allow-high-risk",
+        action="store_true",
+        default=False,
+        help="Allow non-noop execution for tasks labeled risk_level=high.",
     )
     parser.add_argument(
         "--executor",
@@ -398,10 +504,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected_head=args.head,
         dry_run=dry_run,
         execute=args.execute,
+        allow_high_risk=args.allow_high_risk,
     )
     if args.json:
         print(json.dumps(_report_to_dict(report), indent=2))
     else:
         print(report.to_markdown())
 
-    return 0 if not report.errors and (report.preflight is None or report.preflight.ok) else 1
+    return (
+        0
+        if not report.errors
+        and (report.preflight is None or report.preflight.ok)
+        and (report.post_check is None or report.post_check.ok)
+        else 1
+    )

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Iterable, Literal
 
+from tools.agent_bridge.redaction import redact_text
+
 BRIDGE_LABEL = "agent-bridge"
 
 STATE_READY = "agent-ready"
@@ -147,6 +149,17 @@ class PreflightResult:
 
 
 @dataclass(frozen=True)
+class ScopeCheckResult:
+    """Outcome of post-execution Git diff and path-scope verification."""
+
+    ok: bool
+    changed_files: tuple[str, ...] = ()
+    violations: tuple[str, ...] = ()
+    head_sha: str = ""
+    branch: str = ""
+
+
+@dataclass(frozen=True)
 class CommandResult:
     """Result of a command planned or executed during task handling."""
 
@@ -200,6 +213,7 @@ class WorkerReport:
     errors: tuple[str, ...] = ()
     reviewer_status: str = "manual_chatgpt_session_required"
     known_gaps: tuple[str, ...] = field(default_factory=tuple)
+    post_check: ScopeCheckResult | None = None
 
     def to_markdown(self) -> str:
         """Render a concise Markdown worker report safe for GitHub comments."""
@@ -225,6 +239,17 @@ class WorkerReport:
             )
             for err in self.preflight.errors:
                 lines.append(f"  - Preflight error: {err}")
+        if self.post_check is not None:
+            lines.append(
+                f"- Post-execution scope check: `{'PASS' if self.post_check.ok else 'FAIL'}`"
+                + (
+                    f" (branch=`{self.post_check.branch}`, head=`{self.post_check.head_sha[:12]}`)"
+                    if self.post_check.head_sha
+                    else ""
+                )
+            )
+            for violation in self.post_check.violations:
+                lines.append(f"  - Scope violation: {violation}")
         if self.execution is not None:
             lines.append(
                 f"- Executor: `{self.execution.executor_name}` (`{self.execution.status}`)"
@@ -259,4 +284,4 @@ class WorkerReport:
             lines.append("- Known gaps:")
             for gap in gaps:
                 lines.append(f"  - {gap}")
-        return "\n".join(lines)
+        return redact_text("\n".join(lines))

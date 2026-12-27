@@ -1,4 +1,4 @@
-"""Git worktree safety preflight and path-scope enforcement."""
+"""Git worktree safety preflight and post-execution path-scope enforcement."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ from tools.agent_bridge.models import (
     BridgeTask,
     PreflightError,
     PreflightResult,
+    ScopeCheckResult,
     WorktreeStatus,
 )
 from tools.agent_bridge.redaction import redact_text
+
+ALWAYS_FORBIDDEN_PATTERNS: tuple[str, ...] = (".git/**", ".git")
 
 
 def _run_git(worktree_path: Path, *args: str) -> str:
@@ -83,7 +86,11 @@ def _matches_scope_pattern(rel_path: str, pattern: str) -> bool:
         return rel_path == prefix or rel_path.startswith(f"{prefix}/")
 
     if any(ch in norm_pattern for ch in ("*", "?", "[")):
-        return fnmatch.fnmatch(rel_path, norm_pattern)
+        if fnmatch.fnmatchcase(rel_path, norm_pattern):
+            return True
+        if norm_pattern.startswith("**/"):
+            return fnmatch.fnmatchcase(rel_path, norm_pattern[3:])
+        return False
 
     return rel_path == norm_pattern or rel_path.startswith(f"{norm_pattern}/")
 
@@ -95,7 +102,8 @@ def is_path_allowed(
 ) -> bool:
     """Return True only if rel_path matches allowed_paths and no forbidden_paths."""
     normalized = _normalize_rel_path(rel_path)
-    if any(_matches_scope_pattern(normalized, pat) for pat in forbidden_paths):
+    effective_forbidden = (*ALWAYS_FORBIDDEN_PATTERNS, *forbidden_paths)
+    if any(_matches_scope_pattern(normalized, pat) for pat in effective_forbidden):
         return False
     return any(_matches_scope_pattern(normalized, pat) for pat in allowed_paths)
 
@@ -111,13 +119,184 @@ def validate_changed_paths(
         try:
             allowed = is_path_allowed(path, allowed_paths, forbidden_paths)
         except PreflightError as exc:
-            errors.append(str(exc))
+            errors.append(redact_text(str(exc)))
             continue
         if not allowed:
             errors.append(
-                f"Changed path {path!r} violates task allowed/forbidden path scope."
+                f"Changed path {redact_text(path)!r} violates task allowed/forbidden path scope."
             )
     return errors
+
+
+def _parse_porcelain_z_paths(raw: str) -> list[str]:
+    """Extract all touched paths (including rename/copy sources) from `git status -z`."""
+    if not raw:
+        return []
+    tokens = raw.split("\0")
+    paths: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        if len(entry) < 4:
+            continue
+        status_xy = entry[:2]
+        path = entry[3:]
+        if path:
+            paths.append(path)
+        if "R" in status_xy or "C" in status_xy:
+            if idx < len(tokens) and tokens[idx]:
+                paths.append(tokens[idx])
+            idx += 1
+    return paths
+
+
+def _parse_nul_lines(raw: str) -> list[str]:
+    return [item for item in raw.split("\0") if item]
+
+
+def collect_worktree_changed_paths(
+    worktree_path: Path,
+    *,
+    baseline_head: str | None = None,
+) -> tuple[str, ...]:
+    """Collect modified, staged, renamed, untracked, and newly committed paths."""
+    resolved = worktree_path.resolve()
+    touched: set[str] = set()
+
+    porcelain_z = _run_git(
+        resolved, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"
+    )
+    for path in _parse_porcelain_z_paths(porcelain_z):
+        touched.add(_normalize_rel_path(path))
+
+    # Include diff against HEAD (unstaged & staged) cleanly without renames hiding paths
+    diff_head = _run_git(
+        resolved,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "HEAD",
+    )
+    for path in _parse_nul_lines(diff_head):
+        touched.add(_normalize_rel_path(path))
+
+    if baseline_head:
+        current_head = _run_git(resolved, "rev-parse", "HEAD").strip()
+        if current_head != baseline_head.strip():
+            commit_diff = _run_git(
+                resolved,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                f"{baseline_head.strip()}..HEAD",
+            )
+            for path in _parse_nul_lines(commit_diff):
+                touched.add(_normalize_rel_path(path))
+
+    return tuple(sorted(touched))
+
+
+def _check_symlink_target_scope(
+    worktree_path: Path,
+    rel_path: str,
+    allowed_paths: Sequence[str],
+    forbidden_paths: Sequence[str],
+) -> str | None:
+    """Reject symlinks that escape the worktree root or resolve to disallowed paths."""
+    root_resolved = worktree_path.resolve()
+    candidate = worktree_path / rel_path
+    if not candidate.is_symlink():
+        return None
+    try:
+        target_resolved = candidate.resolve(strict=False)
+        target_rel = target_resolved.relative_to(root_resolved).as_posix()
+    except ValueError:
+        return f"Symlink {rel_path!r} points outside worktree root."
+
+    if not target_rel or target_rel == ".":
+        return f"Symlink {rel_path!r} resolves to worktree root."
+    if not is_path_allowed(target_rel, allowed_paths, forbidden_paths):
+        return (
+            f"Symlink {rel_path!r} points to disallowed/forbidden path {target_rel!r}."
+        )
+    return None
+
+
+def verify_post_execution_scope(
+    task: BridgeTask,
+    worktree_path: Path,
+    *,
+    baseline_branch: str,
+    baseline_head: str,
+    reported_changed_files: Sequence[str] = (),
+) -> ScopeCheckResult:
+    """Verify actual Git diff, branch state, and symlinks against task scope."""
+    violations: list[str] = []
+    try:
+        status = inspect_worktree(worktree_path)
+    except PreflightError as exc:
+        return ScopeCheckResult(
+            ok=False,
+            changed_files=tuple(reported_changed_files),
+            violations=(redact_text(str(exc)),),
+        )
+
+    if not status.branch:
+        violations.append("Worktree entered detached HEAD state during execution.")
+    elif baseline_branch and status.branch != baseline_branch:
+        violations.append(
+            f"Worktree branch changed unexpectedly during execution: "
+            f"{baseline_branch!r} -> {status.branch!r}."
+        )
+
+    try:
+        git_changed = collect_worktree_changed_paths(
+            worktree_path, baseline_head=baseline_head
+        )
+    except PreflightError as exc:
+        return ScopeCheckResult(
+            ok=False,
+            changed_files=tuple(reported_changed_files),
+            violations=(*violations, redact_text(str(exc))),
+            head_sha=status.head_sha,
+            branch=status.branch,
+        )
+
+    combined_set: set[str] = set(git_changed)
+    for reported in reported_changed_files:
+        try:
+            combined_set.add(_normalize_rel_path(reported))
+        except PreflightError as exc:
+            violations.append(redact_text(str(exc)))
+
+    all_changed = tuple(sorted(combined_set))
+    violations.extend(
+        validate_changed_paths(all_changed, task.allowed_paths, task.forbidden_paths)
+    )
+
+    for rel_path in all_changed:
+        symlink_err = _check_symlink_target_scope(
+            worktree_path, rel_path, task.allowed_paths, task.forbidden_paths
+        )
+        if symlink_err:
+            violations.append(symlink_err)
+
+    return ScopeCheckResult(
+        ok=len(violations) == 0,
+        changed_files=all_changed,
+        violations=tuple(violations),
+        head_sha=status.head_sha,
+        branch=status.branch,
+    )
 
 
 def run_preflight(
@@ -135,7 +314,7 @@ def run_preflight(
     try:
         status = inspect_worktree(worktree_path)
     except PreflightError as exc:
-        return PreflightResult(ok=False, worktree=None, errors=(str(exc),))
+        return PreflightResult(ok=False, worktree=None, errors=(redact_text(str(exc)),))
 
     if not status.branch:
         errors.append("Worktree is in detached HEAD state; refusing execution.")
