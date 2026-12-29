@@ -363,8 +363,12 @@ class PersistentUsageLedger:
         conn: Any = None,
     ) -> Dict[str, Any]:
         """Query persisted usage metrics for a project with optional time bounds."""
-        clauses = ["project_id = ?", "status != 'pending'"]
-        params: List[Any] = [project_id]
+        clauses = [
+            "project_id = ?",
+            "status != 'pending'",
+            "NOT (status = 'cancelled' AND (metadata LIKE ? OR metadata LIKE ?))",
+        ]
+        params: List[Any] = [project_id, '%"reaped": true%', '%"reserved": true%']
         if start_time is not None:
             clauses.append("trace_started_at >= ?")
             params.append(to_utc_iso(start_time))
@@ -546,8 +550,13 @@ class PersistentUsageLedger:
                 MAX(CASE WHEN trace_id = ? THEN 1 ELSE 0 END) AS already_recorded
             FROM usage_ledger
             WHERE project_id = ?
+              AND NOT (status = 'cancelled' AND (metadata LIKE ? OR metadata LIKE ?))
         """
-        row = self._fetchone_on_conn(conn, sql, (key, pid))
+        row = self._fetchone_on_conn(
+            conn,
+            sql,
+            (key, pid, '%"reaped": true%', '%"reserved": true%'),
+        )
         already = bool(row and key and int(row["already_recorded"] or 0) > 0)
         if already or policy is None:
             return already, None
@@ -736,15 +745,19 @@ class PersistentUsageLedger:
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=max(60, int(max_age_seconds)))
         cutoff_iso = to_utc_iso(cutoff)
         now_iso = to_utc_iso(now or datetime.now(timezone.utc))
+        reaped_meta = json.dumps({"reaped": True, "reason": "stale_pending_reservation"})
         with self._lock:
             return self._db.execute(
                 """
                 UPDATE usage_ledger
                 SET status = 'cancelled',
-                    recorded_at = ?
+                    logical_requests = 0,
+                    provider_attempts = 0,
+                    recorded_at = ?,
+                    metadata = ?
                 WHERE status = 'pending' AND trace_started_at < ?
                 """,
-                (now_iso, cutoff_iso),
+                (now_iso, reaped_meta, cutoff_iso),
             )
 
     def close(self) -> None:

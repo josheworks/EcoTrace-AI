@@ -334,7 +334,7 @@ class TestPhase81TenantIsolationAndDbIntegrity(unittest.TestCase):
             self.assertIn("HttpOnly", s_res.headers.get("set-cookie", ""))
 
             # 4. Cookie session works for GET without X-API-Key
-            client.cookies.set("adomo_session", s_res.cookies.get("adomo_session", ""))
+            # (s_res already stored the server-issued adomo_session cookie in client.cookies)
             self.assertEqual(client.get("/api/v1/overview").status_code, 200)
             self.assertTrue(client.get("/api/v1/auth/session").json()["authenticated"])
 

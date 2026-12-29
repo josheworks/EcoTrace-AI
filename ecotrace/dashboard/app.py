@@ -39,6 +39,7 @@ from ecotrace.platform.security import (
     build_dashboard_csp,
     extract_api_key_header,
     extract_bearer_token,
+    find_duplicate_auth_cookie,
     find_duplicate_auth_header,
     install_security_handlers,
 )
@@ -217,6 +218,30 @@ def create_app(
         app.state.retention_scheduler = retention_scheduler
         app.state.deployment_config = cfg
 
+        _API_KEY_ONLY_ENDPOINTS = frozenset(
+            {
+                ("/api/v1/sdk/verify", "POST"),
+                ("/api/v1/auth/session", "POST"),
+                ("/v1/chat/completions", "POST"),
+                ("/api/v1/proxy/chat/completions", "POST"),
+            }
+        )
+        _USER_COOKIE_ONLY_ENDPOINTS = frozenset(
+            {
+                ("/api/v1/auth/me", "GET"),
+                ("/api/v1/auth/onboarding", "PATCH"),
+                ("/api/v1/organizations/me", "GET"),
+                ("/api/v1/organizations/members", "GET"),
+                ("/api/v1/organizations/switch", "POST"),
+                ("/api/v1/projects", "POST"),
+            }
+        )
+        _UNAUTH_ONLY_ENDPOINTS = frozenset(
+            {
+                ("/api/v1/auth/signup", "POST"),
+                ("/api/v1/auth/login", "POST"),
+            }
+        )
         _DASHBOARD_COOKIE_ONLY_ENDPOINTS = frozenset(
             {
                 ("/api/v1/projects/me", "GET"),
@@ -238,49 +263,77 @@ def create_app(
         )
 
         def _verify_rate_limit_identity(request: Request) -> Optional[str]:
-            if find_duplicate_auth_header(request.headers) is not None:
+            if (
+                find_duplicate_auth_header(request.headers) is not None
+                or find_duplicate_auth_cookie(request.headers) is not None
+            ):
                 return None
 
             path = request.url.path
             method = request.method.upper()
+            endpoint = (path, method)
+
+            if endpoint in _UNAUTH_ONLY_ENDPOINTS:
+                return None
+
             adm_tok = (request.headers.get("x-admin-token") or "").strip()
             bearer_tok = extract_bearer_token(request.headers.get("authorization"))
+            api_key_hdr = extract_api_key_header(request.headers)
+            user_cookie = request.cookies.get("adomo_user_session")
+            dash_cookie = request.cookies.get("adomo_session")
 
-            # Admin-registration endpoints prioritize X-Admin-Token / admin Bearer over API keys.
+            # Admin-registration endpoints prioritize X-Admin-Token / Bearer over other credentials.
             if path == "/api/v1/organizations" and method == "POST":
                 cand_adm = adm_tok or bearer_tok
                 if cand_adm and effective_admin and hmac.compare_digest(cand_adm, effective_admin):
                     return "admin:token"
                 return None
             if path == "/api/v1/projects" and method == "POST":
-                if adm_tok:
-                    if effective_admin and hmac.compare_digest(adm_tok, effective_admin):
+                if adm_tok or bearer_tok:
+                    cand_adm = adm_tok or bearer_tok
+                    if cand_adm and effective_admin and hmac.compare_digest(cand_adm, effective_admin):
                         return "admin:token"
                     return None
-                if bearer_tok and effective_admin and hmac.compare_digest(bearer_tok, effective_admin):
-                    return "admin:token"
-
-            # Note: POST /api/v1/auth/session with a JSON body {"api_key": ...} intentionally
-            # falls back to ip:<client_ip> because rate limiting runs before body buffering.
-            raw_tok = extract_api_key_header(request.headers) or bearer_tok
-            if raw_tok:
-                if effective_admin and hmac.compare_digest(raw_tok, effective_admin):
-                    return "admin:token"
-                rec = platform_store.verify_api_key(raw_tok, update_last_used=False)
-                if rec is not None:
-                    return f"key:{rec.key_id}"
+                if api_key_hdr:
+                    return None
+                if user_cookie:
+                    u_verified = platform_store.verify_user_session(
+                        user_cookie, cleanup_invalid=False
+                    )
+                    if u_verified is not None:
+                        return f"usess:{u_verified[0].session_id}"
                 return None
 
-            if adm_tok:
-                if effective_admin and hmac.compare_digest(adm_tok, effective_admin):
-                    return "admin:token"
+            # API-key-only endpoints (including proxy routes) never fall back to cookies or admin token.
+            is_proxy_route = path.startswith("/proxy/") or path.startswith("/api/v1/proxy/")
+            if endpoint in _API_KEY_ONLY_ENDPOINTS or is_proxy_route:
+                # Note: POST /api/v1/auth/session with a JSON body {"api_key": ...} intentionally
+                # falls back to ip:<client_ip> because rate limiting runs before body buffering.
+                raw_key_tok = api_key_hdr or bearer_tok
+                if raw_key_tok:
+                    rec = platform_store.verify_api_key(raw_key_tok, update_last_used=False)
+                    if rec is not None:
+                        return f"key:{rec.key_id}"
                 return None
 
-            user_cookie = request.cookies.get("adomo_user_session")
-            dash_cookie = request.cookies.get("adomo_session")
-            endpoint = (path, method)
+            # User-cookie-only endpoints never fall back to API keys, admin token, or dashboard cookies.
+            if endpoint in _USER_COOKIE_ONLY_ENDPOINTS:
+                if user_cookie:
+                    u_verified = platform_store.verify_user_session(
+                        user_cookie, cleanup_invalid=False
+                    )
+                    if u_verified is not None:
+                        return f"usess:{u_verified[0].session_id}"
+                return None
 
-            if endpoint in _DASHBOARD_COOKIE_ONLY_ENDPOINTS:
+            # Fallback-session endpoints ignore API key / Bearer / admin headers and only read cookies.
+            if endpoint in _FALLBACK_SESSION_ENDPOINTS:
+                if user_cookie:
+                    u_verified = platform_store.verify_user_session(
+                        user_cookie, cleanup_invalid=False
+                    )
+                    if u_verified is not None:
+                        return f"usess:{u_verified[0].session_id}"
                 if dash_cookie:
                     d_verified = platform_store.verify_dashboard_session(
                         dash_cookie, cleanup_invalid=False
@@ -289,13 +342,15 @@ def create_app(
                         return f"sess:{d_verified[0].session_id}"
                 return None
 
-            if endpoint in _FALLBACK_SESSION_ENDPOINTS:
-                if user_cookie:
-                    u_verified = platform_store.verify_user_session(
-                        user_cookie, cleanup_invalid=False
-                    )
-                    if u_verified is not None:
-                        return f"usess:{u_verified[0].session_id}"
+            # API-key/session endpoints accept API key first (never X-Admin-Token).
+            raw_tok = api_key_hdr or bearer_tok
+            if raw_tok:
+                rec = platform_store.verify_api_key(raw_tok, update_last_used=False)
+                if rec is not None:
+                    return f"key:{rec.key_id}"
+                return None
+
+            if endpoint in _DASHBOARD_COOKIE_ONLY_ENDPOINTS:
                 if dash_cookie:
                     d_verified = platform_store.verify_dashboard_session(
                         dash_cookie, cleanup_invalid=False
@@ -647,6 +702,8 @@ def create_app(
             max_batch_size=cfg.max_batch_size,
             ingestion_timeout_seconds=cfg.ingestion_timeout_seconds,
             rate_limiter=effective_rate_limiter,
+            public_base_url=cfg.public_base_url,
+            cors_origins=effective_origins,
         )
         app.include_router(platform_router, prefix="/api/v1")
         proxy_router = create_proxy_router(

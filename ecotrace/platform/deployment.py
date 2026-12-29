@@ -12,6 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from ecotrace.exceptions import ConfigurationError
 from ecotrace.platform.event_store import CloudTelemetryRepository, to_utc_iso
@@ -50,6 +51,31 @@ def _parse_int_env(ecotrace_name: str, default: int) -> int:
         raise ConfigurationError(
             f"Invalid integer value for {ecotrace_name}: {raw!r}"
         ) from exc
+
+
+def _validate_public_base_url(raw: Optional[str]) -> Optional[str]:
+    """Validate an optional configured public base URL (`http://` or `https://` origin)."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ConfigurationError("public_base_url must not contain whitespace or control characters")
+    if any(bad in cleaned for bad in ("@", "?", "#", "\\")):
+        raise ConfigurationError("public_base_url must be a clean origin URL without userinfo, query, or fragment")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ConfigurationError("public_base_url must start with 'http://' or 'https://' and include a valid host")
+    if parsed.path not in ("", "/"):
+        raise ConfigurationError("public_base_url must not include a path prefix")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigurationError("public_base_url contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigurationError("public_base_url port must be between 1 and 65535")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}".rstrip("/")
 
 
 @dataclass
@@ -96,6 +122,7 @@ class DeploymentConfig:
     retention_initial_delay_seconds: float = 5.0
     pending_reservation_ttl_seconds: int = 600
     background_detection: bool = False
+    public_base_url: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.admin_token == "":
@@ -165,6 +192,7 @@ class DeploymentConfig:
         ):
             if qval is not None and (isinstance(qval, bool) or not isinstance(qval, int) or qval <= 0):
                 raise ConfigurationError(f"{qname} must be a positive integer or None")
+        self.public_base_url = _validate_public_base_url(self.public_base_url)
 
     @classmethod
     def from_env(cls) -> "DeploymentConfig":
@@ -255,6 +283,7 @@ class DeploymentConfig:
             background_detection=(
                 (_env_alias("ECOTRACE_BACKGROUND_DETECTION", "false") or "false").lower() == "true"
             ),
+            public_base_url=_env_alias("ECOTRACE_PUBLIC_BASE_URL") or None,
         )
 
 
