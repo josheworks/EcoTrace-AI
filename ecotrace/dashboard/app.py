@@ -30,7 +30,7 @@ from ecotrace.platform import (
     create_proxy_router,
 )
 from ecotrace.platform.analytics import CloudAnalyticsEngine
-from ecotrace.platform.deployment import RetentionScheduler
+from ecotrace.platform.deployment import RetentionScheduler, is_loopback_host
 from ecotrace.platform.event_store import CloudTelemetryRepository
 from ecotrace.platform.pipeline import CloudDetectionEngine, DetectionConfig, EventProcessingPipeline
 from ecotrace.platform.security import (
@@ -42,6 +42,8 @@ from ecotrace.platform.security import (
     find_duplicate_auth_cookie,
     find_duplicate_auth_header,
     install_security_handlers,
+    parse_strict_bool_query,
+    strip_trace_content,
 )
 from ecotrace.storage.base import BaseStorage
 from ecotrace.storage.database import DatabaseAdapter
@@ -72,10 +74,14 @@ def create_app(
     if effective_admin == "":
         effective_admin = None
 
-    effective_require_dash_auth = (
+    non_loopback_bind = not is_loopback_host(cfg.host)
+    requested_dash_auth = (
         cfg.require_dashboard_auth
         if require_dashboard_auth is None
         else require_dashboard_auth
+    )
+    effective_require_dash_auth = bool(
+        requested_dash_auth or cfg.mode == "saas" or non_loopback_bind
     )
     effective_open_reg = (
         cfg.allow_open_registration
@@ -384,6 +390,8 @@ def create_app(
             auth_rate_limiter=effective_auth_rate_limiter,
             trusted_proxies=cfg.trusted_proxies,
             credential_verifier=_verify_rate_limit_identity,
+            hsts_max_age=cfg.hsts_max_age,
+            hsts_include_subdomains=cfg.hsts_include_subdomains,
         )
 
         app.add_middleware(
@@ -437,7 +445,8 @@ def create_app(
                     base64.b64encode(hashlib.sha256(m_script.group(1).encode("utf-8")).digest()).decode("ascii")
                     if m_script
                     else None
-                )
+                ),
+                allow_chart_cdn=(filename == "dashboard.html"),
             )
             return HTMLResponse(content=content, headers={"Content-Security-Policy": csp_val})
 
@@ -508,6 +517,34 @@ def create_app(
             if not token or not hmac.compare_digest(token, effective_admin):
                 raise HTTPException(status_code=401, detail="Admin authentication required for global dashboard API")
 
+        def _legacy_content_policy(project_id: Optional[str]) -> tuple[bool, bool]:
+            """Return `(has_consent, require_explicit_include)` for legacy `/api/*` endpoints."""
+            if project_id:
+                proj = platform_store.get_project(project_id)
+                if proj is not None:
+                    return (proj.capture_content_allowed is True, True)
+            if cfg.mode == "saas" or effective_require_dash_auth:
+                return (False, True)
+            return (True, False)
+
+        def _is_legacy_project_content_consented(project_id: Optional[str]) -> bool:
+            return _legacy_content_policy(project_id)[0]
+
+        def _resolve_legacy_include_content(
+            req_include: Optional[bool], project_id: Optional[str]
+        ) -> bool:
+            has_consent, require_explicit = _legacy_content_policy(project_id)
+            if req_include is True:
+                if not has_consent:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Raw content access requires explicit project-level content capture consent",
+                    )
+                return True
+            if req_include is False:
+                return False
+            return has_consent and (not require_explicit)
+
         # API endpoints router
         api_router = APIRouter(dependencies=[Depends(_require_dashboard_access)])
 
@@ -544,14 +581,30 @@ def create_app(
                 limit=limit,
                 offset=offset,
                 project=project,
+                content_consent_fn=_is_legacy_project_content_consented,
             )
 
         @api_router.get("/requests/{request_id}")
-        async def get_request_details(request_id: str) -> Dict[str, Any]:
+        async def get_request_details(
+            request: Request,
+            request_id: str,
+            include_content: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
             """Return comprehensive metadata and fingerprint history for a single request."""
+            _ = include_content
+            req_include = parse_strict_bool_query(request, "include_content", default=None)
             details = service.get_request_details(request_id)
             if details is None:
                 raise HTTPException(status_code=404, detail="Request not found")
+            proj_id = (details.get("basic") or {}).get("project")
+            show_content = _resolve_legacy_include_content(req_include, proj_id)
+            if not show_content:
+                details["content"] = {
+                    "prompt": None,
+                    "response": None,
+                    "content_captured": False,
+                }
+            details["content_included"] = show_content
             return details
 
         @api_router.get("/fingerprints")
@@ -575,6 +628,7 @@ def create_app(
                 limit=limit,
                 offset=offset,
                 project=project,
+                content_consent_fn=_is_legacy_project_content_consented,
             )
 
         @api_router.get("/models")
@@ -595,7 +649,12 @@ def create_app(
             project: Optional[str] = Query(None),
         ) -> Dict[str, Any]:
             """Return rule-based, deterministic optimization recommendations."""
-            return {"recommendations": service.get_recommendations(project=project)}
+            return {
+                "recommendations": service.get_recommendations(
+                    project=project,
+                    content_consent_fn=_is_legacy_project_content_consented,
+                )
+            }
 
         @api_router.get("/settings")
         async def get_settings() -> Dict[str, Any]:
@@ -637,14 +696,26 @@ def create_app(
                 time_range=time_range,
                 limit=limit,
                 offset=offset,
+                content_consent_fn=_is_legacy_project_content_consented,
             )
 
         @api_router.get("/traces/{trace_id}")
-        async def get_trace_details(trace_id: str) -> Dict[str, Any]:
+        async def get_trace_details(
+            request: Request,
+            trace_id: str,
+            include_content: Optional[str] = Query(None),
+        ) -> Dict[str, Any]:
             """Return complete span hierarchy and provider attempts for a single trace."""
+            _ = include_content
+            req_include = parse_strict_bool_query(request, "include_content", default=None)
             details = service.get_trace_details(trace_id)
             if details is None:
                 raise HTTPException(status_code=404, detail="Trace not found")
+            proj_id = details.get("project")
+            show_content = _resolve_legacy_include_content(req_include, proj_id)
+            if not show_content:
+                strip_trace_content(details)
+            details["content_included"] = show_content
             return details
 
         @api_router.get("/providers")
@@ -658,12 +729,18 @@ def create_app(
         @api_router.get("/intelligence")
         async def get_intelligence(project: Optional[str] = Query(None)) -> Dict[str, Any]:
             """Return workload inefficiency detection findings."""
-            return service.get_intelligence_findings(project=project)
+            return service.get_intelligence_findings(
+                project=project,
+                content_consent_fn=_is_legacy_project_content_consented,
+            )
 
         @api_router.get("/optimizations")
         async def get_optimizations(project: Optional[str] = Query(None)) -> Dict[str, Any]:
             """Return structured optimization recommendations."""
-            return service.get_optimization_center(project=project)
+            return service.get_optimization_center(
+                project=project,
+                content_consent_fn=_is_legacy_project_content_consented,
+            )
 
         @api_router.post("/optimizations/compare")
         async def compare_optimizations(
@@ -704,6 +781,8 @@ def create_app(
             rate_limiter=effective_rate_limiter,
             public_base_url=cfg.public_base_url,
             cors_origins=effective_origins,
+            max_projects_per_org=cfg.max_projects_per_org,
+            trusted_proxies=cfg.trusted_proxies,
         )
         app.include_router(platform_router, prefix="/api/v1")
         proxy_router = create_proxy_router(
@@ -782,6 +861,7 @@ def run_dashboard(
         storage=storage,
         admin_token=os.environ.get("ECOTRACE_ADMIN_TOKEN") or None,
         deployment_config=cfg,
+        require_dashboard_auth=True if not is_loopback_host(host) else None,
     )
     print("============================================================")
     print(" EcoTrace AI Observability & Analytics Platform")

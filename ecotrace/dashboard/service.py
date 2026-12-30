@@ -6,12 +6,13 @@ observability metrics using existing deterministic EcoTrace analysis modules.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ecotrace.analysis.duplicates import DuplicateDetector
 from ecotrace.analysis.efficiency import EfficiencyAnalyzer
@@ -381,6 +382,7 @@ class DashboardService:
         limit: int = 50,
         offset: int = 0,
         project: Optional[str] = None,
+        content_consent_fn: Optional[Callable[[Optional[str]], bool]] = None,
     ) -> Dict[str, Any]:
         """Fetch and filter individual request records."""
         proj_arg = self._normalize_project(project)
@@ -512,10 +514,13 @@ class DashboardService:
             if duplicate_filter == "repeated" and not fp_info["is_duplicate"]:
                 continue
 
-            # Text search
+            # Text search (match raw prompt/response only when content consent allows)
             if search_lower:
-                prompt_str = str(e.prompt).lower()
-                response_str = str(e.response or "").lower()
+                allow_content_search = (
+                    True if content_consent_fn is None else bool(content_consent_fn(e.project))
+                )
+                prompt_str = str(e.prompt).lower() if allow_content_search else ""
+                response_str = str(e.response or "").lower() if allow_content_search else ""
                 hash_str = str(e.request_hash or "").lower()
                 req_id = str(e.request_id).lower()
 
@@ -672,6 +677,7 @@ class DashboardService:
         limit: int = 50,
         offset: int = 0,
         project: Optional[str] = None,
+        content_consent_fn: Optional[Callable[[Optional[str]], bool]] = None,
     ) -> Dict[str, Any]:
         """Aggregate and analyze request fingerprints."""
         all_events = self._get_all_events(project=project)
@@ -713,13 +719,23 @@ class DashboardService:
             else:
                 potential_savings_cost_usd = 0.0
 
-            # Prompt snippet
-            p = first_evt.prompt
-            if isinstance(p, list):
-                preview = " ".join([str(m.get("content", "")) for m in p if isinstance(m, dict)])
+            # Prompt snippet (omitted unless content consent allows)
+            consented = (
+                True
+                if content_consent_fn is None
+                else bool(content_consent_fn(first_evt.project))
+            )
+            if consented:
+                p = first_evt.prompt
+                if isinstance(p, list):
+                    preview: Optional[str] = " ".join(
+                        [str(m.get("content", "")) for m in p if isinstance(m, dict)]
+                    )
+                else:
+                    preview = str(p)
+                preview = (preview[:100] + "...") if len(preview) > 100 else preview
             else:
-                preview = str(p)
-            preview = (preview[:100] + "...") if len(preview) > 100 else preview
+                preview = None
 
             record = {
                 "fingerprint": h,
@@ -743,7 +759,8 @@ class DashboardService:
                 continue
             if search:
                 s = search.lower()
-                if not (s in h.lower() or s in preview.lower() or s in record["model"].lower()):
+                preview_search = preview.lower() if (consented and preview) else ""
+                if not (s in h.lower() or s in preview_search or s in record["model"].lower()):
                     continue
 
             records.append(record)
@@ -971,7 +988,10 @@ class DashboardService:
         }
 
     def get_recommendations(
-        self, project: Optional[str] = None
+        self,
+        project: Optional[str] = None,
+        *,
+        content_consent_fn: Optional[Callable[[Optional[str]], bool]] = None,
     ) -> List[Dict[str, Any]]:
         """Generate transparent, rule-based recommendations derived strictly from real data."""
         all_events = self._get_all_events(project=project)
@@ -1029,15 +1049,23 @@ class DashboardService:
                 cost_evidence_str = f"${w_cost:.4f}"
                 cost_impact_str = f"${w_cost:.4f}"
             model_name = group[0].model
-            p = group[0].prompt
-            preview = str(p)[:80] + ("..." if len(str(p)) > 80 else "")
+            consented = (
+                True
+                if content_consent_fn is None
+                else bool(content_consent_fn(group[0].project))
+            )
+            preview_note = ""
+            if consented:
+                p = group[0].prompt
+                preview = str(p)[:80] + ("..." if len(str(p)) > 80 else "")
+                preview_note = f" Prompt preview: '{preview}'."
 
             recommendations.append({
                 "id": f"rec_fingerprint_{h[:8]}",
                 "category": "Prompt Specific Caching",
                 "priority": "Medium",
                 "observation": f"Fingerprint '{h[:12]}...' on model '{model_name}' was executed {cnt} times.",
-                "evidence": f"{cnt} exact occurrences recorded. Prompt preview: '{preview}'. Total waste across repetitions: {w_tokens:,} tokens, {cost_evidence_str}.",
+                "evidence": f"{cnt} exact occurrences recorded.{preview_note} Total waste across repetitions: {w_tokens:,} tokens, {cost_evidence_str}.",
                 "suggested_action": f"Pin or cache the static output for this prompt in the client application layer before dispatching to {model_name}.",
                 "expected_impact": f"Directly saves ~{w_tokens:,} tokens and {cost_impact_str} with zero risk of prompt drift.",
                 "confidence": f"High ({cnt} exact matches recorded in local telemetry)",
@@ -1302,6 +1330,7 @@ class DashboardService:
         time_range: str = "all",
         limit: int = 50,
         offset: int = 0,
+        content_consent_fn: Optional[Callable[[Optional[str]], bool]] = None,
     ) -> Dict[str, Any]:
         """List logical traces and tracked request events with span/attempt summaries."""
         proj_arg = self._normalize_project(project)
@@ -1357,8 +1386,19 @@ class DashboardService:
             matched_search: List[Trace] = []
             for t in filtered:
                 att = t.final_attempt
-                prompt_s = str(att.prompt).lower() if (att and att.content_captured and att.prompt) else ""
-                resp_s = str(att.response).lower() if (att and att.content_captured and att.response) else ""
+                allow_content_search = (
+                    True if content_consent_fn is None else bool(content_consent_fn(t.project))
+                )
+                prompt_s = (
+                    str(att.prompt).lower()
+                    if (allow_content_search and att and att.content_captured and att.prompt)
+                    else ""
+                )
+                resp_s = (
+                    str(att.response).lower()
+                    if (allow_content_search and att and att.content_captured and att.response)
+                    else ""
+                )
                 haystack = " ".join(
                     [
                         t.trace_id.lower(),
@@ -1553,10 +1593,37 @@ class DashboardService:
             ),
         }
 
-    def get_intelligence_findings(self, project: Optional[str] = None) -> Dict[str, Any]:
+    @staticmethod
+    def _apply_trace_content_consent(
+        traces: List[Trace],
+        content_consent_fn: Optional[Callable[[Optional[str]], bool]],
+    ) -> List[Trace]:
+        if content_consent_fn is None:
+            return traces
+        sanitized: List[Trace] = []
+        for t in traces:
+            if content_consent_fn(t.project):
+                sanitized.append(t)
+                continue
+            t_copy = copy.deepcopy(t)
+            for att in t_copy.all_attempts:
+                att.prompt = None
+                att.response = None
+                att.content_captured = False
+            sanitized.append(t_copy)
+        return sanitized
+
+    def get_intelligence_findings(
+        self,
+        project: Optional[str] = None,
+        *,
+        content_consent_fn: Optional[Callable[[Optional[str]], bool]] = None,
+    ) -> Dict[str, Any]:
         """Run M3 inefficiency detectors over traces and tracked events with sufficiency diagnostics."""
         proj_arg = self._normalize_project(project)
-        traces = self._get_combined_traces(project=proj_arg)
+        traces = self._apply_trace_content_consent(
+            self._get_combined_traces(project=proj_arg), content_consent_fn
+        )
         det = InefficiencyDetectionEngine(cost_calculator=self.cost_calculator)
         report = det.detect(traces, project=proj_arg).to_dict()
 
@@ -1621,10 +1688,17 @@ class DashboardService:
         ]
         return report
 
-    def get_optimization_center(self, project: Optional[str] = None) -> Dict[str, Any]:
+    def get_optimization_center(
+        self,
+        project: Optional[str] = None,
+        *,
+        content_consent_fn: Optional[Callable[[Optional[str]], bool]] = None,
+    ) -> Dict[str, Any]:
         """Return M4 structured recommendations over traces and tracked events."""
         proj_arg = self._normalize_project(project)
-        traces = self._get_combined_traces(project=proj_arg)
+        traces = self._apply_trace_content_consent(
+            self._get_combined_traces(project=proj_arg), content_consent_fn
+        )
         advisor = OptimizationAdvisor(cost_calculator=self.cost_calculator)
         recs = advisor.recommend(traces, project=proj_arg)
         obs = self._build_observation_summary(traces)

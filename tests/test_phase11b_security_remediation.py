@@ -25,7 +25,7 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
         self,
         *,
         mode: str = "saas",
-        allow_open_registration: bool = False,
+        allow_open_registration: bool = True,
         admin_token: str | None = "phase11b-admin-secret",
         rate_limit_requests: int = 500,
         rate_limit_backend: str = "memory",
@@ -169,11 +169,18 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
             )
             self.assertEqual(r_rev_adm.status_code, 403)
 
-            # 3. Member can still create non-admin SDK key on Project 1, and that key CANNOT mutate Project 2
+            # 3. Policy 3: Member CANNOT mint dashboard-scoped keys, but CAN create ingest-only SDK key on Project 1,
+            #    and that key CANNOT mutate Project 2 or org resources
+            m_dash_res = client.post(
+                f"/api/v1/projects/{p1}/keys",
+                headers={"X-CSRF-Token": m_csrf},
+                json={"name": "member-dash-denied", "scopes": ["ingest", "dashboard"]},
+            )
+            self.assertEqual(m_dash_res.status_code, 403, m_dash_res.text)
             m_sdk_res = client.post(
                 f"/api/v1/projects/{p1}/keys",
                 headers={"X-CSRF-Token": m_csrf},
-                json={"name": "member-sdk", "scopes": ["ingest", "dashboard"]},
+                json={"name": "member-sdk", "scopes": ["ingest"]},
             )
             self.assertEqual(m_sdk_res.status_code, 200, m_sdk_res.text)
             m_sdk_key = m_sdk_res.json()["api_key"]
@@ -478,7 +485,7 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
         finally:
             self._cleanup_app(app_open, db_open)
 
-        # 3. saas + allow_open_registration=False -> customer /auth/signup remains enabled
+        # 3. Policy 6: saas + allow_open_registration=False -> customer /auth/signup is blocked (403)
         app_saas, db_saas, client_saas = self._make_app(
             mode="saas",
             allow_open_registration=False,
@@ -492,7 +499,8 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
                     "organization_name": "SaaS Customer Org",
                 },
             )
-            self.assertEqual(r_saas.status_code, 200)
+            self.assertEqual(r_saas.status_code, 403)
+            self.assertIn("disabled", r_saas.text.lower())
         finally:
             self._cleanup_app(app_saas, db_saas)
 
@@ -1925,7 +1933,7 @@ class TestPhase11BSecurityRemediation(unittest.TestCase):
                     r["bucket_key"]
                     for r in app.state.db.fetchall("SELECT bucket_key FROM rate_limit_buckets")
                 }
-                self.assertEqual(buckets_hdr, {f"key:{adm_kid}"})
+                self.assertEqual(buckets_hdr, {f"key:{adm_kid}", "auth_ip:testclient"})
 
                 # F6 Case 3: Both valid cookies
                 # -> /api/v1/projects bills usess:<u_sid>; /api/v1/projects/me bills sess:<d_sid>

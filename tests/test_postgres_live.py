@@ -357,7 +357,7 @@ class TestLivePostgresIntegration(unittest.TestCase):
         self,
         *,
         mode: str = "saas",
-        allow_open_registration: bool = False,
+        allow_open_registration: bool = True,
         admin_token: str | None = "live-pg-admin",
         rate_limit_requests: int = 300,
         rate_limit_window_seconds: int = 60,
@@ -1130,11 +1130,18 @@ class TestLivePostgresIntegration(unittest.TestCase):
             assert adm_rec_db is not None
             self.assertFalse(adm_rec_db.revoked)
 
-            # 3. Member can create a non-admin SDK key on p1, and it cannot mutate p2 or org resources
+            # 3. Policy 3: Member CANNOT mint dashboard-scoped keys, but CAN create ingest-only SDK key on p1,
+            #    and it cannot mutate p2 or org resources
+            m_dash_res = client.post(
+                f"/api/v1/projects/{p1}/keys",
+                headers={"X-CSRF-Token": m_csrf},
+                json={"name": "member-dash-denied", "scopes": ["ingest", "dashboard"]},
+            )
+            self.assertEqual(m_dash_res.status_code, 403, m_dash_res.text)
             m_sdk_res = client.post(
                 f"/api/v1/projects/{p1}/keys",
                 headers={"X-CSRF-Token": m_csrf},
-                json={"name": "member-sdk", "scopes": ["ingest", "dashboard"]},
+                json={"name": "member-sdk", "scopes": ["ingest"]},
             )
             self.assertEqual(m_sdk_res.status_code, 200, m_sdk_res.text)
             m_sdk_key = m_sdk_res.json()["api_key"]
@@ -1709,7 +1716,7 @@ class TestLivePostgresIntegration(unittest.TestCase):
         finally:
             self._close_app(app_open)
 
-        # 3. saas + allow_open_registration=False -> customer /auth/signup remains enabled
+        # 3. Policy 6: saas + allow_open_registration=False -> customer /auth/signup is blocked (403) without DB writes
         app_saas = self._new_app(
             mode="saas",
             allow_open_registration=False,
@@ -1726,10 +1733,9 @@ class TestLivePostgresIntegration(unittest.TestCase):
                     "organization_name": f"H7 SaaS Org {self.run_tag}",
                 },
             )
-            self.assertEqual(r_saas.status_code, 200, r_saas.text)
-            self._created_org_ids.append(r_saas.json()["active_organization"]["org_id"])
-            self._track_user_session_bucket(r_saas.json()["session_id"])
-            self.assertIsNotNone(app_saas.state.platform_store.get_user_by_email(saas_email))
+            self.assertEqual(r_saas.status_code, 403, r_saas.text)
+            self.assertIn("disabled", r_saas.text.lower())
+            self.assertIsNone(app_saas.state.platform_store.get_user_by_email(saas_email))
         finally:
             self._close_app(app_saas)
 

@@ -885,9 +885,18 @@ class PostgresStorage(BaseStorage):
             deleted_e = cur.rowcount or 0
             return deleted_t + deleted_e
 
-    def delete_project_data(self, project: str) -> int:
-        with self._transaction() as conn:
-            cur = conn.cursor()
+    def delete_project_data(self, project: str, *, conn: Optional[Any] = None) -> int:
+        """Delete all telemetry records (`traces`, `spans`, `provider_attempts`, `request_events`) for `project`."""
+        with self._transaction(conn) as tx_conn:
+            cur = tx_conn.cursor()
+            cur.execute(
+                "DELETE FROM provider_attempts WHERE trace_id IN (SELECT trace_id FROM traces WHERE project = %s)",
+                (project,),
+            )
+            cur.execute(
+                "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM traces WHERE project = %s)",
+                (project,),
+            )
             cur.execute("DELETE FROM traces WHERE project = %s", (project,))
             deleted_t = cur.rowcount or 0
             cur.execute("DELETE FROM request_events WHERE project = %s", (project,))

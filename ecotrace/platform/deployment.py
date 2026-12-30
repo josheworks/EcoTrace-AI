@@ -53,6 +53,40 @@ def _parse_int_env(ecotrace_name: str, default: int) -> int:
         ) from exc
 
 
+def _parse_optional_positive_int_env(ecotrace_name: str) -> Optional[int]:
+    """Parse an optional positive integer env var (with `ADOMO_*` alias), raising on invalid values."""
+    raw = _env_alias(ecotrace_name)
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    try:
+        val = int(cleaned)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Invalid integer value for {ecotrace_name}: {raw!r}"
+        ) from exc
+    if val <= 0:
+        raise ConfigurationError(
+            f"{ecotrace_name} must be a positive integer, got {raw!r}"
+        )
+    return val
+
+
+def is_loopback_host(host: Optional[str]) -> bool:
+    """Return True if `host` unambiguously resolves to a loopback interface."""
+    raw = (host or "").strip().lower()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if raw == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
 def _validate_public_base_url(raw: Optional[str]) -> Optional[str]:
     """Validate an optional configured public base URL (`http://` or `https://` origin)."""
     if raw is None:
@@ -107,6 +141,7 @@ class DeploymentConfig:
     auth_rate_limit_window_seconds: int = 60
     default_max_logical_requests: Optional[int] = None
     default_max_reported_tokens: Optional[int] = None
+    max_projects_per_org: Optional[int] = None
     ingestion_timeout_seconds: float = 10.0
     workers: int = 1
     log_level: str = "INFO"
@@ -123,6 +158,8 @@ class DeploymentConfig:
     pending_reservation_ttl_seconds: int = 600
     background_detection: bool = False
     public_base_url: Optional[str] = None
+    hsts_max_age: int = 31536000
+    hsts_include_subdomains: bool = True
 
     def __post_init__(self) -> None:
         if self.admin_token == "":
@@ -154,7 +191,11 @@ class DeploymentConfig:
                 "db_max_overflow (ECOTRACE_DB_MAX_OVERFLOW) must be a non-negative integer"
             )
         if self.require_dashboard_auth is None:
-            self.require_dashboard_auth = self.mode == "saas"
+            self.require_dashboard_auth = (
+                self.mode == "saas" or not is_loopback_host(self.host)
+            )
+        elif self.require_dashboard_auth is False and not is_loopback_host(self.host):
+            self.require_dashboard_auth = True
         if not self.cors_origins and self.mode == "self_hosted":
             self.cors_origins = [
                 f"http://127.0.0.1:{self.port}",
@@ -189,10 +230,19 @@ class DeploymentConfig:
         for qname, qval in (
             ("default_max_logical_requests", self.default_max_logical_requests),
             ("default_max_reported_tokens", self.default_max_reported_tokens),
+            ("max_projects_per_org", self.max_projects_per_org),
         ):
             if qval is not None and (isinstance(qval, bool) or not isinstance(qval, int) or qval <= 0):
                 raise ConfigurationError(f"{qname} must be a positive integer or None")
         self.public_base_url = _validate_public_base_url(self.public_base_url)
+        if (
+            isinstance(self.hsts_max_age, bool)
+            or not isinstance(self.hsts_max_age, int)
+            or self.hsts_max_age < 0
+        ):
+            raise ConfigurationError(
+                "hsts_max_age (ECOTRACE_HSTS_MAX_AGE) must be a non-negative integer"
+            )
 
     @classmethod
     def from_env(cls) -> "DeploymentConfig":
@@ -220,7 +270,7 @@ class DeploymentConfig:
             db_max_overflow=_parse_int_env("ECOTRACE_DB_MAX_OVERFLOW", 10),
             admin_token=_env_alias("ECOTRACE_ADMIN_TOKEN") or None,
             allow_open_registration=(
-                (_env_alias("ECOTRACE_ALLOW_OPEN_REGISTRATION", "false") or "false").lower()
+                (_env_alias("ECOTRACE_ALLOW_OPEN_REGISTRATION", "false") or "false").strip().lower()
                 == "true"
             ),
             require_dashboard_auth=req_dash,
@@ -249,6 +299,7 @@ class DeploymentConfig:
             ),
             default_max_logical_requests=int(raw_def_req) if raw_def_req else None,
             default_max_reported_tokens=int(raw_def_tok) if raw_def_tok else None,
+            max_projects_per_org=_parse_optional_positive_int_env("ECOTRACE_MAX_PROJECTS_PER_ORG"),
             ingestion_timeout_seconds=float(
                 _env_alias("ECOTRACE_INGESTION_TIMEOUT_SECONDS", "10.0") or "10.0"
             ),
@@ -284,6 +335,13 @@ class DeploymentConfig:
                 (_env_alias("ECOTRACE_BACKGROUND_DETECTION", "false") or "false").lower() == "true"
             ),
             public_base_url=_env_alias("ECOTRACE_PUBLIC_BASE_URL") or None,
+            hsts_max_age=_parse_int_env("ECOTRACE_HSTS_MAX_AGE", 31536000),
+            hsts_include_subdomains=(
+                (_env_alias("ECOTRACE_HSTS_INCLUDE_SUBDOMAINS", "true") or "true")
+                .strip()
+                .lower()
+                == "true"
+            ),
         )
 
 

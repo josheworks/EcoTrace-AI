@@ -1,10 +1,61 @@
+# Git and editor metadata
 .git
+.github
+.gitignore
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Python caches, build artifacts, and virtual environments
 .pytest_cache
 __pycache__
-*.pyc
-*.db
-*.db-wal
-*.db-shm
+**/__pycache__
+*.py[cod]
+*$py.class
+build
 dist
 *.egg-info
 .venv
+venv/
+ENV/
+
+# Secrets, keys, and local environment files
+.env*
+**/.env*
+*.pem
+**/*.pem
+*.key
+**/*.key
+
+# Coverage artifacts
+.coverage
+**/.coverage
+.coverage.*
+**/.coverage.*
+htmlcov/
+
+# Local SQLite database artifacts
+*.db
+**/*.db
+*.db-wal
+**/*.db-wal
+*.db-shm
+**/*.db-shm
+*.db-journal
+**/*.db-journal
+*.sqlite
+**/*.sqlite
+*.sqlite3
+**/*.sqlite3
+
+# Archives and non-runtime directories/reports
+*.zip
+**/*.zip
+tests/
+docs/
+benchmarks/
+examples/
+website-prototype/
+*.md
+!README.md

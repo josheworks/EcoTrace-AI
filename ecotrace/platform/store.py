@@ -915,6 +915,15 @@ class PlatformStore:
             candidate = f"{base[:64 - len(suffix)]}{suffix}"
         return f"{base[:55]}-{uuid.uuid4().hex[:8]}"
 
+    def count_projects(self, tenant_id: str, *, conn: Any = None) -> int:
+        """Return the number of projects currently belonging to `tenant_id`."""
+        row = self._fetchone(
+            "SELECT COUNT(*) AS cnt FROM projects WHERE tenant_id = ?",
+            (tenant_id,),
+            conn=conn,
+        )
+        return int(row["cnt"] or 0) if row is not None else 0
+
     def create_project(
         self,
         name: str,
@@ -929,6 +938,7 @@ class PlatformStore:
         capture_content_allowed: bool = False,
         max_logical_requests: Optional[int] = None,
         max_reported_tokens: Optional[int] = None,
+        max_projects_per_org: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
         auto_slug: bool = False,
         conn: Any = None,
@@ -942,6 +952,7 @@ class PlatformStore:
         for label, qval in (
             ("max_logical_requests", max_logical_requests),
             ("max_reported_tokens", max_reported_tokens),
+            ("max_projects_per_org", max_projects_per_org),
         ):
             if qval is not None:
                 if isinstance(qval, bool) or not isinstance(qval, int) or qval <= 0:
@@ -958,6 +969,22 @@ class PlatformStore:
                     effective_tenant = org.org_id
                 else:
                     self.ensure_organization(effective_tenant, conn=tx_conn)
+
+                if max_projects_per_org is not None:
+                    # Serialize concurrent project creation per organization on PostgreSQL
+                    # without taking FOR UPDATE on `organizations` (which conflicts with
+                    # FOR KEY SHARE FK checks from user_sessions / organization_memberships).
+                    if self._db.dialect == "postgres":
+                        self._fetchone(
+                            "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+                            (f"adomo:project_limit:{effective_tenant}",),
+                            conn=tx_conn,
+                        )
+                    existing_count = self.count_projects(effective_tenant, conn=tx_conn)
+                    if existing_count >= max_projects_per_org:
+                        raise TenantConflictError(
+                            f"Organization project limit reached ({max_projects_per_org})"
+                        )
 
                 resolved_slug = self._resolve_unique_project_slug(
                     effective_tenant,

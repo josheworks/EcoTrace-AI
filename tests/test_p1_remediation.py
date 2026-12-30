@@ -39,6 +39,7 @@ class TestP1Remediation(unittest.TestCase):
         mode: str = "saas",
         public_base_url: str | None = None,
         cors_origins: list[str] | None = None,
+        trusted_proxies: list[str] | None = None,
         admin_token: str | None = "p1-admin-secret-token",
     ) -> tuple[Any, str, TestClient]:
         tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -49,11 +50,12 @@ class TestP1Remediation(unittest.TestCase):
             sqlite_path=db_path,
             admin_token=admin_token,
             require_dashboard_auth=True,
-            allow_open_registration=False,
+            allow_open_registration=True,
             rate_limit_requests=500,
             auth_rate_limit_requests=100,
             public_base_url=public_base_url,
             cors_origins=cors_origins or [],
+            trusted_proxies=trusted_proxies or [],
         )
         app = create_app(db_path=db_path, deployment_config=cfg)
         client = TestClient(app)
@@ -379,18 +381,55 @@ console.log("NODE_F04_OK");
                 self.assertNotIn("evil.example", json.dumps(r.json()))
                 self.assertNotIn("attacker.example", json.dumps(r.json()))
 
-            r_allowed = client2.get(
+            # Untrusted peer cannot elevate scheme via X-Forwarded-Proto
+            r_untrusted_xfp = client2.get(
                 f"/api/v1/projects/{proj_id2}/sdk-setup",
                 headers={"Host": "portal.adomo.cloud", "X-Forwarded-Proto": "https"},
             )
-            self.assertEqual(r_allowed.status_code, 200)
-            self.assertEqual(r_allowed.json()["endpoint"], "https://portal.adomo.cloud")
+            self.assertEqual(r_untrusted_xfp.status_code, 200)
+            self.assertEqual(r_untrusted_xfp.json()["endpoint"], "http://portal.adomo.cloud")
 
             r_local = client2.get(f"/api/v1/projects/{proj_id2}/sdk-setup")
             self.assertEqual(r_local.status_code, 200)
             self.assertEqual(r_local.json()["endpoint"], "http://testserver")
         finally:
             self._cleanup_app(app2, db_path2)
+
+        # 3. Trusted proxy peer honors X-Forwarded-Proto=https
+        app3, db_path3, client3 = self._make_app(
+            cors_origins=["https://portal.adomo.cloud"],
+            trusted_proxies=["10.0.0.0/8"],
+        )
+        try:
+            import asyncio
+            import httpx
+
+            csrf3, _org_id3, proj_id3 = self._signup_and_project(
+                client3, "host3@f07.ai", "F07 Org 3"
+            )
+            k3 = client3.post(
+                f"/api/v1/projects/{proj_id3}/keys",
+                headers={"X-CSRF-Token": csrf3},
+                json={"name": "dash", "scopes": ["dashboard"]},
+            ).json()["api_key"]
+
+            async def _check_trusted() -> None:
+                transport = httpx.ASGITransport(app=app3, client=("10.0.0.5", 44321))
+                async with httpx.AsyncClient(transport=transport, base_url="http://portal.adomo.cloud") as ac:
+                    r_allowed = await ac.get(
+                        f"/api/v1/projects/{proj_id3}/sdk-setup",
+                        headers={
+                            "Host": "portal.adomo.cloud",
+                            "X-API-Key": k3,
+                            "X-Forwarded-Proto": "https",
+                        },
+                    )
+                    self.assertEqual(r_allowed.status_code, 200)
+                    self.assertEqual(r_allowed.json()["endpoint"], "https://portal.adomo.cloud")
+
+            asyncio.run(_check_trusted())
+        finally:
+            self._cleanup_app(app3, db_path3)
 
     # --- F-11: Destructive UI confirmations & clearable retention_days ---
 

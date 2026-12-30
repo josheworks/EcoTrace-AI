@@ -55,7 +55,7 @@ EcoTrace includes a ready-to-use `render.yaml` blueprint for Render:
 | `ECOTRACE_DB_POOL_SIZE` | `5` | Primary PostgreSQL connection pool size per worker (positive integer; SQLite unaffected) |
 | `ECOTRACE_DB_MAX_OVERFLOW` | `10` | Max burst PostgreSQL connections above `pool_size` per worker (non-negative integer) |
 | `ECOTRACE_ADMIN_TOKEN` | — | Admin token guarding org/project registration & SaaS global API |
-| `ECOTRACE_REQUIRE_DASHBOARD_AUTH` | `false` (`true` in `saas`) | Require admin token for legacy `/api/*` endpoints |
+| `ECOTRACE_REQUIRE_DASHBOARD_AUTH` | `false` on loopback (`true` in `saas`, containers, or non-loopback `host`) | Require admin token for legacy `/api/*` endpoints (always fails closed on non-loopback binds such as `0.0.0.0`) |
 | `ECOTRACE_ALLOW_OPEN_REGISTRATION` | `false` | In `self_hosted` mode, gates `/api/v1/auth/signup` and unauthenticated project registration (keep `false` in production) |
 | `ECOTRACE_CORS_ORIGINS` | localhost (self-hosted) | Comma-separated allowed CORS origins |
 | `ECOTRACE_CORS_ALLOW_CREDENTIALS` | `false` | Never combine `true` with wildcard `*` |

@@ -34,7 +34,7 @@ class TestP0SecurityRemediation(unittest.TestCase):
             sqlite_path=db_path,
             admin_token=admin_token,
             require_dashboard_auth=True,
-            allow_open_registration=False,
+            allow_open_registration=True,
             rate_limit_requests=rate_limit_requests,
             rate_limit_backend=rate_limit_backend,
             auth_rate_limit_requests=100,
@@ -728,7 +728,7 @@ class TestP0SecurityRemediation(unittest.TestCase):
                     json={"api_key": api_key},
                 )
                 self.assertEqual(r_body_with_cookie.status_code, 200)
-                self.assertEqual(self._buckets(app), {"ip:testclient"})
+                self.assertEqual(self._buckets(app), {"ip:testclient", "auth_ip:testclient"})
                 client.cookies.clear()
 
                 app.state.db.execute("DELETE FROM rate_limit_buckets")
@@ -737,7 +737,7 @@ class TestP0SecurityRemediation(unittest.TestCase):
                     headers={"Cookie": f"adomo_user_session={u_tok}"},
                 )
                 self.assertEqual(r_no_key_with_cookie.status_code, 401)
-                self.assertEqual(self._buckets(app), {"ip:testclient"})
+                self.assertEqual(self._buckets(app), {"ip:testclient", "auth_ip:testclient"})
 
                 app.state.db.execute("DELETE FROM rate_limit_buckets")
                 r_hdr_key = client.post(
@@ -745,7 +745,7 @@ class TestP0SecurityRemediation(unittest.TestCase):
                     headers={"X-API-Key": api_key},
                 )
                 self.assertEqual(r_hdr_key.status_code, 200)
-                self.assertEqual(self._buckets(app), {f"key:{key_id}"})
+                self.assertEqual(self._buckets(app), {f"key:{key_id}", "auth_ip:testclient"})
                 client.cookies.clear()
 
                 # 9. Valid X-Admin-Token cannot obtain admin:token bucket on non-admin routes

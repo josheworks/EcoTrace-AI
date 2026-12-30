@@ -33,7 +33,7 @@ class TestPhase10BCustomerAuth(unittest.TestCase):
             sqlite_path=db_path,
             admin_token="phase10b-admin-secret",
             require_dashboard_auth=True,
-            allow_open_registration=False,
+            allow_open_registration=True,
             rate_limit_requests=rate_limit_requests,
             auth_rate_limit_requests=auth_rate_limit_requests,
         )
@@ -282,7 +282,7 @@ class TestPhase10BCustomerAuth(unittest.TestCase):
             self.assertEqual(r4.status_code, 429)
             self.assertIn("Retry-After", r4.headers)
 
-            # Existing admin provisioning + API-key session flow remains intact
+            # SEC-05: POST /api/v1/auth/session shares auth_rate_limiter protection per IP
             org = client.post(
                 "/api/v1/organizations",
                 headers={"X-Admin-Token": "phase10b-admin-secret"},
@@ -290,9 +290,30 @@ class TestPhase10BCustomerAuth(unittest.TestCase):
             )
             self.assertEqual(org.status_code, 200)
             api_key = org.json()["api_key"]
-            api_sess = client.post("/api/v1/auth/session", headers={"X-API-Key": api_key})
-            self.assertEqual(api_sess.status_code, 200)
-            self.assertEqual(api_sess.json()["session_type"], "api_key")
-            self.assertTrue(client.get("/api/v1/auth/session").json()["authenticated"])
+            self.assertEqual(
+                client.post("/api/v1/auth/session", headers={"X-API-Key": api_key}).status_code,
+                429,
+            )
+
+            # Existing admin provisioning + API-key session flow remains intact for non-throttled clients
+            app2, db_path2, client2 = self._make_app(
+                rate_limit_requests=100, auth_rate_limit_requests=3
+            )
+            try:
+                org2 = client2.post(
+                    "/api/v1/organizations",
+                    headers={"X-Admin-Token": "phase10b-admin-secret"},
+                    json={"name": "Legacy Compat Org 2"},
+                )
+                self.assertEqual(org2.status_code, 200)
+                api_key2 = org2.json()["api_key"]
+                api_sess = client2.post(
+                    "/api/v1/auth/session", headers={"X-API-Key": api_key2}
+                )
+                self.assertEqual(api_sess.status_code, 200)
+                self.assertEqual(api_sess.json()["session_type"], "api_key")
+                self.assertTrue(client2.get("/api/v1/auth/session").json()["authenticated"])
+            finally:
+                self._cleanup_app(app2, db_path2)
         finally:
             self._cleanup_app(app, db_path)

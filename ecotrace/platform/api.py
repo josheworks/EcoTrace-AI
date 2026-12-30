@@ -33,11 +33,15 @@ from ecotrace.platform.models import (
 )
 from ecotrace.platform.pipeline import EventProcessingPipeline
 from ecotrace.platform.security import (
+    _parse_trusted_networks,
     build_error_payload,
     extract_api_key_header,
     extract_bearer_token,
     find_duplicate_auth_cookie,
     find_duplicate_auth_header,
+    is_trusted_https_request,
+    parse_strict_bool_query,
+    strip_trace_content,
 )
 from ecotrace.platform.store import (
     ACCEPTED_KEY_PREFIXES,
@@ -61,11 +65,10 @@ _USER_SESSION_COOKIE = "adomo_user_session"
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
-def _is_https_request(request: Request) -> bool:
-    if request.url.scheme == "https":
-        return True
-    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    return fwd_proto == "https"
+def _is_https_request(
+    request: Request, trusted_networks: Sequence[Any] = ()
+) -> bool:
+    return is_trusted_https_request(request, trusted_networks)
 
 
 def _extract_bearer_token(
@@ -226,6 +229,32 @@ def _validate_optional_quota(payload: Dict[str, Any], field_name: str) -> Option
     return val
 
 
+def _validate_optional_strict_bool(
+    payload: Dict[str, Any], field_name: str, *, default: bool = False
+) -> bool:
+    """Validate an optional boolean field strictly (reject strings, ints, and explicit null)."""
+    if field_name not in payload:
+        return default
+    val = payload[field_name]
+    if not isinstance(val, bool):
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name} must be a boolean",
+        )
+    return val
+
+
+def _parse_strict_bool_query(
+    request: Request, name: str, *, default: bool = False
+) -> bool:
+    parsed = parse_strict_bool_query(request, name, default=default)
+    return bool(parsed)
+
+
+def _strip_trace_content(trace_dict: Dict[str, Any]) -> Dict[str, Any]:
+    return strip_trace_content(trace_dict)
+
+
 _SAAS_DEFAULT_PUBLIC_BASE_URL = "https://adomo.cloud"
 _HOST_HEADER_RE = re.compile(
     r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?$"
@@ -276,9 +305,12 @@ def create_platform_router(
     rate_limiter: Optional[Any] = None,
     public_base_url: Optional[str] = None,
     cors_origins: Optional[Sequence[str]] = None,
+    max_projects_per_org: Optional[int] = None,
+    trusted_proxies: Optional[Sequence[str]] = None,
 ) -> APIRouter:
     """Create the `/api/v1` FastAPI router with strict tenant & project isolation."""
     router = APIRouter()
+    trusted_networks = _parse_trusted_networks(trusted_proxies)
     effective_admin_token = admin_token if admin_token else None
     configured_public_base_url = public_base_url.strip().rstrip("/") if isinstance(public_base_url, str) and public_base_url.strip() else None
     allowed_saas_hosts: set[str] = set(_LOOPBACK_TEST_HOSTS)
@@ -400,7 +432,7 @@ def create_platform_router(
             max_age=cookie_max_age,
             httponly=True,
             samesite="lax",
-            secure=_is_https_request(request),
+            secure=_is_https_request(request, trusted_networks),
             path="/",
         )
         return {
@@ -427,7 +459,7 @@ def create_platform_router(
             max_age=cookie_max_age,
             httponly=True,
             samesite="lax",
-            secure=_is_https_request(request),
+            secure=_is_https_request(request, trusted_networks),
             path="/",
         )
 
@@ -496,10 +528,13 @@ def create_platform_router(
         payload: Dict[str, Any] = Body(...),
     ) -> Dict[str, Any]:
         """Register a new customer user, organization, owner membership, and session atomically."""
-        if deployment_mode != "saas" and not allow_open_registration:
+        if not allow_open_registration:
             raise HTTPException(
                 status_code=403,
-                detail="Customer registration is disabled in self_hosted mode unless ECOTRACE_ALLOW_OPEN_REGISTRATION=true",
+                detail=(
+                    f"Customer registration is disabled in {deployment_mode} mode "
+                    "unless ECOTRACE_ALLOW_OPEN_REGISTRATION=true"
+                ),
             )
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
@@ -758,6 +793,12 @@ def create_platform_router(
                 detail=f"Duplicate authentication header {dup_hdr!r} is not permitted",
             )
         if effective_admin_token is None:
+            has_explicit_auth = bool(
+                (x_admin_token and x_admin_token.strip())
+                or extract_bearer_token(authorization)
+            )
+            if has_explicit_auth:
+                raise HTTPException(status_code=403, detail="Invalid admin token")
             if not allow_open_registration:
                 raise HTTPException(
                     status_code=403,
@@ -935,9 +976,12 @@ def create_platform_router(
                     name=proj_name,
                     tenant_id=org.org_id,
                     environment=str(payload.get("environment", "production")),
-                    capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+                    capture_content_allowed=_validate_optional_strict_bool(
+                        payload, "capture_content_allowed", default=False
+                    ),
                     max_logical_requests=max_req,
                     max_reported_tokens=max_tok,
+                    max_projects_per_org=max_projects_per_org,
                     conn=tx_conn,
                 )
                 raw_key, key_rec = platform_store.issue_api_key(
@@ -1179,6 +1223,14 @@ def create_platform_router(
                     status_code=422,
                     detail="retention_days must be a non-negative integer or null",
                 )
+            capture_content_allowed = _validate_optional_strict_bool(
+                payload, "capture_content_allowed", default=False
+            )
+            if capture_content_allowed and membership.role not in ("owner", "admin"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only organization owners or admins can enable raw content capture consent",
+                )
             max_req = _validate_optional_quota(payload, "max_logical_requests")
             max_tok = _validate_optional_quota(payload, "max_reported_tokens")
             env_val = str(payload.get("environment") or "production").strip() or "production"
@@ -1195,11 +1247,10 @@ def create_platform_router(
                         environment=env_val,
                         language=lang_val,
                         retention_days=ret_days,
-                        capture_content_allowed=bool(
-                            payload.get("capture_content_allowed", False)
-                        ),
+                        capture_content_allowed=capture_content_allowed,
                         max_logical_requests=max_req,
                         max_reported_tokens=max_tok,
+                        max_projects_per_org=max_projects_per_org,
                         metadata=redact_secrets(payload.get("metadata") or {}),
                         auto_slug=True,
                         conn=tx_conn,
@@ -1243,6 +1294,9 @@ def create_platform_router(
             payload, ("ingest", "dashboard", "read", "write", "admin")
         )
         key_prefix = _validate_key_prefix(payload, "eco_")
+        capture_content_allowed = _validate_optional_strict_bool(
+            payload, "capture_content_allowed", default=False
+        )
         max_req = _validate_optional_quota(payload, "max_logical_requests")
         max_tok = _validate_optional_quota(payload, "max_reported_tokens")
         req_id = getattr(request.state, "request_id", None)
@@ -1257,9 +1311,10 @@ def create_platform_router(
                     environment=str(payload.get("environment", "production")),
                     language=str(payload.get("language", "python")),
                     retention_days=payload.get("retention_days"),
-                    capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+                    capture_content_allowed=capture_content_allowed,
                     max_logical_requests=max_req,
                     max_reported_tokens=max_tok,
+                    max_projects_per_org=max_projects_per_org,
                     metadata=redact_secrets(payload.get("metadata") or {}),
                     conn=tx_conn,
                 )
@@ -1434,6 +1489,9 @@ def create_platform_router(
             payload, ("ingest", "dashboard", "read", "write", "admin")
         )
         key_prefix = _validate_key_prefix(payload, "et_live_")
+        capture_content_allowed = _validate_optional_strict_bool(
+            payload, "capture_content_allowed", default=False
+        )
         max_req = _validate_optional_quota(payload, "max_logical_requests")
         max_tok = _validate_optional_quota(payload, "max_reported_tokens")
         req_id = getattr(request.state, "request_id", None)
@@ -1447,9 +1505,10 @@ def create_platform_router(
                     owner_id=payload.get("owner_id"),
                     environment=str(payload.get("environment", "production")),
                     retention_days=ret_days,
-                    capture_content_allowed=bool(payload.get("capture_content_allowed", False)),
+                    capture_content_allowed=capture_content_allowed,
                     max_logical_requests=max_req,
                     max_reported_tokens=max_tok,
+                    max_projects_per_org=max_projects_per_org,
                     metadata=redact_secrets(payload.get("metadata") or {}),
                     conn=tx_conn,
                 )
@@ -1532,7 +1591,36 @@ def create_platform_router(
             )
         return {"user": user.to_dict()}
 
-    def _resolve_auth_project_and_actor(
+    def _enforce_raw_content_access(
+        kind: str,
+        auth_obj: Any,
+        target_proj: Project,
+        *,
+        include_content: bool,
+    ) -> None:
+        """Require both privileged authorization and explicit project-level consent for raw content."""
+        if not include_content:
+            return
+        if kind == "api_key":
+            if not auth_obj.has_scope("admin"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Raw content access requires admin-scoped API key or owner/admin role",
+                )
+        else:
+            _u_sess, _user, membership = auth_obj
+            if membership.role not in ("owner", "admin"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only organization owners or admins can access raw prompt/response content",
+                )
+        if target_proj.capture_content_allowed is not True:
+            raise HTTPException(
+                status_code=403,
+                detail="Raw content access requires explicit project-level content capture consent",
+            )
+
+    def _resolve_auth_context(
         request: Request,
         *,
         required_scope: str,
@@ -1543,8 +1631,8 @@ def create_platform_router(
         x_csrf_token: Optional[str] = None,
         allowed_user_roles: Optional[Sequence[str]] = None,
         conn: Any = None,
-    ) -> tuple[str, Project, str, str, Optional[User]]:
-        """Resolve `(kind, project, tenant_id, actor_id, user_or_none)` for API key or user session."""
+    ) -> tuple[str, Project, str, str, Optional[User], Any]:
+        """Resolve `(kind, project, tenant_id, actor_id, user_or_none, auth_obj)`."""
         kind, auth_obj = _resolve_user_or_api_auth(
             request,
             required_scope=required_scope,
@@ -1559,7 +1647,7 @@ def create_platform_router(
                 proj = _resolve_mutation_project(auth, explicit_project_id, payload, conn=conn)
             else:
                 proj = _resolve_project(auth, explicit_project_id, conn=conn)
-            return ("api_key", proj, auth.tenant_id, auth.key_id, None)
+            return ("api_key", proj, auth.tenant_id, auth.key_id, None, auth_obj)
 
         u_sess, user, membership = auth_obj
         if allowed_user_roles is not None:
@@ -1590,7 +1678,33 @@ def create_platform_router(
         )
         if proj is None:
             raise HTTPException(status_code=404, detail="Project not found")
-        return ("user", proj, membership.organization_id, user.user_id, user)
+        return ("user", proj, membership.organization_id, user.user_id, user, auth_obj)
+
+    def _resolve_auth_project_and_actor(
+        request: Request,
+        *,
+        required_scope: str,
+        explicit_project_id: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+        authorization: Optional[str] = None,
+        x_api_key: Optional[str] = None,
+        x_csrf_token: Optional[str] = None,
+        allowed_user_roles: Optional[Sequence[str]] = None,
+        conn: Any = None,
+    ) -> tuple[str, Project, str, str, Optional[User]]:
+        """Resolve `(kind, project, tenant_id, actor_id, user_or_none)` for API key or user session."""
+        kind, proj, tenant_id, actor_id, user, _auth_obj = _resolve_auth_context(
+            request,
+            required_scope=required_scope,
+            explicit_project_id=explicit_project_id,
+            payload=payload,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_csrf_token=x_csrf_token,
+            allowed_user_roles=allowed_user_roles,
+            conn=conn,
+        )
+        return (kind, proj, tenant_id, actor_id, user)
 
     def _list_keys_impl(
         request: Request,
@@ -1623,7 +1737,8 @@ def create_platform_router(
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Payload must be a JSON object")
         name = str(payload.get("name", "token")).strip() or "token"
-        scopes = _validate_scopes(payload, ("ingest", "dashboard"))
+        scopes = _validate_scopes(payload, ("ingest",))
+        requires_elevated_role = not set(scopes).issubset({"ingest"})
         expires_in_days = _validate_positive_expiry(payload, reject_explicit_null=False)
         key_prefix = _validate_key_prefix(payload, "et_live_")
         req_id = getattr(request.state, "request_id", None)
@@ -1636,7 +1751,7 @@ def create_platform_router(
                 authorization=authorization,
                 x_api_key=x_api_key,
                 x_csrf_token=x_csrf_token,
-                allowed_user_roles=("owner", "admin") if "admin" in scopes else ("owner", "admin", "member"),
+                allowed_user_roles=("owner", "admin") if requires_elevated_role else ("owner", "admin", "member"),
                 conn=tx_conn,
             )
             raw_key, rec = platform_store.issue_api_key(
@@ -1941,7 +2056,7 @@ def create_platform_router(
         netloc, hostname = parsed_host
         if deployment_mode == "saas" and hostname not in allowed_saas_hosts:
             return _SAAS_DEFAULT_PUBLIC_BASE_URL
-        scheme = "https" if _is_https_request(request) else request.url.scheme
+        scheme = "https" if _is_https_request(request, trusted_networks) else request.url.scheme
         if scheme not in ("http", "https"):
             scheme = "https"
         return f"{scheme}://{netloc}".rstrip("/")
@@ -2286,15 +2401,30 @@ def create_platform_router(
             tenant_id = membership.organization_id
             actor_id = user.user_id
 
-        if confirm is not None and confirm.strip().lower() not in ("1", "true", "yes", project_id.lower()):
-            raise HTTPException(status_code=422, detail="Invalid project deletion confirmation")
-
         with platform_store.transaction() as tx_conn:
+            existing = platform_store.get_project(
+                project_id, tenant_id=tenant_id, conn=tx_conn
+            )
+            if existing is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            if confirm is None or confirm.strip().lower() not in (
+                "1",
+                "true",
+                "yes",
+                project_id.lower(),
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Project deletion requires explicit valid confirmation (confirm=true or confirm=<project_id>)",
+                )
             deleted = platform_store.delete_project(
                 project_id, tenant_id=tenant_id, conn=tx_conn
             )
             if not deleted:
                 raise HTTPException(status_code=404, detail="Project not found")
+            deleted_legacy = 0
+            if getattr(storage, "_db", None) is platform_store._db:
+                deleted_legacy = storage.delete_project_data(project_id, conn=tx_conn)
             platform_store.record_audit_log(
                 tenant_id=tenant_id,
                 project_id=None,
@@ -2303,9 +2433,25 @@ def create_platform_router(
                 resource_type="project",
                 resource_id=project_id,
                 request_id=getattr(request.state, "request_id", None),
+                details={
+                    "deleted_legacy_records": deleted_legacy,
+                    "cleanup_scope": [
+                        "cloud_platform",
+                        "traces",
+                        "spans",
+                        "provider_attempts",
+                        "request_events",
+                    ],
+                },
                 conn=tx_conn,
             )
-        return {"status": "deleted", "project_id": project_id}
+        if getattr(storage, "_db", None) is not platform_store._db:
+            deleted_legacy = storage.delete_project_data(project_id)
+        return {
+            "status": "deleted",
+            "project_id": project_id,
+            "deleted_legacy_records": deleted_legacy,
+        }
 
     @router.get("/audit-logs")
     def get_audit_logs(
@@ -2851,16 +2997,21 @@ def create_platform_router(
         project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
-        include_content: bool = Query(False),
+        include_content: Optional[str] = Query(None),
         authorization: Optional[str] = Header(None),
         x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+        _ = include_content
+        eff_include_content = _parse_strict_bool_query(request, "include_content", default=False)
+        kind, target_proj, tenant_id, _actor_id, _user, auth_obj = _resolve_auth_context(
             request,
             required_scope="dashboard",
             explicit_project_id=project_id,
             authorization=authorization,
             x_api_key=x_api_key,
+        )
+        _enforce_raw_content_access(
+            kind, auth_obj, target_proj, include_content=eff_include_content
         )
         scoped_proj = target_proj.project_id
         st, et = _resolve_time_window(time_range, start_time, end_time)
@@ -2885,8 +3036,8 @@ def create_platform_router(
             "total": total,
             "limit": limit,
             "offset": offset,
-            "content_included": include_content,
-            "events": [e.to_dict(include_content=include_content) for e in events],
+            "content_included": eff_include_content,
+            "events": [e.to_dict(include_content=eff_include_content) for e in events],
         }
 
     @router.get("/detections")
@@ -3244,15 +3395,21 @@ def create_platform_router(
         project_id: Optional[str] = Query(None),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
+        include_content: Optional[str] = Query(None),
         authorization: Optional[str] = Header(None),
         x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        _kind, target_proj, _tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+        _ = include_content
+        eff_include_content = _parse_strict_bool_query(request, "include_content", default=False)
+        kind, target_proj, _tenant_id, _actor_id, _user, auth_obj = _resolve_auth_context(
             request,
             required_scope="dashboard",
             explicit_project_id=project_id,
             authorization=authorization,
             x_api_key=x_api_key,
+        )
+        _enforce_raw_content_access(
+            kind, auth_obj, target_proj, include_content=eff_include_content
         )
         scoped_proj = target_proj.project_id
         traces = storage.get_traces(
@@ -3263,16 +3420,23 @@ def create_platform_router(
             "total": storage.count_traces(project=scoped_proj, status=status),
             "limit": limit,
             "offset": offset,
-            "traces": [t.to_dict() for t in traces],
+            "content_included": eff_include_content,
+            "traces": [
+                t.to_dict() if eff_include_content else _strip_trace_content(t.to_dict())
+                for t in traces
+            ],
         }
 
     @router.get("/telemetry/traces/{trace_id}")
     def get_project_trace(
         request: Request,
         trace_id: str,
+        include_content: Optional[str] = Query(None),
         authorization: Optional[str] = Header(None),
         x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
+        _ = include_content
+        eff_include_content = _parse_strict_bool_query(request, "include_content", default=False)
         kind, auth_obj = _resolve_user_or_api_auth(
             request,
             required_scope="dashboard",
@@ -3282,23 +3446,28 @@ def create_platform_router(
         trace = storage.get_trace(trace_id)
         if trace is None:
             raise HTTPException(status_code=404, detail="Trace not found")
+        target_proj: Optional[Project] = None
         if kind == "api_key":
             auth: APIKeyRecord = auth_obj
-            if trace.project != auth.project_id:
-                if not (
-                    auth.has_scope("admin")
-                    and trace.project
-                    and platform_store.get_project(trace.project, tenant_id=auth.tenant_id) is not None
-                ):
-                    raise HTTPException(status_code=403, detail="Access denied to cross-project trace")
+            if trace.project == auth.project_id:
+                target_proj = platform_store.get_project(trace.project, tenant_id=auth.tenant_id)
+            elif auth.has_scope("admin") and trace.project:
+                target_proj = platform_store.get_project(trace.project, tenant_id=auth.tenant_id)
+            if target_proj is None:
+                raise HTTPException(status_code=403, detail="Access denied to cross-project trace")
         else:
             _u_sess, _user, membership = auth_obj
-            if (
-                not trace.project
-                or platform_store.get_project(trace.project, tenant_id=membership.organization_id) is None
-            ):
+            if trace.project:
+                target_proj = platform_store.get_project(
+                    trace.project, tenant_id=membership.organization_id
+                )
+            if target_proj is None:
                 raise HTTPException(status_code=403, detail="Access denied to cross-project trace")
-        return trace.to_dict()
+        _enforce_raw_content_access(
+            kind, auth_obj, target_proj, include_content=eff_include_content
+        )
+        payload = trace.to_dict()
+        return payload if eff_include_content else _strip_trace_content(payload)
 
     # --- Usage, Analytics, Recommendations, Export & Deletion ---
 
@@ -3661,16 +3830,21 @@ def create_platform_router(
         project_id: Optional[str] = Query(None),
         limit: int = Query(500, ge=1, le=5000),
         offset: int = Query(0, ge=0),
-        include_content: bool = Query(False),
+        include_content: Optional[str] = Query(None),
         authorization: Optional[str] = Header(None),
         x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     ) -> Dict[str, Any]:
-        _kind, target_proj, tenant_id, _actor_id, _user = _resolve_auth_project_and_actor(
+        _ = include_content
+        eff_include_content = _parse_strict_bool_query(request, "include_content", default=False)
+        kind, target_proj, tenant_id, _actor_id, _user, auth_obj = _resolve_auth_context(
             request,
             required_scope="dashboard",
             explicit_project_id=project_id,
             authorization=authorization,
             x_api_key=x_api_key,
+        )
+        _enforce_raw_content_access(
+            kind, auth_obj, target_proj, include_content=eff_include_content
         )
         scoped_proj = target_proj.project_id
         total_traces = storage.count_traces(project=scoped_proj)
@@ -3684,14 +3858,17 @@ def create_platform_router(
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "limit": limit,
             "offset": offset,
-            "content_included": include_content,
+            "content_included": eff_include_content,
             "total_traces": total_traces,
             "total_events": total_events,
             "has_more": (offset + len(traces) < total_traces) or (offset + len(events) < total_events),
             "trace_count": len(traces),
-            "traces": [t.to_dict() for t in traces],
+            "traces": [
+                t.to_dict() if eff_include_content else _strip_trace_content(t.to_dict())
+                for t in traces
+            ],
             "event_count": len(events),
-            "events": [e.to_dict(include_content=include_content) for e in events],
+            "events": [e.to_dict(include_content=eff_include_content) for e in events],
         }
 
     @router.delete("/data")

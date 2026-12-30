@@ -580,8 +580,8 @@ eco.verify_connection()</pre>
           <form id="form-create-key" class="row-gap mt-12">
             <input id="key-name-input" type="text" placeholder="Key name (e.g. production-worker)" required style="padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0b111c;color:var(--text);" />
             <select id="key-scope-select" class="btn btn-sm">
+              <option value="ingest" selected>ingest only</option>
               <option value="ingest,dashboard">ingest + dashboard</option>
-              <option value="ingest">ingest only</option>
               <option value="dashboard">dashboard only</option>
             </select>
             <button type="submit" class="btn btn-primary btn-sm">Create API Key</button>
@@ -592,7 +592,7 @@ eco.verify_connection()</pre>
           </table>
         </div>
 
-        <div class="card">
+        <div id="project-settings-card" class="card">
           <h3 style="margin-top:0;">Project Settings &amp; Danger Zone</h3>
           <form id="form-update-project" class="grid grid-3">
             <div class="field"><label for="edit-proj-name">Name</label><input id="edit-proj-name" type="text" required /></div>
@@ -635,6 +635,88 @@ eco.verify_connection()</pre>
       sdkSetup: null,
       route: "/"
     };
+
+    function getCurrentOrgRole() {
+      const orgId = getCurrentOrgId();
+      if (!orgId || !Array.isArray(state.memberships)) return null;
+      const match = state.memberships.find(function (m) {
+        return m.organization_id === orgId || m.org_id === orgId;
+      });
+      return match ? match.role : null;
+    }
+
+    function formatExpectedBenefit(benefit) {
+      if (benefit === null || benefit === undefined || benefit === "") {
+        return "";
+      }
+      if (typeof benefit === "string" || typeof benefit === "number" || typeof benefit === "boolean") {
+        return String(benefit);
+      }
+      if (typeof benefit !== "object") {
+        return "";
+      }
+      const parts = [];
+      if (benefit.duplicate_requests_avoidable !== undefined && benefit.duplicate_requests_avoidable !== null) {
+        parts.push(benefit.duplicate_requests_avoidable + " repeatable request(s)");
+      }
+      if (benefit.repeated_tokens_avoidable !== undefined && benefit.repeated_tokens_avoidable !== null) {
+        parts.push("~" + Number(benefit.repeated_tokens_avoidable).toLocaleString() + " tokens");
+      }
+      if (benefit.estimated_cost_savings_usd !== undefined && benefit.estimated_cost_savings_usd !== null) {
+        parts.push("~$"+ Number(benefit.estimated_cost_savings_usd).toFixed(5) + " est. savings");
+      }
+      if (benefit.similar_pairs !== undefined && benefit.similar_pairs !== null) {
+        parts.push(benefit.similar_pairs + " similar prompt pair(s)");
+      }
+      if (benefit.repeated_cost_usd !== undefined && benefit.repeated_cost_usd !== null) {
+        parts.push("$" + Number(benefit.repeated_cost_usd).toFixed(5) + " repeated cost");
+      }
+      if (benefit.model_cost_usd !== undefined && benefit.model_cost_usd !== null) {
+        parts.push("$" + Number(benefit.model_cost_usd).toFixed(5) + " model cost");
+      }
+      if (benefit.potential_latency_reduction_ms !== undefined && benefit.potential_latency_reduction_ms !== null) {
+        parts.push("~" + benefit.potential_latency_reduction_ms + " ms avg latency delta");
+      }
+      if (benefit.wasted_latency_ms !== undefined && benefit.wasted_latency_ms !== null) {
+        parts.push("~" + benefit.wasted_latency_ms + " ms retry latency");
+      }
+      if (benefit.overhead_pct !== undefined && benefit.overhead_pct !== null) {
+        parts.push(benefit.overhead_pct + "% retry overhead");
+      }
+      if (benefit.target) {
+        parts.push(String(benefit.target));
+      }
+      if (parts.length > 0) {
+        return parts.join(" · ");
+      }
+      const fallbackEntries = [];
+      Object.keys(benefit).forEach(function (k) {
+        const v = benefit[k];
+        if (v !== null && v !== undefined && typeof v !== "object") {
+          fallbackEntries.push(k.replace(/_/g, " ") + ": " + String(v));
+        }
+      });
+      return fallbackEntries.length > 0 ? fallbackEntries.join(" · ") : "Qualitative improvement";
+    }
+
+    function applyKeyScopeRoleRestrictions() {
+      const sel = $("key-scope-select");
+      if (!sel || !sel.options) return;
+      const role = getCurrentOrgRole();
+      const canMintDashboard = role === "owner" || role === "admin";
+      Array.prototype.forEach.call(sel.options, function (opt) {
+        if (opt.value === "ingest") {
+          opt.disabled = false;
+          opt.hidden = false;
+        } else {
+          opt.disabled = !canMintDashboard;
+          opt.hidden = !canMintDashboard;
+        }
+      });
+      if (!canMintDashboard) {
+        sel.value = "ingest";
+      }
+    }
 
     function getCurrentOrgId() {
       return state.organization ? state.organization.org_id : null;
@@ -1125,7 +1207,8 @@ eco.verify_connection()</pre>
               c.appendChild(ex);
             }
             const metaParts = [];
-            if (r.expected_benefit) metaParts.push("Expected benefit: " + r.expected_benefit);
+            const benefitText = formatExpectedBenefit(r.expected_benefit);
+            if (benefitText) metaParts.push("Expected benefit: " + benefitText);
             if (r.confidence_label) metaParts.push("Confidence: " + r.confidence_label);
             if (metaParts.length) {
               const meta = document.createElement("p");
@@ -1193,9 +1276,18 @@ eco.verify_connection()</pre>
 
     async function loadProjectKeysAndSettings(pid) {
       showAppView("app-view-api-keys");
+      applyKeyScopeRoleRestrictions();
       resetDeleteProjectConfirm();
+      const role = getCurrentOrgRole();
+      const isOwnerOrAdmin = role === "owner" || role === "admin" || role === null;
+      const canCreateIngestKey = isOwnerOrAdmin || role === "member";
+      const createKeyForm = $("form-create-key");
+      const settingsCard = $("project-settings-card");
+      if (createKeyForm) createKeyForm.classList.toggle("hidden", !canCreateIngestKey);
+      if (settingsCard) settingsCard.classList.toggle("hidden", !isOwnerOrAdmin);
+
       const scopedKey = getScopedOneTimeKey(pid);
-      if (scopedKey) {
+      if (scopedKey && canCreateIngestKey) {
         $("keys-once-value").textContent = scopedKey;
         $("keys-once-box").classList.remove("hidden");
       } else {
@@ -1203,10 +1295,7 @@ eco.verify_connection()</pre>
         $("keys-once-box").classList.add("hidden");
       }
       try {
-        const [projRes, keysRes] = await Promise.all([
-          apiFetch("/api/v1/projects/" + pid),
-          apiFetch("/api/v1/projects/" + pid + "/keys")
-        ]);
+        const projRes = await apiFetch("/api/v1/projects/" + pid);
         const proj = projRes.project || {};
         state.selectedProjectName = proj.name || null;
         $("edit-proj-name").value = proj.name || "";
@@ -1214,6 +1303,19 @@ eco.verify_connection()</pre>
         $("edit-proj-ret").value = proj.retention_days != null ? String(proj.retention_days) : "";
         const tbody = $("keys-tbody");
         clearEl(tbody);
+        if (!isOwnerOrAdmin) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 7;
+          td.className = "muted";
+          td.textContent = canCreateIngestKey
+            ? "Listing existing project keys requires owner or admin permissions; members may create ingest keys above."
+            : "Read-only role: viewing or creating project API keys requires owner or admin permissions.";
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        const keysRes = await apiFetch("/api/v1/projects/" + pid + "/keys");
         (keysRes.keys || []).forEach(function (k) {
           const isActive = k.active !== undefined ? Boolean(k.active) : Boolean(k.is_active);
           const statusLabel = isActive ? "Active" : (k.expired ? "Expired" : "Revoked");
@@ -1229,7 +1331,7 @@ eco.verify_connection()</pre>
             const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
           });
           const actTd = document.createElement("td");
-          if (isActive) {
+          if (isActive && isOwnerOrAdmin) {
             const rotBtn = document.createElement("button");
             rotBtn.type = "button"; rotBtn.className = "btn btn-sm"; rotBtn.textContent = "Rotate";
             rotBtn.addEventListener("click", async function () {
@@ -1557,7 +1659,7 @@ eco.verify_connection()</pre>
         try {
           const res = await apiFetch("/api/v1/projects/" + pid + "/keys", {
             method: "POST",
-            body: { name: $("onb-key-name").value.trim() || "sdk-onboarding", scopes: ["ingest", "dashboard"] }
+            body: { name: $("onb-key-name").value.trim() || "sdk-onboarding", scopes: ["ingest"] }
           });
           setOneTimeApiKey(res.api_key, pid, getCurrentOrgId());
           await loadSessionAndWorkspace();

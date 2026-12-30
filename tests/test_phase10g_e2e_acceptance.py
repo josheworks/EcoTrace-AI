@@ -21,7 +21,7 @@ def _make_app_and_client(tmp_path, *, auth_rl: int = 100) -> tuple[object, TestC
         sqlite_path=db_path,
         admin_token="phase10g-admin-secret",
         require_dashboard_auth=True,
-        allow_open_registration=False,
+        allow_open_registration=True,
         rate_limit_requests=500,
         auth_rate_limit_requests=auth_rl,
     )
@@ -152,10 +152,17 @@ def test_complete_visitor_to_dashboard_and_returning_customer_journey(tmp_path):
     assert ready.status_code == 200
     assert 110 in ready.json()["checks"]["applied_migrations"]
 
-    # Delete project cleanly
+    # Unconfirmed delete rejected; confirmed delete completes cleanly
     assert (
         client.delete(
             f"/api/v1/projects/{project_id}",
+            headers={"X-CSRF-Token": csrf2},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.delete(
+            f"/api/v1/projects/{project_id}?confirm={project_id}",
             headers={"X-CSRF-Token": csrf2},
         ).status_code
         == 200

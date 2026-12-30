@@ -25,7 +25,7 @@ class TestPhase10COrgAndProjects(unittest.TestCase):
             sqlite_path=db_path,
             admin_token="phase10c-admin-secret",
             require_dashboard_auth=True,
-            allow_open_registration=False,
+            allow_open_registration=True,
             rate_limit_requests=500,
             auth_rate_limit_requests=100,
         )

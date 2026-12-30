@@ -8,6 +8,7 @@ services:
       ECOTRACE_HOST: "0.0.0.0"
       ECOTRACE_PORT: "8000"
       ECOTRACE_DB_PATH: "/data/ecotrace.db"
+      ECOTRACE_REQUIRE_DASHBOARD_AUTH: "true"
       ECOTRACE_ADMIN_TOKEN: "${ECOTRACE_ADMIN_TOKEN:-}"
     volumes:
       - ecotrace_data:/data

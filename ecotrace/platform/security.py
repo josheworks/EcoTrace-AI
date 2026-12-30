@@ -202,12 +202,15 @@ def build_error_payload(
 
 _IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 
-def build_dashboard_csp(*, script_sha256: Optional[str] = None) -> str:
+def build_dashboard_csp(
+    *, script_sha256: Optional[str] = None, allow_chart_cdn: bool = True
+) -> str:
     """Build strict dashboard CSP with zero `'unsafe-inline'` in `script-src`."""
     hash_src = f" 'sha256-{script_sha256}'" if script_sha256 else ""
+    cdn_src = " https://cdn.jsdelivr.net" if allow_chart_cdn else ""
     return (
         "default-src 'self'; "
-        f"script-src 'self'{hash_src} https://cdn.jsdelivr.net; "
+        f"script-src 'self'{hash_src}{cdn_src}; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
         "img-src 'self' data:; "
@@ -216,6 +219,17 @@ def build_dashboard_csp(*, script_sha256: Optional[str] = None) -> str:
         "base-uri 'self'; "
         "form-action 'self'"
     )
+
+
+def build_hsts_header_value(
+    max_age: int = 31536000, *, include_subdomains: bool = True
+) -> Optional[str]:
+    """Return formatted Strict-Transport-Security value or None when disabled."""
+    if max_age <= 0:
+        return None
+    if include_subdomains:
+        return f"max-age={max_age}; includeSubDomains"
+    return f"max-age={max_age}"
 
 
 _DASHBOARD_CSP = build_dashboard_csp()
@@ -269,6 +283,75 @@ def _safe_client_ip(
         if not any(hop_ip in net for net in trusted_networks):
             return str(hop_ip)
     return peer
+
+
+def is_trusted_https_request(
+    request: Request,
+    trusted_networks: Sequence[_IPNetwork] = (),
+) -> bool:
+    """Return True for direct HTTPS or when a configured trusted peer asserts X-Forwarded-Proto=https."""
+    if request.url.scheme == "https":
+        return True
+    peer = (request.client.host if (request.client and request.client.host) else "").strip()
+    if not peer or not trusted_networks:
+        return False
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    if not any(peer_ip in net for net in trusted_networks):
+        return False
+
+    if hasattr(request.headers, "getlist"):
+        fwd_values = [str(v) for v in request.headers.getlist("x-forwarded-proto") if v]
+        raw_proto = ",".join(fwd_values)
+    else:
+        raw_proto = request.headers.get("x-forwarded-proto") or ""
+    hops = [part.strip().lower() for part in raw_proto.split(",") if part.strip()]
+    if not hops:
+        return False
+    # Conservatively inspect the rightmost value appended by the trusted proxy chain.
+    return hops[-1] == "https"
+
+
+def parse_strict_bool_query(
+    request: Request, name: str, *, default: Optional[bool] = False
+) -> Optional[bool]:
+    """Parse a boolean query parameter strictly, accepting only 'true' or 'false'."""
+    values = request.query_params.getlist(name)
+    if not values:
+        return default
+    if len(values) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Duplicate query parameter {name!r} is not permitted",
+        )
+    raw = values[0]
+    if raw.lower() == "true":
+        return True
+    if raw.lower() == "false":
+        return False
+    raise HTTPException(
+        status_code=422,
+        detail=f"Query parameter {name!r} must be 'true' or 'false'",
+    )
+
+
+def strip_trace_content(trace_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Redact raw prompt/response fields and content_captured flag inside serialized trace spans/attempts."""
+    spans = trace_dict.get("spans")
+    if isinstance(spans, list):
+        for span in spans:
+            if not isinstance(span, dict):
+                continue
+            attempts = span.get("attempts")
+            if isinstance(attempts, list):
+                for att in attempts:
+                    if isinstance(att, dict):
+                        att["prompt"] = None
+                        att["response"] = None
+                        att["content_captured"] = False
+    return trace_dict
 
 
 _AUTH_REQUIRED_WRITE_PREFIXES = (
@@ -376,12 +459,20 @@ def _has_auth_material(request: Request) -> bool:
     return False
 
 
-def _apply_security_headers(headers: Any, path: str) -> None:
+def _apply_security_headers(
+    headers: Any,
+    path: str,
+    *,
+    is_https: bool = False,
+    hsts_header_value: Optional[str] = None,
+) -> None:
     """Attach standard HTTP security headers without overriding explicit endpoint headers."""
     headers.setdefault("X-Content-Type-Options", "nosniff")
     headers.setdefault("X-Frame-Options", "DENY")
     headers.setdefault("Referrer-Policy", "no-referrer")
     headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if is_https and hsts_header_value:
+        headers.setdefault("Strict-Transport-Security", hsts_header_value)
     if (
         path.startswith(("/api/", "/v1/", "/proxy/"))
         or path in ("/api", "/api/v1")
@@ -399,9 +490,14 @@ def install_security_handlers(
     auth_rate_limiter: Optional[Union[RateLimiter, DatabaseRateLimiter]] = None,
     trusted_proxies: Optional[Sequence[str]] = None,
     credential_verifier: Optional[Callable[[Request], Optional[str]]] = None,
+    hsts_max_age: int = 31536000,
+    hsts_include_subdomains: bool = True,
 ) -> None:
     """Attach correlation IDs, request-size guards, security headers, structured logging, and safe error handlers."""
     trusted_networks = _parse_trusted_networks(trusted_proxies)
+    hsts_header_value = build_hsts_header_value(
+        hsts_max_age, include_subdomains=hsts_include_subdomains
+    )
 
     @app.middleware("http")
     async def request_guard_middleware(
@@ -415,6 +511,7 @@ def install_security_handlers(
         ).strip()
         request.state.request_id = req_id
         request.state.trace_id = trace_id
+        is_https = is_trusted_https_request(request, trusted_networks)
 
         started = time.perf_counter()
 
@@ -433,7 +530,12 @@ def install_security_handlers(
                         ),
                         headers={"X-Request-ID": req_id, "X-Trace-ID": trace_id},
                     )
-                    _apply_security_headers(resp_413.headers, request.url.path)
+                    _apply_security_headers(
+                        resp_413.headers,
+                        request.url.path,
+                        is_https=is_https,
+                        hsts_header_value=hsts_header_value,
+                    )
                     return resp_413
             except ValueError:
                 pass
@@ -496,7 +598,12 @@ def install_security_handlers(
                         **rate_headers,
                     },
                 )
-                _apply_security_headers(resp_429.headers, request.url.path)
+                _apply_security_headers(
+                    resp_429.headers,
+                    request.url.path,
+                    is_https=is_https,
+                    hsts_header_value=hsts_header_value,
+                )
                 return resp_429
 
         if dup_auth_hdr is not None and (
@@ -518,7 +625,12 @@ def install_security_handlers(
                     **rate_headers,
                 },
             )
-            _apply_security_headers(resp_dup.headers, request.url.path)
+            _apply_security_headers(
+                resp_dup.headers,
+                request.url.path,
+                is_https=is_https,
+                hsts_header_value=hsts_header_value,
+            )
             return resp_dup
 
         if dup_auth_cookie is not None and (
@@ -540,14 +652,20 @@ def install_security_handlers(
                     **rate_headers,
                 },
             )
-            _apply_security_headers(resp_dup_ck.headers, request.url.path)
+            _apply_security_headers(
+                resp_dup_ck.headers,
+                request.url.path,
+                is_https=is_https,
+                hsts_header_value=hsts_header_value,
+            )
             return resp_dup_ck
 
-        # Dedicated tighter rate limit on sensitive customer auth mutation endpoints
+        # Dedicated tighter rate limit on sensitive customer auth mutation & session exchange endpoints
         if (
             auth_rate_limiter is not None
             and request.method.upper() == "POST"
-            and request.url.path in ("/api/v1/auth/signup", "/api/v1/auth/login")
+            and request.url.path
+            in ("/api/v1/auth/signup", "/api/v1/auth/login", "/api/v1/auth/session")
         ):
             auth_bucket = "auth_ip:" + _safe_client_ip(request, trusted_networks)
             if isinstance(auth_rate_limiter, DatabaseRateLimiter):
@@ -579,7 +697,12 @@ def install_security_handlers(
                         **rate_headers,
                     },
                 )
-                _apply_security_headers(resp_auth_429.headers, request.url.path)
+                _apply_security_headers(
+                    resp_auth_429.headers,
+                    request.url.path,
+                    is_https=is_https,
+                    hsts_header_value=hsts_header_value,
+                )
                 return resp_auth_429
 
         # Fail fast on unauthenticated write requests before streaming/buffering payload
@@ -602,7 +725,12 @@ def install_security_handlers(
                     **rate_headers,
                 },
             )
-            _apply_security_headers(resp_401.headers, request.url.path)
+            _apply_security_headers(
+                resp_401.headers,
+                request.url.path,
+                is_https=is_https,
+                hsts_header_value=hsts_header_value,
+            )
             return resp_401
 
         if request.method in ("POST", "PUT", "PATCH") and protected_path:
@@ -625,7 +753,12 @@ def install_security_handlers(
                             **rate_headers,
                         },
                     )
-                    _apply_security_headers(resp_413.headers, request.url.path)
+                    _apply_security_headers(
+                        resp_413.headers,
+                        request.url.path,
+                        is_https=is_https,
+                        hsts_header_value=hsts_header_value,
+                    )
                     return resp_413
                 buf.extend(chunk)
             request._body = bytes(buf)
@@ -634,7 +767,12 @@ def install_security_handlers(
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         response.headers["X-Request-ID"] = req_id
         response.headers["X-Trace-ID"] = trace_id
-        _apply_security_headers(response.headers, request.url.path)
+        _apply_security_headers(
+            response.headers,
+            request.url.path,
+            is_https=is_https,
+            hsts_header_value=hsts_header_value,
+        )
         for hk, hv in rate_headers.items():
             response.headers[hk] = hv
 
@@ -679,7 +817,12 @@ def install_security_handlers(
             ),
             headers=getattr(exc, "headers", None) or {},
         )
-        _apply_security_headers(resp.headers, request.url.path)
+        _apply_security_headers(
+            resp.headers,
+            request.url.path,
+            is_https=is_trusted_https_request(request, trusted_networks),
+            hsts_header_value=hsts_header_value,
+        )
         return resp
 
     @app.exception_handler(RequestValidationError)
@@ -706,7 +849,12 @@ def install_security_handlers(
                 details=safe_details,
             ),
         )
-        _apply_security_headers(resp.headers, request.url.path)
+        _apply_security_headers(
+            resp.headers,
+            request.url.path,
+            is_https=is_trusted_https_request(request, trusted_networks),
+            hsts_header_value=hsts_header_value,
+        )
         return resp
 
     @app.exception_handler(Exception)
@@ -741,5 +889,10 @@ def install_security_handlers(
                 trace_id=trace_id,
             ),
         )
-        _apply_security_headers(resp.headers, request.url.path)
+        _apply_security_headers(
+            resp.headers,
+            request.url.path,
+            is_https=is_trusted_https_request(request, trusted_networks),
+            hsts_header_value=hsts_header_value,
+        )
         return resp

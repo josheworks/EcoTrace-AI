@@ -1039,17 +1039,23 @@ class SQLiteStorage(BaseStorage):
             except sqlite3.Error as exc:
                 raise StorageError(f"Failed to clear storage: {exc}") from exc
 
-    def delete_project_data(self, project: str) -> int:
-        """Delete only telemetry records belonging strictly to `project`."""
-        with self._lock:
-            try:
-                cur_t = self._conn.execute("DELETE FROM traces WHERE project = ?", (project,))
-                cur_e = self._conn.execute("DELETE FROM request_events WHERE project = ?", (project,))
-                self._conn.commit()
-                return cur_t.rowcount + cur_e.rowcount
-            except sqlite3.Error as exc:
-                self._conn.rollback()
-                raise StorageError(f"Failed to delete project telemetry: {exc}") from exc
+    def delete_project_data(self, project: str, *, conn: Optional[Any] = None) -> int:
+        """Delete all telemetry records (`traces`, `spans`, `provider_attempts`, `request_events`) for `project`."""
+        try:
+            with self._transaction(conn) as tx_conn:
+                tx_conn.execute(
+                    "DELETE FROM provider_attempts WHERE trace_id IN (SELECT trace_id FROM traces WHERE project = ?)",
+                    (project,),
+                )
+                tx_conn.execute(
+                    "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM traces WHERE project = ?)",
+                    (project,),
+                )
+                cur_t = tx_conn.execute("DELETE FROM traces WHERE project = ?", (project,))
+                cur_e = tx_conn.execute("DELETE FROM request_events WHERE project = ?", (project,))
+                return (cur_t.rowcount or 0) + (cur_e.rowcount or 0)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to delete project telemetry: {exc}") from exc
 
     def delete_traces_before(self, project: str, cutoff: datetime) -> int:
         """Delete traces older than `cutoff` for `project`."""
