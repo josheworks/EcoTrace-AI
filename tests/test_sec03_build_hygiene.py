@@ -177,6 +177,35 @@ class TestSec03BuildHygiene(unittest.TestCase):
                 f"Database/key artifact tracked in git: {rel_path}",
             )
 
+    def test_ci_workflow_pins_actions_and_enforces_blocking_trivy_scan(self) -> None:
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci_path.is_file(), ".github/workflows/ci.yml must exist")
+        raw = ci_path.read_text(encoding="utf-8")
+
+        uses_refs = re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", raw, flags=re.M)
+        self.assertTrue(uses_refs, "Expected pinned GitHub Actions in ci.yml")
+        for ref in uses_refs:
+            with self.subTest(action=ref):
+                self.assertRegex(
+                    ref,
+                    r"^[^@]+@[0-9a-f]{40}$",
+                    f"GitHub Action must be pinned to a full 40-char commit SHA: {ref}",
+                )
+
+        # Regression guard against CI Run #13 failure (trivy-action v0.33.0 -> Trivy v0.65.0 HTTP 404).
+        self.assertNotIn("f9424c10c36e288d5fa79bd3dfd1aeb2d6eae808", raw)
+        self.assertNotIn("v0.65.0", raw)
+        self.assertIn(
+            "aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25",
+            raw,
+        )
+        self.assertRegex(raw, r"(?m)^\s*version:\s*v0\.7[0-9]+\.[0-9]+\s*$")
+        self.assertIn('exit-code: "1"', raw)
+        self.assertIn("ignore-unfixed: true", raw)
+        self.assertIn("vuln-type: os,library", raw)
+        self.assertIn("severity: CRITICAL,HIGH", raw)
+        self.assertIn("image-ref: adomo-cloud:ci", raw)
+
 
 if __name__ == "__main__":
     unittest.main()
